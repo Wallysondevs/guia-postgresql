@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>O Primeiro psql | Guia PostgreSQL</title>
+<meta name="description" content="A primeira sessão no psql: ligar no banco da padaria, ler o prompt, listar tabelas com \dt, ver a estrutura com \d, rodar o primeiro SELECT e ler as mensagens de erro.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O Primeiro <span class="hl">psql</span></h1>
+<p class="intro">A Ana já sabe o que é um banco de dados e já instalou o PostgreSQL na máquina dela. Agora
+ela abre o programa que conversa com o banco — o <code>psql</code> — e vê a luz verde piscar. Nesta aula
+ela liga no banco da padaria, descobre o que são as quatro tabelas que já estão lá, roda o primeiro
+<code>SELECT</code> e aprende a ler as duas coisas que todo mundo lê errado no começo: o <em>prompt</em>
+e a <em>mensagem de erro</em>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>psql</code> é (um cliente) e o que ele <em>não</em> é (o servidor).</li>
+  <li>Ligar no banco com <code>psql -h … -U … -d …</code> e entender cada pedaço do comando.</li>
+  <li>Ler o prompt <code>loja=#</code> e saber quando a linha terminou.</li>
+  <li>Listar tabelas com <code>\dt</code>, ver a estrutura de uma com <code>\d produtos</code> e sair com
+  <code>\q</code>.</li>
+  <li>Rodar o primeiro <code>SELECT</code> e ler a tabela que ele devolve, linha por linha.</li>
+  <li>Reconhecer os erros mais comuns da primeira semana: ponto e vírgula esquecido, tabela que não
+  existe, coluna com nome errado.</li>
+</ul>
+</div>
+
+<h2>1. O psql é o balcão, não a padaria</h2>
+
+<p>Quem guarda os dados é o <strong>servidor</strong> do PostgreSQL: um programa que fica ligado, escuta
+uma porta (a 5432, por padrão) e sabe onde cada linha está no disco. O <code>psql</code> é outra coisa:
+é um <strong>cliente</strong>, um programa de texto que você abre no terminal, digita comandos e recebe
+respostas. Ele não guarda nada; ele pede.</p>
+
+<p>A analogia que ajuda: o servidor é a padaria, com estoque, caderno de pedidos e tudo mais. O
+<code>psql</code> é o balcão de atendimento. Você chega, pede “me vê a lista de produtos”, o atendente
+vai lá dentro, volta com a lista e te entrega. Se o balcão estiver fechado (servidor desligado), não
+adianta gritar mais alto: o problema não está no cliente.</p>
+
+<p>Essa separação importa porque metade dos problemas de quem começa é de conexão, não de SQL. “Não
+conecta” é o balcão não achando a porta. “Não existe essa tabela” é o pedido chegando no lugar errado.
+“Erro de sintaxe” é você pedindo de um jeito que ninguém entende. Nesta aula a Ana vê os três, com o
+banco respondendo de verdade.</p>
+
+<h2>2. Ligando no banco</h2>
+
+<p>O comando de entrada tem quatro informações: onde está o servidor (<code>-h</code>), quem está
+entrando (<code>-U</code>) e em qual banco (<code>-d</code>). Se o servidor estiver na mesma máquina e
+escutando na porta padrão, dá para omitir o <code>-h</code>; se o seu usuário do sistema for o mesmo do
+banco, dá para omitir o <code>-U</code>. A Ana prefere escrever tudo — assim ela sabe exatamente o que
+está pedindo.</p>
+
+<pre class="term">ana@notebook:~$ psql -h localhost -U ana -d loja
+Password for user ana:
+psql (19.0)
+Type "help" for help.
+
+loja=#</pre>
+
+<p>Três coisas aconteceram. O <code>psql</code> pediu a senha (e não mostrou nada enquanto ela era
+digitada — isso é normal, o terminal não esconde por maldade). Depois anunciou a versão e uma dica. E
+finalmente mostrou o <strong>prompt</strong>: <code>loja=#</code>. Esse pedaço de texto é a coisa mais
+útil da tela, porque ele conta duas informações de uma vez.</p>
+
+<p>Antes do sinal, o nome do banco em que você está: <code>loja</code>. Depois do sinal, quem você é e o
+que pode fazer. O <code>=#</code> quer dizer “sessão comum, esperando comando”. Se aparecer
+<code>=#</code> em outro contexto, com um <code>*</code> ou um <code>!</code> no meio, é sinal de que
+algo está pendente (uma transação aberta, por exemplo) — o Nível 2 volta nisso. Por enquanto, a leitura
+é: <em>banco tal, pronto para o próximo comando</em>.</p>
+
+<h2>3. O ponto e vírgula, e por que ele não é detalhe</h2>
+
+<p>O <code>psql</code> não manda nada para o servidor enquanto você não fecha a frase com um ponto e
+vírgula. Ele fica esperando, e o prompt muda para <code>loja-#</code> (com hífen, não com cerquilha) para
+avisar “estou continuando a mesma frase”. Isso confunde muito no começo: a pessoa digita
+<code>select * from produtos</code>, aperta Enter, e nada acontece. Não é lentidão; é falta de
+ponto e vírgula.</p>
+
+<pre class="term">loja=# select * from produtos
+loja-# ;
+ id | nome         | categoria | preco | estoque
+----+--------------+-----------+-------+---------
+  1 | Pão francês  | padaria   |  0.90 |     200
+  2 | Café coado   | bebidas   |  6.00 |      80
+(2 rows)</pre>
+
+<p>O mesmo ponto e vírgula permite escrever um comando em várias linhas, do jeito que fica legível. O
+servidor recebe tudo de uma vez quando você termina. É por isso que, nas caixas deste guia, você pode
+quebrar o <code>SELECT</code> em cinco linhas sem medo: o que vale é o ponto e vírgula no fim.</p>
+
+<p>Há um jeito de escapar disso sem digitar tudo outra vez: quando falta só o ponto e vírgula, digite
+<code>\g</code> e aperte Enter. O <code>psql</code> entende que você quer executar o que está no buffer e
+manda o comando. Também vale saber que a seta para cima traz o comando anterior, inteiro, mesmo que ele
+tenha ocupado várias linhas — o histórico do <code>psql</code> guarda o comando como um bloco, não como
+linhas soltas. Quem trabalha com SQL o dia inteiro vive de seta para cima, editar e Enter.</p>
+
+<p>Se o comando ficou grande demais para o terminal, você ainda tem duas saídas elegantes. A primeira é
+<code>\e</code>, que abre o editor de texto configurado em <code>$EDITOR</code> (o <code>vim</code>, na
+maioria das máquinas) com o buffer atual; ao salvar e sair, o <code>psql</code> executa. A segunda é
+escrever o SQL num arquivo e chamar <code>\i arquivo.sql</code>, que lê e executa o arquivo de uma vez.
+Essa segunda forma é a que você vai usar em migração e em script de backup, mais adiante no guia.</p>
+
+<h2>4. As tabelas que já estão no banco</h2>
+
+<p>O banco da padaria já vem com quatro tabelas: <code>clientes</code>, <code>produtos</code>,
+<code>pedidos</code> e <code>itens_pedido</code>. Antes de escrever qualquer consulta, a Ana olha o
+terreno. O comando para isso é um <em>metacomando</em> do <code>psql</code>, desses que começam com
+barra e não vão para o servidor: o próprio cliente resolve.</p>
+
+<div class="trypg" data-goal="texto:BASE TABLE;;texto:produtos;;texto:itens_pedido">
+  <p class="try-task">Liste as tabelas do banco com <code>\dt</code> e confira que as quatro aparecem.
+  Depois peça a estrutura de <code>produtos</code> com <code>\d produtos</code>.</p>
+<pre class="sql">select 1;</pre>
+<pre class="out">
+?column?
+--------
+       1
+(1 row)
+</pre>
+<pre class="solucao">\dt
+\d produtos</pre>
+</div>
+
+<p>A saída tem três colunas. <strong>Schema</strong> é o “gaveteiro” onde a tabela mora — por padrão,
+<code>public</code>. <strong>Name</strong> é o nome da tabela. <strong>Type</strong> diz que é uma tabela
+de verdade (<code>BASE TABLE</code>) e não uma visão (uma <em>view</em>), que é uma consulta salva com
+nome. Para quem está começando, o que importa é a segunda coluna: são esses quatro nomes que você vai
+usar nos <code>FROM</code>.</p>
+
+<p>Já o <code>\d produtos</code> é o raio-X. Ele mostra cada coluna, o tipo, se aceita nulo e qual é o
+valor padrão, e no fim lista os índices e as constraints (as regras) daquela tabela. É a primeira coisa
+a rodar quando alguém diz “essa coluna não existe”: em vez de adivinhar, você olha.</p>
+
+<h2>5. O primeiro SELECT, lido por partes</h2>
+
+<p>Agora o primeiro comando de verdade. <code>SELECT</code> quer dizer “me mostre”; o asterisco quer
+dizer “todas as colunas”; <code>FROM produtos</code> diz de qual tabela. A ordem das palavras não é
+livre: o SQL tem uma gramática, e trocar a ordem produz erro. A boa notícia é que a gramática é curta e
+repetitiva.</p>
+
+<div class="trypg" data-goal="conta:select * from produtos=4;;texto:Pão francês">
+  <p class="try-task">Liste os produtos com as colunas que você quer ver — nome e preço — ordenados do
+  mais barato para o mais caro.</p>
+<pre class="sql">selec nome, preco from produtos;</pre>
+<pre class="out">
+ERROR:  syntax error at or near "selec"
+LINE 1: selec nome, preco from produtos
+        ^
+</pre>
+<pre class="solucao">select nome, preco from produtos order by preco;</pre>
+</div>
+
+<p>Uma recomendação que parece chatice e não é: em código de verdade, evite o asterisco. Liste as
+colunas. O motivo é que a tabela muda — alguém acrescenta uma coluna de imagem binária, e a sua consulta
+que “funcionava” passa a trazer megabytes por linha. Além disso, a ordem das colunas no asterisco é a
+ordem física da tabela, que ninguém garante que continue a mesma depois de uma migração. Listar colunas
+é um contrato: você recebe exatamente aquilo, na ordem que pediu. O asterisco fica para a exploração, no
+terminal, onde a conveniência vale mais que a previsibilidade.</p>
+
+<p>Repare em três detalhes da resposta. Primeiro, o cabeçalho repete os nomes das colunas que você pediu
+— e se você pedir uma expressão, o cabeçalho ganha o nome da expressão (ou <code>?column?</code>, quando
+o PostgreSQL não tem um nome melhor). Segundo, cada linha vem alinhada: números à direita, texto à
+esquerda, e o vazio de um <code>NULL</code> aparece como espaço em branco. Terceiro, no rodapé vem a
+contagem: <code>(4 rows)</code>. Essa contagem é do cliente, não do servidor, mas é a conferência mais
+rápida que existe.</p>
+
+<dl class="anatomy">
+<dt>select</dt>
+<dd>A palavra que pede dados. Vem sempre primeiro numa consulta de leitura.</dd>
+<dt>nome, preco</dt>
+<dd>A lista de colunas. O asterisco (<code>*</code>) é o atalho para “todas, na ordem da tabela”.</dd>
+<dt>from produtos</dt>
+<dd>A tabela de onde os dados saem. Sem <code>FROM</code>, você está pedindo um valor solto, não uma
+tabela.</dd>
+<dt>where</dt>
+<dd>O filtro: só as linhas em que a condição é verdadeira. Vem depois do <code>FROM</code>.</dd>
+<dt>order by</dt>
+<dd>A ordenação. Sem ele, a ordem das linhas não é garantida — pode mudar de uma execução para
+outra.</dd>
+<dt>;</dt>
+<dd>O fim do comando. É o que faz o <code>psql</code> enviar a frase ao servidor.</dd>
+</dl>
+
+<h2>6. Quando o psql reclama</h2>
+
+<p>Todo mundo erra o nome de uma tabela na primeira semana. O importante é ler a mensagem em vez de
+olhar para ela com raiva. O PostgreSQL é um dos bancos mais didáticos nesse ponto: ele diz o que está
+errado, onde está errado e, muitas vezes, o que fazer.</p>
+
+<div class="trypg" data-goal="conta:select nome from produtos=4;;texto:Pão francês">
+  <p class="try-task">Rode a consulta como está e leia o erro. Depois conserte o nome da tabela e rode de
+  novo: a lista tem de aparecer.</p>
+<pre class="sql">select nome from produto;</pre>
+<pre class="out">
+ERROR:  relation "produto" does not exist
+LINE 1: select nome from produto
+                         ^
+</pre>
+<pre class="solucao">select nome from produtos;</pre>
+</div>
+
+<p>A mensagem tem três pedaços. <code>ERROR:</code> e a frase em inglês dizem o que o servidor não
+conseguiu fazer. <code>LINE 1:</code> repete a linha do comando e o <code>^</code> aponta para o lugar
+exato onde ele parou de entender. Quando o erro é de digitação, o caret aponta para a palavra errada;
+quando é de permissão, ele aponta para o objeto que você não pode tocar. Aprender a olhar o caret
+economiza minutos por dia.</p>
+
+<p>Os três erros da primeira semana são estes: <code>relation "x" does not exist</code> (nome errado ou
+tabela em outro schema), <code>column "y" does not exist</code> (a coluna não está naquela tabela) e
+<code>syntax error at or near "…"</code> (uma palavra fora do lugar ou faltando). Todos os três apontam
+para o lugar e nenhum deles quebrou nada no banco: erro de leitura não altera dados.</p>
+
+<p>Existe um segundo nível de detalhe que quase ninguém usa e que ajuda muito quando o erro não faz
+sentido: <code>\set VERBOSITY verbose</code>. Com ele, o <code>psql</code> passa a mostrar o código do
+erro (o <em>SQLSTATE</em>, tipo <code>42P01</code>) e o arquivo-fonte do PostgreSQL onde a checagem
+aconteceu. O código é o que você pesquisa; a frase em inglês é o que você lê. Vale a pena decorar dois ou
+três: <code>42P01</code> é relação inexistente, <code>42703</code> é coluna inexistente,
+<code>23505</code> é violação de unicidade e <code>23503</code> é violação de chave estrangeira. Os dois
+últimos voltam nas aulas de constraint, porque são erros de dados, não de digitação.</p>
+
+<p>Outra coisa que confunde: o caret do erro aponta para onde o <em>parser</em> parou, e não
+necessariamente para o culpado. Em <code>select nome preco from produtos</code> (sem a vírgula), o erro é
+<code>syntax error at or near "preco"</code> e o caret fica embaixo de <code>preco</code> — mas o
+problema é a vírgula que faltou antes dele. Regra prática: olhe um token para trás do caret antes de
+sair mudando o que está embaixo dele.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A tabela está lá, mas o psql diz que não</p>
+<p>Quase sempre é <em>schema</em>: a tabela foi criada em outro gaveteiro e o <code>search_path</code> da
+sua sessão não passa por lá. Teste com <code>select * from outro_schema.produtos</code> e confira onde ela
+mora com <code>\dt *.*</code>. O conserto definitivo é <code>set search_path</code> ou qualificar o nome;
+o provisório é só qualificar na consulta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O comando “não faz nada”</p>
+<p>Você digitou, apertou Enter, e o cursor desceu uma linha sem resposta. Olhe o prompt: se ele mudou de
+<code>=#</code> para <code>-#</code>, falta ponto e vírgula. Se você digitou uma aspa sozinha, o
+<code>psql</code> continua esperando o fim do texto — e a saída é fechar com a aspa ou cancelar com
+<code>Ctrl+C</code>, que devolve o prompt sem enviar nada.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A conexão cai no meio do trabalho</p>
+<p>O <code>psql</code> avisa <code>server closed the connection unexpectedly</code>. A sessão morreu, o
+que estava em transação foi desfeito, e o que já tinha sido confirmado continua lá. Ligue de novo e
+refaça o que faltou. É por isso que transação existe — e é o assunto de uma aula inteira no Nível 2.</p>
+</div>
+
+<h2>8. As tabelas de referência da sessão</h2>
+
+<p>Duas tabelas para consultar com pressa. A primeira são os metacomandos que resolvem o dia a dia; a
+segunda, as teclas que salvam quem está começando.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Metacomandos do psql que você vai usar toda semana</caption>
+<thead><tr><th>Comando</th><th>O que mostra</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>\l</code></td><td>Os bancos do servidor</td><td>Para saber em qual banco entrar</td></tr>
+<tr><td><code>\dt</code></td><td>As tabelas do schema atual</td><td>Antes de escrever qualquer consulta</td></tr>
+<tr><td><code>\d produtos</code></td><td>Colunas, tipos, índices e constraints</td><td>Quando uma coluna “não existe”</td></tr>
+<tr><td><code>\dn</code></td><td>Os schemas</td><td>Quando a tabela não aparece no <code>\dt</code></td></tr>
+<tr><td><code>\x</code></td><td>Liga a saída “deitada” (uma coluna por linha)</td><td>Tabela larga demais para o terminal</td></tr>
+<tr><td><code>\q</code></td><td>Sai da sessão</td><td>No fim do trabalho</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Teclas e atalhos que evitam sofrimento</caption>
+<thead><tr><th>Tecla</th><th>O que faz</th><th>Detalhe</th></tr></thead>
+<tbody>
+<tr><td><code>Ctrl+C</code></td><td>Cancela o comando que está sendo digitado</td><td>Não cancela consulta já enviada</td></tr>
+<tr><td><code>Ctrl+D</code></td><td>Fecha a sessão</td><td>Mesmo efeito de <code>\q</code></td></tr>
+<tr><td><code>\g</code></td><td>Executa o que está no buffer</td><td>Útil quando falta só o ponto e vírgula</td></tr>
+<tr><td><code>\e</code></td><td>Abre o editor para escrever a consulta</td><td>O editor é o <code>$EDITOR</code></td></tr>
+<tr><td><code>\timing</code></td><td>Mostra quanto tempo cada comando levou</td><td>Liga e desliga</td></tr>
+<tr><td><code>↑</code></td><td>Traz o comando anterior</td><td>O histórico fica em <code>~/.psql_history</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>Antes de escrever, vale traduzir a pergunta em pedaços. “Quais produtos” é a lista de colunas:
+<code>nome</code> e <code>preco</code>. “Da padaria” não entra — ela quer o catálogo inteiro. “Custam
+menos de dez reais” é <code>preco &lt; 10</code>. “E ainda têm estoque” é <code>estoque &gt; 0</code>, e
+o <em>e</em> vira <code>AND</code>. “Do mais barato para o mais caro” é
+<code>order by preco</code>. Cada pedaço da frase falada tem um pedaço de SQL correspondente; quando a
+consulta não sai, quase sempre é porque um desses pedaços ficou ambíguo na cabeça — e não porque o banco
+está difícil.</p>
+
+<p>A Ana já sabe que a pergunta dela tem resposta simples, então ela nem olha o plano da consulta. Isso é
+certo: otimizar uma tabela de quatro linhas é perda de tempo. O que ela faz é conferir o resultado contra
+a realidade — o pão francês custa noventa centavos e tem duzentas unidades, então tem de aparecer; o bolo
+de fubá custa mais de dez e não pode aparecer. Comparar a resposta do banco com o que a pessoa que cuida
+da padaria sabe é o teste mais barato e mais confiável que existe, e vale para qualquer tamanho de
+tabela.</p>
+
+<p>A Ana quer responder uma pergunta simples da padaria: <em>quais produtos custam menos de dez reais e
+ainda têm estoque?</em> A consulta é curta, mas junta três coisas desta aula: o <code>SELECT</code>, o
+<code>FROM</code> e um filtro. O filtro é o <code>WHERE</code>, e ele vem depois do <code>FROM</code> —
+sempre.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco from produtos
+where preco &lt; <input data-answer="10"> and estoque > 0
+order by preco;</div>
+<p class="ex-dica">Dica: o número vai sem aspas — preço é número, não texto. Se você puser aspas, o
+PostgreSQL compara texto com número e reclama.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Nesta aula a Ana ligou no banco, viu o prompt e aprendeu a lê-lo. Descobriu que o <code>psql</code> tem
+dois tipos de comando — os de barra, que o cliente resolve sozinho, e os de SQL, que vão para o servidor
+e terminam em ponto e vírgula. Listou as tabelas, olhou a estrutura de uma delas e rodou o primeiro
+<code>SELECT</code>, com filtro e ordenação. E viu que o erro do PostgreSQL é específico: ele diz o que,
+onde e como consertar.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>\dt</code> faz?</p>
+<label><input type="radio" name="q1"> apaga a tabela mais antiga do schema</label>
+<label><input type="radio" name="q1"> lista as tabelas do schema atual, sem pedir dados ao servidor</label>
+<label><input type="radio" name="q1"> mostra o tempo de execução da última consulta</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Você digitou <code>select * from produtos</code> e o
+prompt virou <code>loja-#</code>. O que aconteceu?</p>
+<label><input type="radio" name="q2"> o banco entrou em modo de manutenção</label>
+<label><input type="radio" name="q2"> a tabela não existe</label>
+<label><input type="radio" name="q2"> falta o ponto e vírgula: o psql está esperando o fim do comando</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. A mensagem <code>column "preço" does not exist</code>
+quer dizer que…</p>
+<label><input type="radio" name="q3"> a coluna pedida não existe naquela tabela (aqui, por causa do acento)</label>
+<label><input type="radio" name="q3"> o banco está sem espaço em disco</label>
+<label><input type="radio" name="q3"> faltou permissão de leitura</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O <code>psql</code> é o cliente; o servidor é quem guarda os dados. Você liga com
+<code>psql -h localhost -U ana -d loja</code> e o prompt <code>loja=#</code> diz onde você está. Comando
+de SQL termina em ponto e vírgula; enquanto ele não vem, o prompt mostra <code>-#</code> e nada é
+enviado. Os metacomandos de barra — <code>\l</code>, <code>\dt</code>, <code>\d tabela</code>,
+<code>\x</code>, <code>\q</code> — resolvem a exploração do banco sem escrever SQL. A primeira consulta é
+<code>select colunas from tabela where condição order by coluna;</code>, e a resposta vem em tabela
+alinhada com a contagem de linhas no rodapé. Os três erros da semana são
+<code>relation … does not exist</code>, <code>column … does not exist</code> e
+<code>syntax error at or near …</code>: todos apontam a linha e o ponto com o caret. Na próxima aula, a
+Ana usa o <code>WHERE</code> a fundo e descobre por que <code>NULL</code> não é igual a nada.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

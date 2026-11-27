@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Guia PostgreSQL — do primeiro SELECT ao banco em produção | Guia PostgreSQL</title>
+<meta name="description" content="Guia PostgreSQL do zero, em português: o psql, SELECT, JOIN, índices, transações, backup e produção. As caixas rodam PostgreSQL de verdade no seu navegador.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Guia <span class="hl">PostgreSQL</span></h1>
+
+<p class="intro">A Ana tem a padaria, o caderno de pedidos e um problema que toda padaria tem: o caderno
+não responde pergunta. Quantos bolos de fubá saíram este mês? Quem comprou mais de uma vez? Qual produto
+está parado no estoque? A resposta está nos dados — e o banco é onde os dados ficam. Este guia ensina
+PostgreSQL do começo: o que é um banco, como se escreve a primeira consulta, como as tabelas se ligam,
+como o banco acha a resposta rápido, e o que fazer no dia em que ele ficar lento ou cair. Escrito em
+português, <strong>para quem nunca programou</strong>.</p>
+
+<div class="note">
+<strong>Como este guia funciona</strong>
+<ul>
+  <li>144 aulas em cinco níveis, do primeiro <code>SELECT</code> ao backup e à réplica.</li>
+  <li>Em cada aula, três caixas: você edita o SQL, clica em <strong>Rodar</strong> e vê a resposta.</li>
+  <li>As caixas <strong>rodam PostgreSQL de verdade</strong> (o mesmo código do servidor, compilado para
+  rodar no navegador). Não é simulador: a mensagem de erro que você vê é a do PostgreSQL.</li>
+  <li>Cada caixa tem uma missão e um botão <strong>Verificar</strong> que confere o estado do banco.</li>
+  <li>Toda saída de terminal que não saiu da caixa está marcada como transcrição de um servidor real.</li>
+</ul>
+</div>
+
+<h2>1. Para quem é</h2>
+
+<p>Para quem nunca programou. O guia não supõe que você saiba o que é uma tabela, uma chave ou um índice —
+ele constrói isso com a padaria como exemplo. Se você já usa SQL no trabalho, o Nível 1 vai parecer
+revisão; o Nível 2 (junções, janelas, índices, transações) e o Nível 3 (produção, backup, réplica,
+desempenho) é onde o guia fica denso.</p>
+
+<p>Só é preciso saber usar o terminal no nível de “abrir, digitar um comando e apertar Enter”. Nada de
+instalar servidor para acompanhar: as caixas rodam o banco dentro da página. Quem quiser instalar de
+verdade encontra o caminho na aula <a href="instalar.html">Instalar o PostgreSQL</a>.</p>
+
+<h2>2. O primeiro SELECT, agora</h2>
+
+<p>Este é o banco da padaria, já com clientes, produtos, pedidos e itens de pedido. A caixa abaixo tem um
+erro de propósito: a tabela está escrita no singular. Rode, leia a mensagem e conserte — é o primeiro
+passo de todo mundo.</p>
+
+<div class="trypg" data-goal="conta:select nome from produtos=4;;texto:Pão francês">
+<p class="try-task"><strong>Missão:</strong> a consulta pede a tabela <code>produto</code>, que não
+existe. Conserte o nome e rode de novo: os quatro produtos da padaria têm de aparecer.</p>
+<pre class="sql">select nome from produto;</pre>
+<pre class="out">
+ERROR:  relation "produto" does not exist
+LINE 1: select nome from produto
+                         ^
+</pre>
+<pre class="solucao">select nome from produtos;</pre>
+</div>
+
+<p>Na primeira vez, o painel baixa o PostgreSQL (uns 16 MB) e guarda no cache do navegador — depois disso,
+cada Rodar é imediato. Se a resposta demorar alguns segundos na primeira vez, é isso.</p>
+
+<h2>3. O que você vai construir</h2>
+
+<p>Ao longo dos cinco níveis, a Ana sai de “não sei o que é uma tabela” para “sei operar o banco da
+padaria em produção”. O caminho é este:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os cinco níveis, em uma linha cada</caption>
+<thead><tr><th>Nível</th><th>Aulas</th><th>O que você sai sabendo</th></tr></thead>
+<tbody>
+<tr><td>1 · Fundamentos</td><td>44</td><td>O que é banco, tabela e linha; o psql; <code>SELECT</code>, <code>WHERE</code>, <code>ORDER BY</code>; criar e mudar dados; funções de texto, número e data.</td></tr>
+<tr><td>2 · Consultas e dados</td><td>48</td><td>Juntar tabelas, agrupar, subconsultas, janelas; índices e planos; transações, isolamento e locks.</td></tr>
+<tr><td>3 · Produção</td><td>30</td><td>Integridade do esquema, VACUUM, autovacuum, consultas lentas; roles, backup, restauração, réplica, alta disponibilidade; JSONB, arrays, busca textual, partições, funções e triggers.</td></tr>
+<tr><td>Projetos</td><td>10</td><td>Dez construções guiadas, da loja completa ao cluster local.</td></tr>
+<tr><td>Referência</td><td>12</td><td>Consulta rápida: comandos do psql, tipos, funções, janelas, índices, planos, erros, privilégios, JSONB e glossário.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>4. Como estudar</h2>
+
+<p>Uma aula por vez, na ordem. Cada aula tem três caixas: a primeira quase sempre é o erro, a segunda é o
+conserto, a terceira é um caso do mundo real. Rode a caixa antes de ler o resto do texto — o seu cérebro
+aprende mais com a resposta na tela do que com a explicação antes dela. Quando a caixa tiver uma missão
+(<em>Missão:</em> em cima do editor), tente resolver antes de clicar em <strong>Ver solução</strong>.</p>
+
+<p>Quem quiser treinar sem o guia: o banco <code>loja</code> existe em todas as páginas, com as mesmas
+quatro tabelas. Invente perguntas — “qual cliente gastou mais?”, “quantos pedidos por status?” — e tente
+responder. É assim que o SQL entra na cabeça.</p>
+
+<h2>5. O que este guia não é</h2>
+
+<p>Não é um manual de administração de servidor: instalar, configurar <code>postgresql.conf</code>,
+ajustar <em>kernel</em> e operar nuvem aparecem como conceito, não como receita de produção. Não é também
+um curso de modelagem de dados corporativa — a padaria é pequena de propósito, para que o exemplo inteiro
+cabeça na tela.</p>
+
+<p>E não é um guia que finge. Onde a caixa não consegue fazer algo (conexão de rede, <code>pg_dump</code>
+de verdade, réplica entre máquinas), o texto diz que aquilo é transcrição de um servidor real, com o
+comando e a saída. Você nunca vai ver uma saída inventada passando por verdade.</p>
+
+<h2>6. Resumo</h2>
+
+<p>PostgreSQL é um banco de dados relacional: guarda dados em tabelas, com regras, e responde perguntas em
+SQL. Este guia tem 144 aulas em cinco níveis, escritas para quem nunca programou, com a padaria da Ana
+como fio condutor. As caixas rodam o banco de verdade no navegador e conferem o resultado com uma missão.
+Comece por <a href="introducao.html">O que é PostgreSQL</a>, ou vá direto para
+<a href="primeiro-psql.html">O primeiro psql</a> se você já quer digitar.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>
