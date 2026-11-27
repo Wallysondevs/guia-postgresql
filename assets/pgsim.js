@@ -10,6 +10,11 @@
  */
 
 export const VERSAO = "PostgreSQL 19.0";
+
+/* log de diagnóstico: só quando o testador pede, e nunca no Node (que não tem window) */
+function depurar(...partes) {
+  if (typeof window !== "undefined" && window.__PGDEBUG) console.log("[pg]", ...partes);
+}
 export const FUSO = "America/Sao_Paulo";
 
 /* ------------------------------------------------------------------ sementes */
@@ -76,9 +81,9 @@ let sementeAtual = null;
 
 async function carregarModulo() {
   if (!moduloPglite) {
-    if (window.__PGDEBUG) console.log("[pg] importando o módulo");
+    depurar("importando o módulo");
     moduloPglite = await import("./pglite/index.js");
-    if (window.__PGDEBUG) console.log("[pg] módulo importado");
+    depurar("módulo importado");
   }
   return moduloPglite;
 }
@@ -86,9 +91,9 @@ async function carregarModulo() {
 async function abrirBanco() {
   if (banco) return banco;
   const { PGlite } = await carregarModulo();
-  if (window.__PGDEBUG) console.log("[pg] criando o banco");
+  depurar("criando o banco");
   banco = await PGlite.create();
-  if (window.__PGDEBUG) console.log("[pg] banco criado");
+  depurar("banco criado");
   await banco.exec("set time zone '" + FUSO + "'");
   return banco;
 }
@@ -569,7 +574,7 @@ function montarCaixa(caixa) {
       try { await emAndamento; } catch (e) { /* a rodada anterior falhou; a nova tenta de novo */ }
     }
     codigoEmAndamento = texto;
-    if (window.__PGDEBUG) console.log("[pg] rodada começou", JSON.stringify(texto.slice(0, 24)));
+    depurar("rodada começou", JSON.stringify(texto.slice(0, 24)));
     status.className = "try-status";
     status.textContent = "rodando…";
     emAndamento = (async () => {
@@ -577,12 +582,12 @@ function montarCaixa(caixa) {
         const primeira = !banco;
         if (primeira) status.textContent = "carregando o PostgreSQL de verdade (16 MB, uma vez; depois fica no cache)…";
         const r = await rodar(codigo(), { meta, seed });
-        if (window.__PGDEBUG) console.log("[pg] rodada terminou", JSON.stringify(String(r.saida).slice(0, 24)));
+        depurar("rodada terminou", JSON.stringify(String(r.saida).slice(0, 24)));
         pintar(r.saida, /^ERROR:/m.test(r.saida));
         status.textContent = "";
         return r;
       } catch (e) {
-        if (window.__PGDEBUG) console.log("[pg] rodada FALHOU", String(e && e.message || e).slice(0, 120));
+        depurar("rodada FALHOU", String(e && e.message || e).slice(0, 120));
         pintar("ERROR:  " + String(e.message || e), true);
         return { ok: false, motivo: String(e.message || e) };
       } finally {

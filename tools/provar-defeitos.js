@@ -2,7 +2,7 @@
 /* provar-defeitos.js — prova que o testador REPROVA quando o guia tem defeito.
  *
  * Um testador que só diz "ok" não serve para nada. Este script pega a aula-modelo
- * (primeiro-pod.html), injeta um defeito de cada vez numa cópia em tmp/defeitos/ e chama o
+ * (primeiro-psql.html), injeta um defeito de cada vez numa cópia em tmp/defeitos/ e chama o
  * testador de verdade. Se o testador NÃO reprovar, é o testador que está errado.
  *
  *   node tools/provar-defeitos.js            roda todos os defeitos
@@ -19,11 +19,11 @@ const cp = require("child_process");
 const N = require("./nucleo");
 
 const RAIZ = N.RAIZ;
-const MODELO = path.join(RAIZ, "primeiro-pod.html");
+const MODELO = path.join(RAIZ, "primeiro-psql.html");
 const PASTA = path.join(RAIZ, "tmp/defeitos");
 const verboso = process.argv.includes("-v") || process.argv.includes("--verboso");
 
-const CAIXA = '<div class="tryk8s"';
+const CAIXA = '<div class="trypg"';
 const PAGER = '<div class="pager"></div>';
 
 /* troca a meta de uma caixa, achando pelo começo do HTML dela */
@@ -50,9 +50,9 @@ const DEFEITOS = [
     semSim: true
   },
   {
-    nome: "title sem | Guia Kubernetes",
-    espera: /\| Guia Kubernetes/,
-    html: (h) => h.replace(/\| Guia Kubernetes<\/title>/, "— Kubernetes</title>"),
+    nome: "title sem | Guia PostgreSQL",
+    espera: /\| Guia PostgreSQL/,
+    html: (h) => h.replace(/\| Guia PostgreSQL<\/title>/, "— PostgreSQL</title>"),
     semSim: true
   },
   {
@@ -69,19 +69,19 @@ const DEFEITOS = [
   {
     nome: "caixa sem data-goal",
     espera: /data-goal/,
-    html: (h) => h.replace(' data-goal="conta:pods=1;;campo:Pod/cardapio|spec.containers.0.image=cardapio:1.0;;texto:Running"', ""),
+    html: (h) => h.replace(' data-goal="texto:BASE TABLE;;texto:produtos;;texto:itens_pedido"', ""),
     semSim: true
   },
   {
     nome: "passo de meta desconhecido",
     espera: /passo de meta desconhecido/,
-    html: (h) => h.replace('data-goal="conta:pods=1;;campo:Pod/cardapio|spec.containers.0.image=cardapio:1.0;;texto:Running"', 'data-goal="status:200"'),
+    html: (h) => h.replace('data-goal="texto:BASE TABLE;;texto:produtos;;texto:itens_pedido"', 'data-goal="status:200"'),
     semSim: true
   },
   {
     nome: "meta que o inicial já cumpre",
-    espera: /INICIAL já cumpre/,
-    html: (h) => h.replace('kubectl run cardapio --image=nginx:1.29', 'kubectl run cardapio --image=cardapio:1.0')
+    espera: /INICIAL já cumpre |SOLUÇÃO não cumpre/,
+    html: (h) => h.replace('data-goal="conta:select * from produtos=4;;texto:Pão francês"', 'data-goal="texto:?column?"')
   },
   {
     nome: "caixa sem pre.out",
@@ -94,18 +94,23 @@ const DEFEITOS = [
     semSim: true
   },
   {
-    nome: "< sem escape dentro de pre.yaml",
+    nome: "< sem escape dentro de pre.sql",
     espera: /&lt;|escape/,
-    html: (h) => h.replace('      image: nginx:1.29\n      ports:', '      image: nginx:1.29\n      <ports>:'),
+    html: (h) => h.replace('<pre class="sql">select 1;</pre>', '<pre class="sql">select 1 < 2;</pre>'),
     semSim: true
   },
   {
     nome: "menos de 3 caixas",
     espera: /3 caixa|caixa\(s\)/,
     html: (h) => h
-      .replace('<div class="tryk8s" data-modo="terminal" data-goal="texto:Status:', '<div class="caixa" data-modo="terminal" data-goal="texto:Status:')
-      .replace('<div class="tryk8s" data-goal="objeto:Pod/cardapio;;texto:Running">', '<div class="caixa" data-goal="objeto:Pod/cardapio;;texto:Running">')
-      .replace('<div class="tryk8s" data-goal="texto:Running;;campo:Pod/forno', '<div class="caixa" data-goal="texto:Running;;campo:Pod/forno'),
+      .replace('<div class="trypg" data-goal="conta:select * from produtos=4;;texto:Pão francês">', '<div class="caixa" data-goal="conta:select * from produtos=4;;texto:Pão francês">')
+      .replace('<div class="trypg" data-goal="conta:select nome from produtos=4;;texto:Pão francês">', '<div class="caixa" data-goal="conta:select nome from produtos=4;;texto:Pão francês">'),
+    semSim: true
+  },
+  {
+    nome: "menos de 2 pre.term",
+    espera: /pre\.term/,
+    html: (h) => h.replace(/<pre class="term">[\s\S]*?<\/pre>\s*/, ""),
     semSim: true
   },
   {
@@ -131,7 +136,7 @@ const DEFEITOS = [
     espera: /numerados/,
     aviso: true,
     html: (h) => {
-      const novo = h.replace("<h2>2. O que é um pod, na prática</h2>", "<h2>O que é um pod, na prática</h2>");
+      const novo = h.replace("<h2>2. Ligando no banco</h2>", "<h2>Ligando no banco</h2>");
       if (novo === h) throw new Error("não achei o h2 2");
       return novo;
     },
@@ -140,7 +145,7 @@ const DEFEITOS = [
   {
     nome: "privacidade: nome do dono da máquina",
     espera: /dono da máquina|proibid/i,
-    html: (h) => h.replace("A Ana já sabe que o Kubernetes existe", "O Wallyson já sabe que o Kubernetes existe"),
+    html: (h) => h.replace("A Ana já sabe o que é um banco de dados", "O Wallyson já sabe o que é um banco de dados"),
     semSim: true
   }
 ];
