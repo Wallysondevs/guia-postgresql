@@ -422,8 +422,11 @@ async function conferePasso(db, passo, saida) {
 export async function executar(codigo, extras) {
   const opts = extras || {};
   const db = await abrirBanco();
-  /* uma caixa nunca herda transação (nem transação abortada) da rodada anterior */
+  /* uma caixa nunca herda transação, papel nem configuração da rodada anterior:
+     sem isto, um `set enable_seqscan = off` de uma página mudava o plano da seguinte */
   try { await db.exec("rollback"); } catch (e) { /* não havia transação aberta */ }
+  try { await db.exec("reset all"); } catch (e) { /* nada a resetar */ }
+  try { await db.exec("reset role"); } catch (e) { /* nenhum papel assumido */ }
   sementeAtual = null;
   await aplicarSemente(opts.seed || "loja");
   const comandos = dividir(codigo);

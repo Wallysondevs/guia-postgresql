@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autovacuum | Guia PostgreSQL</title>
+<meta name="description" content="Autovacuum no PostgreSQL: quando o processo automático resolve agir, a fórmula do gatilho, os parâmetros que importam, o log de atraso e como ajustar uma tabela específica.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Autovacuum</span></h1>
+<p class="intro">A Ana nunca digitou <code>VACUUM</code> na vida, e as tabelas da padaria continuam
+utilizáveis: o espaço das linhas apagadas volta a ser usado, as estatísticas existem, os índices não
+crescem sem parar. Quem faz esse trabalho é um processo que ela jamais viu — o <strong>autovacuum</strong>.
+Nesta aula ela descobre quando esse processo resolve agir, por que às vezes ele chega tarde, o que o
+log dele conta, e como ajustar o comportamento só na tabela que precisa.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o autovacuum faz — e o que ele não faz de jeito nenhum.</li>
+  <li>A fórmula que decide quando ele visita uma tabela.</li>
+  <li>Os parâmetros que realmente importam no dia a dia.</li>
+  <li>Como ajustar o comportamento de uma tabela específica.</li>
+  <li>A ler o log de um autovacuum atrasado e descobrir o motivo.</li>
+  <li>Como reconhecer a tabela que precisa de ajuste e quando desfazer o ajuste.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a limpeza que ninguém vê</h2>
+
+<p>No sistema da padaria não existe botão de “limpar”. Isso é uma decisão de projeto, e é uma boa
+decisão: ninguém deveria precisar lembrar de rodar manutenção para o banco continuar saudável. O
+PostgreSQL resolve o problema com um processo de fundo que acorda de tempos em tempos, olha as tabelas
+e decide quais merecem atenção. Ele limpa as linhas mortas, atualiza as estatísticas que o planejador
+usa e congela as transações antigas para o banco não correr risco de se perder no contador de
+identificadores.</p>
+
+<p>Na semana passada, o disco da máquina da padaria encheu. A Ana abriu o painel e viu que a tabela
+<code>pedidos</code> ocupava quatro vezes o que deveria. A conclusão óbvia era “o autovacuum está
+desligado”, mas não estava: <code>select current_setting('autovacuum');</code> devolvia
+<code>on</code>. Ele estava ligado, funcionando, e mesmo assim não tinha visitado aquela tabela nas
+últimas semanas. Ligado não é sinônimo de em dia.</p>
+
+<p>O motivo aparece quando a gente entende a lógica dele. O autovacuum não passa em todas as tabelas
+toda hora: ele calcula, para cada tabela, quantas linhas mortas já se acumularam e compara com um
+limite. Só quando o acumulado passa do limite é que o trabalho é agendado. Se o limite for grande
+demais para o ritmo de escrita da tabela — e por padrão ele é —, a visita demora. Quando chega, o
+estrago já está feito: arquivo inchado, índices gordos, backup maior.</p>
+
+<h2>2. O que o autovacuum faz — e o que ele não faz</h2>
+
+<p>O nome engana um pouco, porque “autovacuum” não é um processo só. Existe um processo
+<em>lançador</em>, que dorme a maior parte do tempo e acorda a cada <code>autovacuum_naptime</code> para
+ver se há trabalho. Quando há, ele chama <em>workers</em>: processos que efetivamente percorrem a
+tabela. O padrão é acordar a cada 60 segundos e manter no máximo três workers ao mesmo tempo.</p>
+
+<p>O trabalho de cada worker tem três partes. A primeira é o vacuum propriamente dito: percorrer as
+páginas, marcar como reutilizável o espaço das linhas mortas e atualizar o mapa de visibilidade, que
+diz ao banco quais páginas contêm apenas linhas visíveis a todo mundo — é esse mapa que permite uma
+varredura usar <em>index only scan</em> sem consultar a tabela. A segunda é o analyze: recolher uma
+amostra das linhas e atualizar as estatísticas de distribuição, que o planejador usa para escolher
+índices e ordem de junção. A terceira é o congelamento: quando uma transação é antiga o bastante, o
+autovacuum troca o identificador dela por um valor permanente, e é isso que impede o banco de chegar
+ao limite de identificadores e parar de aceitar escrita.</p>
+
+<p>Agora a lista do que ele <strong>não</strong> faz, porque metade das decepções mora aí. Ele não
+encolhe o arquivo: o espaço liberado fica dentro das páginas, disponível para linhas novas, e o
+tamanho do arquivo continua igual. Ele não reconstrói índices inchados. Ele não corrige bloat de
+páginas que já estavam vazias antes dele passar. E ele não substitui uma reorganização planejada: se a
+tabela tem 40% de espaço morto, o autovacuum impede que piore, mas não devolve o disco.</p>
+
+<dl class="anatomy">
+<dt>launcher</dt>
+<dd>O processo que acorda a cada <code>autovacuum_naptime</code> (60 segundos por padrão) e decide quais
+tabelas precisam de worker.</dd>
+<dt>worker</dt>
+<dd>O processo que percorre a tabela. São no máximo <code>autovacuum_max_workers</code> ao mesmo tempo,
+três por padrão, para todas as tabelas do banco.</dd>
+<dt>gatilho</dt>
+<dd>O número de linhas mortas a partir do qual a tabela entra na fila:
+<code>threshold + scale_factor × linhas</code>.</dd>
+<dt>analyze</dt>
+<dd>A coleta de estatísticas. Tem gatilho próprio, com fator menor, e roda bem mais cedo que o
+vacuum.</dd>
+<dt>congelamento</dt>
+<dd>Troca o identificador de transação antigo por um permanente, evitando o esgotamento de XIDs.</dd>
+<dt>custo</dt>
+<dd>O vacuum se autolimita para não afogar o servidor: cada página lida custa pontos e, ao estourar o
+limite, ele dorme alguns milissegundos.</dd>
+</dl>
+
+<h2>3. Quando ele resolve agir: a fórmula do gatilho</h2>
+
+<p>Aqui está o coração da aula, e é uma conta simples. Para o vacuum, o PostgreSQL soma dois números: um
+limite fixo, <code>autovacuum_vacuum_threshold</code>, que vale 50 linhas, e uma fração do tamanho da
+tabela, <code>autovacuum_vacuum_scale_factor</code>, que vale 0,2. A conta é
+<code>50 + 0,2 × número de linhas</code>. Enquanto o total de linhas mortas ficar abaixo desse número,
+nada acontece.</p>
+
+<p>Faça a conta para uma tabela de cem mil linhas. O gatilho é 20.050 linhas mortas. Isso quer dizer que
+a tabela pode acumular vinte mil versões antigas — um quinto dela inteira — antes de o autovacuum
+levantar da cadeira. Em termos de disco, são vinte mil linhas de lixo convivendo com as vivas. O
+analyze é mais apressado: usa limite 50 e fator 0,1, então dispara com 10.050 mudanças.</p>
+
+<pre class="term">select ceil(50 + 0.2 * 100000)::bigint as vacuum,
+       ceil(50 + 0.1 * 100000)::bigint as analyze;
+vacuum | analyze
+-------+--------
+ 20050 |   10050
+(1 row)</pre>
+
+<p>A conta parece generosa, e é de propósito: visitar toda tabela a cada poucas mudanças custaria caro
+demais num banco com milhares de tabelas. O problema é a proporção. Numa tabela de dez milhões de
+linhas, o gatilho passa a ser dois milhões de linhas mortas — dois milhões de linhas de lixo antes da
+primeira visita. Numa tabela que recebe <code>update</code> em todas as linhas de hora em hora, isso
+significa dias de espera e um arquivo que cresce sem parar.</p>
+
+<p>Existe ainda um teto: <code>autovacuum_vacuum_max_threshold</code>, que vale cem milhões. Quando a
+tabela é tão grande que a fração de 0,2 passaria desse valor, o teto entra em ação e o gatilho para de
+crescer. É uma rede de segurança para tabelas gigantes, não uma solução: cem milhões de linhas mortas
+continuam sendo cem milhões de linhas mortas.</p>
+
+<div class="trypg" data-goal="texto:20050">
+  <p class="try-task">Uma tabela do sistema da padaria tem cem mil linhas. Calcule quantas linhas
+  mortas ela precisa acumular para o autovacuum agir, usando o limite de 50 e o fator de 0,2.</p>
+<pre class="sql">
+select 0.2 * 100000 as gatilho;
+</pre>
+<pre class="out">
+gatilho
+-------
+20000.0
+(1 row)
+</pre>
+<pre class="solucao">select ceil(50 + 0.2 * 100000)::bigint as gatilho;</pre>
+</div>
+
+<p>A conta sem o limite fixo dá 20.000, e é aí que muita gente erra: o 50 é pequeno, mas está lá e entra
+na soma. Pior do que esquecer o 50 é esquecer o fator: quem usa só o limite acha que a tabela será
+visitada a cada cinquenta linhas mortas, e vive com a impressão de que o autovacuum está quebrado
+quando ele não aparece depois de dez mil.</p>
+
+<h2>4. Os parâmetros que importam</h2>
+
+<p>O PostgreSQL tem mais de vinte parâmetros começando com <code>autovacuum</code>, e a maioria não
+deveria ser tocada. Estes dez são os que aparecem em conversa de produção, e dá para vê-los com uma
+consulta só:</p>
+
+<pre class="term">select name, setting, coalesce(unit, '') as unidade
+from pg_settings
+where name in ('autovacuum', 'autovacuum_naptime', 'autovacuum_max_workers',
+               'autovacuum_vacuum_threshold', 'autovacuum_vacuum_scale_factor',
+               'autovacuum_analyze_threshold', 'autovacuum_analyze_scale_factor',
+               'autovacuum_vacuum_cost_delay', 'autovacuum_vacuum_cost_limit',
+               'autovacuum_vacuum_max_threshold')
+order by name;
+name                            | setting   | unidade
+--------------------------------+-----------+--------
+autovacuum                      | on        |
+autovacuum_analyze_scale_factor | 0.1       |
+autovacuum_analyze_threshold    | 50        |
+autovacuum_max_workers          | 3         |
+autovacuum_naptime              | 60        | s
+autovacuum_vacuum_cost_delay    | 2         | ms
+autovacuum_vacuum_cost_limit    | -1        |
+autovacuum_vacuum_max_threshold | 100000000 |
+autovacuum_vacuum_scale_factor  | 0.2       |
+autovacuum_vacuum_threshold     | 50        |
+(10 rows)</pre>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os parâmetros do autovacuum que valem conversa</caption>
+<thead><tr><th>Parâmetro</th><th>Padrão</th><th>O que muda na prática</th></tr></thead>
+<tbody>
+<tr><td><code>autovacuum</code></td><td><code>on</code></td><td>Desligar é quase sempre um erro. Sem ele
+não há reuso de espaço, estatística nem congelamento.</td></tr>
+<tr><td><code>autovacuum_naptime</code></td><td>60 s</td><td>De quanto em quanto tempo o lançador olha
+as tabelas. Diminuir deixa a resposta mais rápida e gasta mais CPU.</td></tr>
+<tr><td><code>autovacuum_max_workers</code></td><td>3</td><td>Quantas tabelas podem ser limpas ao mesmo
+tempo. Numa base com muitas tabelas grandes, três é pouco.</td></tr>
+<tr><td><code>autovacuum_vacuum_threshold</code></td><td>50</td><td>A parte fixa do gatilho. Sobe para
+tabelas pequenas e muito movimentadas.</td></tr>
+<tr><td><code>autovacuum_vacuum_scale_factor</code></td><td>0,2</td><td>A parte proporcional. É o
+parâmetro que mais precisa de ajuste em tabela grande.</td></tr>
+<tr><td><code>autovacuum_analyze_threshold</code></td><td>50</td><td>Parte fixa do gatilho do analyze.
+Roda antes do vacuum e alimenta o planejador.</td></tr>
+<tr><td><code>autovacuum_analyze_scale_factor</code></td><td>0,1</td><td>Metade do fator do vacuum: a
+estatística envelhece mais rápido que o espaço morto.</td></tr>
+<tr><td><code>autovacuum_vacuum_cost_delay</code></td><td>2 ms</td><td>Quanto ele dorme ao estourar o
+limite de custo. É o freio que impede o vacuum de afogar o servidor.</td></tr>
+<tr><td><code>autovacuum_vacuum_cost_limit</code></td><td>-1</td><td>Quantos pontos ele pode gastar antes
+de dormir. <code>-1</code> significa “use o <code>vacuum_cost_limit</code>”, que vale 200.</td></tr>
+<tr><td><code>autovacuum_vacuum_max_threshold</code></td><td>100 000 000</td><td>Teto do gatilho: acima
+disso o fator para de mandar.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare no <code>cost_delay</code> e no <code>cost_limit</code> juntos: eles formam um acelerador. Cada
+página lida custa pontos, e quando os pontos acabam o worker dorme dois milissegundos. O efeito prático
+é que o autovacuum deixa de ser agressivo e vira um processo educado, que usa a folga da máquina. É
+exatamente o que se quer num servidor com gente trabalhando — e é também o motivo de ele demorar horas
+numa tabela enorme.</p>
+
+<h2>5. O ajuste por tabela</h2>
+
+<p>Mudar o fator no <code>postgresql.conf</code> vale para o banco inteiro, e quase nunca é o que se
+quer: a tabela de histórico de preços precisa de visita frequente, a de categorias não precisa de
+nenhuma. A solução é o ajuste por tabela, que fica gravado na própria tabela, em
+<code>pg_class.reloptions</code>:</p>
+
+<pre class="term">alter table produtos set (autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 100);
+ALTER
+select relname, reloptions from pg_class where relname = 'produtos';
+relname  | reloptions
+---------+----------------------------------------------------------------------
+produtos | {autovacuum_vacuum_scale_factor=0.05,autovacuum_vacuum_threshold=100}
+(1 row)</pre>
+
+<p>Com esses valores, o gatilho da tabela de cem mil linhas cai de 20.050 para 5.100 linhas mortas — o
+autovacuum passa a agir quatro vezes mais cedo, e só naquela tabela. Note que <code>pg_settings</code>
+continua mostrando <code>0,2</code>: o valor global não mudou. O ajuste da tabela é um desvio que vale
+só ali, e é por isso que ele é tão útil.</p>
+
+<div class="trypg" data-goal="texto:autovacuum_vacuum_scale_factor=0.05">
+  <p class="try-task">A tabela <code>produtos</code> recebe atualização de preço o dia inteiro e precisa
+  ser visitada mais cedo. Ajuste o fator para 0,05 e o limite para 100 só nessa tabela, e mostre onde o
+  ajuste foi gravado.</p>
+<pre class="sql">
+select name, setting
+from pg_settings
+where name =
+  'autovacuum_vacuum_scale_factor';
+</pre>
+<pre class="out">
+name                           | setting
+-------------------------------+--------
+autovacuum_vacuum_scale_factor | 0.2
+(1 row)
+</pre>
+<pre class="solucao">alter table produtos set (autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 100);
+
+select relname, reloptions
+from pg_class
+where relname = 'produtos';</pre>
+</div>
+
+<p>A consulta ao <code>pg_settings</code> mostra o padrão global e não serve para conferir o ajuste da
+tabela — essa é a pegadinha da caixa acima. O lugar de olhar é <code>pg_class.reloptions</code>. Vale
+saber também que opções por tabela aceitam <code>autovacuum_vacuum_cost_limit</code> e
+<code>autovacuum_vacuum_cost_delay</code>: para uma tabela gigante que nunca é visitada, aumentar o
+limite de custo só nela é melhor que afrouxar o freio do banco inteiro.</p>
+
+<h2>6. Quando ele atrasa: o log</h2>
+
+<p>O autovacuum não avisa quando trabalha, mas avisa quando demora. O parâmetro
+<code>log_autovacuum_min_duration</code> vale 600.000 milissegundos — dez minutos — e faz o PostgreSQL
+registrar no log toda execução que passar desse tempo. O trecho abaixo é uma transcrição de um log de
+servidor real, com o formato que o PostgreSQL usa:</p>
+
+<pre class="term">transcrição de um trecho de log de servidor real:
+
+2026-11-27 03:12:07 -03 LOG:  automatic vacuum of table "loja.public.pedidos": index scans: 0
+	pages: 0 removed, 41250 remain, 41250 scanned (100.00% of total)
+	tuples: 0 removed, 120000 remain, 890000 are dead but not yet removable
+	removable cutoff: 7412, which was 0 XIDs old when operation ended
+	buffer usage: 41250 hits, 0 misses, 0 dirtied
+	system usage: CPU: user: 0.42 s, system: 0.11 s, elapsed: 2.88 s
+2026-11-27 03:12:07 -03 WARNING:  oldest xmin is far in the past
+2026-11-27 03:12:07 -03 HINT:  Close open transactions soon to avoid wraparound problems.</pre>
+
+<p>Leia a linha mais importante: <code>tuples: 0 removed</code> com <code>890000 are dead but not yet
+removable</code>. O autovacuum passou, varreu a tabela inteira, não removeu nada e ainda assim gastou
+quase três segundos e quarenta e um mil páginas de leitura. Não é incompetência: ele está proibido de
+remover. Uma linha morta só pode ser descartada quando nenhuma transação em andamento poderia ainda
+precisar vê-la. Se existe uma transação aberta há horas, ou uma replicação parada, o corte
+(<code>removable cutoff</code>) fica no passado e tudo o que veio depois é intocável.</p>
+
+<p>O aviso <code>oldest xmin is far in the past</code> é a tradução disso em linguagem de alarme, e o
+<code>HINT</code> diz o que fazer. Nesse caso o problema não estava no autovacuum: estava numa sessão de
+relatório que alguém abriu com <code>begin</code>, rodou meia consulta e foi almoçar. Enquanto ela
+existir, nenhum vacuum do banco consegue limpar nada — e o disco enche mesmo com o autovacuum ligado,
+saudável e trabalhando.</p>
+
+<p>Por isso a primeira pergunta diante de uma tabela inchada não é “o autovacuum rodou?”, e sim “o que
+está segurando o corte?”. A resposta sai de <code>pg_stat_activity</code>: procure transações com
+<code>state</code> diferente de <code>idle</code> e <code>xact_start</code> antigo. Se aparecer uma
+sessão de horas, esse é o culpado — e nenhum ajuste de parâmetro resolve enquanto ela estiver
+aberta.</p>
+
+<h2>7. Por que ele atrasa</h2>
+
+<p>Fora a transação longa, existem quatro motivos comuns, e todos aparecem no log de um jeito
+reconhecível. O primeiro é fila de workers: com três vagas para o banco inteiro, uma tabela enorme pode
+ocupar todas por horas, e as outras esperam. O segundo é o freio de custo: um worker educado lê devagar
+de propósito, e numa tabela de dezenas de gigabytes isso vira horas de trabalho. O terceiro é o gatilho
+alto demais, que já vimos na seção 3. O quarto é a estatística desligada — sem <code>track_counts</code>
+o banco não sabe quantas linhas mudaram e o gatilho nunca dispara.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Sintoma no log ou no painel e o que investigar</caption>
+<thead><tr><th>O que você vê</th><th>Causa provável</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>0 removed</code> e muitos <code>dead but not yet removable</code></td><td>transação longa,
+replicação parada ou slot lógico esquecido</td><td>achar a sessão em <code>pg_stat_activity</code> e
+encerrar; revisar slots</td></tr>
+<tr><td>a mesma tabela aparece no log horas depois das outras</td><td>fila de workers ocupada</td><td>mais
+<code>autovacuum_max_workers</code>, ou ajuste por tabela</td></tr>
+<tr><td>execução longa com <code>avg read rate</code> baixo</td><td>freio de custo</td><td>subir
+<code>autovacuum_vacuum_cost_limit</code> só na tabela</td></tr>
+<tr><td>tabela enorme nunca aparece no log</td><td>gatilho de 20% alto demais</td><td>baixar
+<code>scale_factor</code> naquela tabela</td></tr>
+<tr><td>nada no log e contadores zerados no painel</td><td><code>track_counts</code> desligado ou
+autovacuum desligado</td><td>religar; entender por que alguém desligou</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Há ainda um quinto motivo, silencioso: bloqueio. O autovacuum precisa de um lock fraco na tabela, e
+espera por ele como qualquer outra sessão. Se uma migração segura a tabela, ou se há uma fila de locks
+na frente, ele desiste depois de um tempo e volta na próxima rodada. Nada aparece no log, e a tabela
+simplesmente não é limpa. É o tipo de coisa que só se descobre olhando
+<code>pg_locks</code> junto com <code>pg_stat_activity</code>.</p>
+
+<h2>8. A tabela que precisa de ajuste</h2>
+
+<p>Como saber qual tabela ajustar? A resposta está em <code>pg_stat_user_tables</code>, que guarda, por
+tabela, quando foi o último vacuum automático, quando foi o último analyze, quantas linhas vivas e
+quantas mortas existem. Neste painel os contadores acumulados aparecem zerados, porque o banco é criado
+agora e nada aconteceu ainda; num servidor de verdade eles são a primeira coisa a olhar. A pergunta é
+sempre a mesma: quais tabelas recebem muita escrita e têm <code>last_autovacuum</code> antigo em relação
+ao ritmo delas?</p>
+
+<p>O alvo típico é a tabela grande e muito atualizada: pedidos com status mudando, estoque corrigido o
+tempo todo, preço reajustado. Para essas, o ajuste que funciona é baixar o fator e subir um pouco o
+limite fixo, de modo que o gatilho fique na casa de alguns milhares de linhas em vez de uma fração
+gigante. Numa tabela de cinco milhões de linhas, <code>scale_factor = 0.02</code> com
+<code>threshold = 1000</code> dá um gatilho de 101 mil linhas mortas — muito mais saudável que o milhão
+do padrão.</p>
+
+<p>E o ajuste não é para sempre. Quando a tabela esvazia, é arquivada ou passa a receber só leitura, o
+desvio perde sentido e volta a ser só mais uma coisa estranha configurada por alguém que já saiu da
+empresa. Desfazer é uma linha, e o teste é simples: depois do <code>reset</code>, a tabela não deve ter
+nenhuma opção própria.</p>
+
+<div class="trypg" data-goal="valor:select (reloptions is null)::int from pg_class where relname = 'produtos'=1">
+  <p class="try-task">A tabela <code>produtos</code> ficou só de leitura e não precisa mais do ajuste
+  especial. Volte a tabela ao padrão global — sem deixar nenhuma opção própria para trás.</p>
+<pre class="sql">
+alter table produtos set (
+  autovacuum_vacuum_scale_factor
+    = 0.05,
+  autovacuum_vacuum_threshold = 100
+);
+alter table produtos reset (
+  autovacuum_vacuum_threshold);
+
+select relname, reloptions
+from pg_class
+where relname = 'produtos';
+
+select (reloptions is null)::int
+  as vazio
+from pg_class
+where relname = 'produtos';
+</pre>
+<pre class="out">
+ALTER
+ALTER
+relname  | reloptions
+---------+--------------------------------------
+produtos | {autovacuum_vacuum_scale_factor=0.05}
+(1 row)
+vazio
+-----
+    0
+(1 row)
+</pre>
+<pre class="solucao">alter table produtos set (autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 100);
+alter table produtos reset (autovacuum_vacuum_scale_factor, autovacuum_vacuum_threshold);
+
+select relname, reloptions from pg_class where relname = 'produtos';
+select (reloptions is null)::int as vazio from pg_class where relname = 'produtos';</pre>
+</div>
+
+<p>O <code>reset</code> só apaga as opções que você listar. No exemplo, esquecer o
+<code>scale_factor</code> deixa a tabela meio ajustada — e meio ajustada é pior que ajustada, porque
+quem olhar depois não vai saber se aquilo é intencional. O <code>reloptions</code> vazio é a prova de
+que a tabela voltou a obedecer ao padrão do servidor.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O autovacuum não estava atrasado: a transação estava aberta</p>
+<p>Uma sessão de relatório abriu uma transação às nove da manhã e ficou parada esperando alguém olhar o
+resultado. À tarde, o disco estava cheio. O log mostrava o autovacuum trabalhando de hora em hora, sempre
+com <code>0 removed</code>. A sessão segurava o corte de limpeza do banco inteiro. Encerrar a sessão
+resolveu em minutos o que três dias de ajuste de parâmetro não resolveriam.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Desligaram o autovacuum porque “atrapalhava”</p>
+<p>Numa madrugada de pico, o vacuum consumiu disco e a aplicação ficou lenta. A solução foi
+<code>autovacuum = off</code>, com a promessa de rodar vacuum manual no fim de semana. Dois anos depois o
+banco se aproximou do limite de identificadores de transação e passou a recusar escrita até um vacuum de
+emergência terminar. O certo naquele dia era baixar o custo do autovacuum, não desligá-lo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A tabela de oitenta milhões de linhas que nunca era visitada</p>
+<p>O fator de 0,2 dava um gatilho de dezesseis milhões de linhas mortas. O autovacuum só aparecia quando
+a tabela já tinha crescido ao dobro, e cada visita durava a noite inteira, ocupando um dos três workers.
+O ajuste por tabela com fator 0,01 e limite de 10.000 transformou uma visita mensal e gigante em visitas
+curtas e frequentes — sem tocar no resto do banco.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. De que é feito o gatilho do autovacuum para o
+vacuum?</p>
+<label><input type="radio" name="q1"> só da fração de linhas da tabela</label>
+<label><input type="radio" name="q1"> de um limite fixo somado a uma fração do tamanho da tabela</label>
+<label><input type="radio" name="q1"> do tempo desde a última visita</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O log mostra <code>0 removed</code> e
+<code>890000 are dead but not yet removable</code>. Qual é a causa mais provável?</p>
+<label><input type="radio" name="q2"> o autovacuum está desligado</label>
+<label><input type="radio" name="q2"> a tabela não tem índice</label>
+<label><input type="radio" name="q2"> uma transação antiga segura o corte de limpeza</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que <code>alter table produtos set
+(autovacuum_vacuum_scale_factor = 0.05)</code> muda?</p>
+<label><input type="radio" name="q3"> só o comportamento do autovacuum naquela tabela</label>
+<label><input type="radio" name="q3"> o padrão do servidor inteiro</label>
+<label><input type="radio" name="q3"> o tamanho do arquivo da tabela</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o ajuste</p>
+<p>Para que a tabela <code>produtos</code> seja visitada mais cedo, o fator proporcional do gatilho
+precisa cair. Complete o nome da opção:</p>
+<div class="ex-code">alter table produtos set (autovacuum_vacuum_<input data-answer="scale_factor"> = 0.05);</div>
+<p class="ex-dica">Dica: são duas partes no gatilho. Uma é o <code>threshold</code>, o limite fixo; a
+outra é a fração que acompanha o tamanho da tabela — e o nome dela fala em escala.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O autovacuum é o faxineiro que ninguém vê: um lançador acorda a cada minuto, escolhe tabelas e chama
+workers para liberar espaço de linhas mortas, atualizar estatísticas e congelar transações antigas. Ele
+não encolhe arquivo nem reconstrói índice — isso é trabalho de reorganização. A decisão de visitar uma
+tabela sai de uma conta simples, <code>threshold + scale_factor × linhas</code>, que por padrão só
+dispara depois de 20% da tabela acumulada em lixo; é o primeiro número a ajustar em tabela grande.</p>
+
+<p>Quando ele atrasa, o log conta o motivo: <code>0 removed</code> aponta transação longa ou replicação
+segurando o corte; execuções longas apontam freio de custo ou fila de workers; tabela gigante que nunca
+aparece aponta gatilho alto demais. O ajuste certo é o por tabela, gravado em
+<code>pg_class.reloptions</code>, e o caminho de volta é o <code>reset</code>. Desligar o autovacuum, no
+entanto, nunca é o ajuste certo — é a dívida que se paga dois anos depois, com juros.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HAVING | Guia PostgreSQL</title>
+<meta name="description" content="Filtrar depois de agrupar no PostgreSQL: o HAVING, a diferença para o WHERE, por que o apelido do select não vale no filtro e o cliente que gastou mais de vinte.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">HAVING</span></h1>
+<p class="intro">A Ana já sabe agrupar: uma linha por status, uma por categoria, uma por cliente. Falta o
+passo que transforma relatório em resposta: separar só os grupos que interessam. “Quem gastou mais de vinte
+reais?” é uma pergunta sobre grupos, e o <code>where</code> não dá conta dela — quem faz esse filtro é o
+<code>having</code>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que <code>where sum(...)</code> é recusado com “aggregate functions are not allowed in WHERE”.</li>
+  <li>Onde o <code>having</code> entra na consulta e o que ele filtra.</li>
+  <li><code>where</code> e <code>having</code> na mesma consulta, cada um no seu pedaço.</li>
+  <li>Por que apelido do <code>select</code> não vale no <code>having</code> — e o que vale.</li>
+  <li>A ordem lógica: filtrar linhas, agrupar, filtrar grupos, ordenar.</li>
+  <li>O caso da cliente que gastou mais de vinte reais.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a pergunta que é sobre grupos</h2>
+
+<p>A sócia quer a lista de clientes que gastaram mais de vinte reais. A Ana já tem a consulta que soma por
+cliente: junta pedidos com clientes, agrupa por nome e soma o total. O resultado tem três linhas — Bia com
+37.00, Ana com 36.90, Caio com 9.90. Só duas interessam.</p>
+
+<p>O instinto é acrescentar um <code>where</code>, porque foi assim que a Ana aprendeu a filtrar. O banco
+recusa. E a recusa é boa: o <code>where</code> trabalha <em>antes</em> do agrupamento, quando ainda existem
+quatro linhas de pedido e nenhuma soma. Não há <code>sum(p.total)</code> para comparar com vinte naquele
+momento — a soma só nasce depois de agrupar.</p>
+
+<p>Então a consulta precisa de dois filtros em momentos diferentes: um que escolhe linhas antes de agrupar
+(descarta pedidos cancelados, por exemplo) e outro que escolhe grupos depois de somar (descarta quem gastou
+pouco). O primeiro é o <code>where</code>; o segundo é o <code>having</code>. Saber qual é qual resolve
+metade dos erros de relatório.</p>
+
+<p>Vale notar que o problema não é exclusivo de quem está começando. Consultas de relatório crescem por
+camadas: primeiro “quanto cada cliente gastou”, depois “só os que gastaram mais de vinte”, depois “só os
+pedidos que não estão em aberto”, depois “só os clientes que compraram mais de uma vez”. Cada camada é um
+filtro, e cada filtro tem um lugar certo. Quando a consulta passa de quatro linhas e os números começam a
+não bater, o primeiro suspeito é sempre um filtro que caiu na camada errada — e o caminho de volta é perguntar,
+para cada condição, se ela fala de linha ou de resumo.</p>
+
+<h2>2. Filtrar linha e filtrar grupo</h2>
+
+<p>A distinção é simples quando você pensa no que está sendo descartado. O <code>where</code> descarta
+<em>linhas</em>: cada pedido é julgado sozinho pelo seu total, pelo seu status, pela sua data. Se o pedido não
+passa, ele sai da conta inteira — não entra em nenhuma soma, não conta em nenhum grupo.</p>
+
+<p>O <code>having</code> descarta <em>grupos</em>: cada cliente já foi somado, e o que se julga é o resultado
+da soma. Se a cliente não passa, ela some do relatório, mas os pedidos dela já participaram da conta que
+produziu aquele número. É por isso que o <code>having</code> só faz sentido junto com agrupamento ou com
+agregação — sem grupo, não há o que filtrar.</p>
+
+<p>Um jeito de guardar: <code>where</code> pergunta “esta linha me interessa?”; <code>having</code> pergunta
+“este resumo me interessa?”. A primeira pergunta é sobre o dado bruto, a segunda é sobre a resposta que você
+acabou de calcular. E como o resumo depende do dado bruto, a ordem é sempre essa: primeiro o
+<code>where</code>, depois o agrupamento, depois o <code>having</code>.</p>
+
+<p>Há um detalhe do PostgreSQL que confunde na primeira vez: o <code>having</code> funciona mesmo sem
+<code>group by</code>. Sem agrupamento, a tabela inteira é um grupo só — e o filtro decide se esse grupo
+aparece ou não. Rode as duas consultas abaixo e compare: a primeira filtra linhas e conta as que sobraram; a
+segunda conta todas e depois pergunta se o resultado passa no critério.</p>
+
+<pre class="term">loja=# select count(*) from pedidos where total &gt; 20;
+ count
+-------
+     2
+(1 row)
+
+loja=# select count(*) from pedidos having count(*) &gt; 2;
+ count
+-------
+     4
+(1 row)
+
+loja=# select count(*) from pedidos having count(*) &gt; 5;
+ count
+-----
+(0 rows)</pre>
+
+<p>As duas primeiras devolvem números diferentes porque fazem coisas diferentes: com <code>where</code>, dois
+pedidos passam no filtro e a contagem é 2; com <code>having</code>, os quatro pedidos são contados e o
+resultado 4 é comparado com o critério, que ele passa. Na terceira, 4 não é maior que 5 e o grupo único é
+descartado — sobra uma tabela vazia. Entender esse caso é entender que <code>having</code> julga o
+<em>resultado</em>, não as linhas.</p>
+
+<h2>3. Passo 1 — o filtro no lugar errado</h2>
+
+<p>Rode a consulta do jeito que o instinto manda: um <code>where</code> comparando a soma com vinte. Leia a
+mensagem com atenção — ela é curta e diz exatamente qual é o problema. Depois troque o <code>where</code> por
+<code>having</code> e mova a linha para depois do <code>group by</code>.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:37.00">
+  <p class="try-task">Rode: o banco recusa com “aggregate functions are not allowed in WHERE”. Troque a
+  palavra <code>where</code> por <code>having</code> e ponha a linha depois do <code>group by</code>. O
+  resultado tem de ter duas linhas, com Bia em primeiro.</p>
+<pre class="sql">select c.nome,
+       sum(p.total) as gasto
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+where sum(p.total) &gt; 20
+group by c.nome
+order by 2 desc;</pre>
+<pre class="out">
+ERROR:  aggregate functions are not allowed in WHERE
+LINE 6: where sum(p.total) &gt; 20
+              ^
+</pre>
+  <pre class="solucao">select c.nome,
+       sum(p.total) as gasto
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+group by c.nome
+having sum(p.total) &gt; 20
+order by 2 desc;</pre>
+</div>
+
+<p>Duas linhas: Bia com 37.00 e Ana com 36.90. Caio, com 9.90, foi descartado — mas repare no que
+<em>não</em> aconteceu: o pedido dele não foi excluído da tabela, só o grupo dele não passou no filtro. Se
+você rodar a mesma soma sem o <code>having</code>, Caio volta. O filtro é sobre a resposta, não sobre o
+dado.</p>
+
+<p>A mensagem <code>aggregate functions are not allowed in WHERE</code> aparece sempre que uma função de
+agregação tenta entrar no <code>where</code> — e é uma das mensagens mais úteis do PostgreSQL, porque não
+deixa dúvida sobre o conserto. Se a condição envolve <code>count</code>, <code>sum</code>,
+<code>avg</code>, <code>min</code> ou <code>max</code>, o lugar dela é o <code>having</code>.</p>
+
+<h2>4. Passo 2 — o apelido que não existe no having</h2>
+
+<p>Agora que a consulta funciona, a Ana resolve encurtar: já que a soma se chama <code>gasto</code> no
+<code>select</code>, por que não escrever <code>having gasto &gt; 20</code>? Parece elegante e é recusado.
+O apelido da coluna é criado no <code>select</code>, que roda <em>depois</em> do <code>having</code>: no
+momento do filtro, o nome <code>gasto</code> ainda não existe.</p>
+
+<div class="trypg" data-goal="texto:37.00;;texto:(2 rows)">
+  <p class="try-task">Rode: <code>column "gasto" does not exist</code>. Escreva a expressão inteira dentro do
+  <code>having</code> — <code>sum(p.total) &gt; 20</code> — e rode de novo.</p>
+<pre class="sql">select c.nome,
+       sum(p.total) as gasto
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+group by c.nome
+having gasto &gt; 20
+order by 2 desc;</pre>
+<pre class="out">
+ERROR:  column "gasto" does not exist
+LINE 7: having gasto &gt; 20
+               ^
+</pre>
+  <pre class="solucao">select c.nome,
+       sum(p.total) as gasto
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+group by c.nome
+having sum(p.total) &gt; 20
+order by 2 desc;</pre>
+</div>
+
+<p>O resultado é o mesmo da caixa anterior, e o aprendizado é sobre <em>onde</em> cada nome vale. No
+<code>order by</code>, apelido vale, porque ele roda no fim, quando a coluna já tem nome. No
+<code>group by</code>, o PostgreSQL também aceita apelido, por conveniência. No <code>where</code> e no
+<code>having</code>, não: lá só valem colunas da tabela e expressões completas.</p>
+
+<p>Se repetir <code>sum(p.total)</code> incomoda — e em relatório grande incomoda, porque são duas cópias da
+mesma conta —, o caminho é fazer o resumo numa consulta interna e filtrar por fora, onde o apelido já
+existe. É o mesmo truque da subconsulta que você viu na aula do join que multiplica, agora aplicado ao
+resumo: primeiro agrupa, depois filtra pelo nome da coluna calculada.</p>
+
+<h2>5. Passo 3 — where e having na mesma consulta</h2>
+
+<p>Aqui está o caso que separa quem entendeu de quem decorou. A Ana quer contar pedidos por cliente, mas só
+os pedidos que não estão em aberto. O instinto é jogar a condição no <code>having</code>, porque ela já está
+mexendo nele. O banco recusa com a mensagem do agrupamento: <code>p.status</code> não aparece no
+<code>group by</code>.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:Bia">
+  <p class="try-task">Rode e leia o erro. Mova a condição <code>p.status &lt;&gt; 'aberto'</code> para um
+  <code>where</code>, antes do <code>group by</code>, e rode de novo: duas linhas, Ana com 2 e Bia com 1.</p>
+<pre class="sql">select c.nome,
+       count(*) as pedidos
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+group by c.nome
+having p.status &lt;&gt; 'aberto'
+order by 2 desc;</pre>
+<pre class="out">
+ERROR:  column "p.status" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 7: having p.status &lt;&gt; 'aberto'
+               ^
+</pre>
+  <pre class="solucao">select c.nome,
+       count(*) as pedidos
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+where p.status &lt;&gt; 'aberto'
+group by c.nome
+order by 2 desc;</pre>
+</div>
+
+<p>Duas linhas, e Caio desapareceu: o único pedido dele está em aberto, então ele nem chegou a formar grupo.
+Essa é a diferença prática entre os dois filtros no mesmo relatório. No <code>where</code>, o pedido em aberto
+é removido antes da contagem — a Ana fica com 2, a Bia com 1. Se a condição fosse no <code>having</code> e ele
+aceitasse, o efeito seria outro: os pedidos já teriam sido contados.</p>
+
+<p>E repare que o erro é o mesmo da aula passada, com outra roupa. <code>p.status</code> é uma coluna solta
+numa consulta agrupada: dentro do <code>having</code> ela não é nem coluna agrupada nem agregação. O banco não
+tem como saber qual status representaria o grupo todo — e recusa em vez de chutar. A mensagem
+<code>must appear in the GROUP BY clause or be used in an aggregate function</code> vale para o
+<code>select</code>, para o <code>having</code> e para o <code>order by</code>, sempre com a mesma
+tradução.</p>
+
+<p>Uma última variação, a que a sócia vai pedir na semana que vem: filtrar pela contagem em vez de pela soma.
+“Quem comprou mais de uma vez” é <code>having count(*) &gt; 1</code> — a condição junta as duas coisas que
+esta aula separou, uma agregação e um filtro, e por isso só pode morar no <code>having</code>. No terminal,
+com os dados de hoje, sobra uma linha: a Ana, com dois pedidos e 36.90 de gasto.</p>
+
+<pre class="term">loja=# select c.nome, count(*) as pedidos,
+loja-#        sum(p.total) as gasto
+loja-# from pedidos p
+loja-# join clientes c
+loja-#   on c.id = p.cliente_id
+loja-# group by c.nome
+loja-# having count(*) &gt; 1;
+nome | pedidos | gasto
+-----+---------+-------
+Ana  |       2 | 36.90
+(1 row)</pre>
+
+<h2>6. A ordem que explica os três erros</h2>
+
+<p>Os três tropeços desta aula têm a mesma raiz: a ordem em que o banco executa a consulta, que não é a ordem
+em que você a escreve. Vale reler essa ordem com nomes novos, porque agora todas as peças estão na mesa.</p>
+
+<dl class="anatomy">
+<dt>from / join</dt>
+<dd>Monta as linhas: pedidos com os dados das clientes ao lado. Nada foi filtrado nem somado ainda.</dd>
+<dt>where</dt>
+<dd>Descarta linhas. Aqui só valem colunas e expressões — nenhuma agregação, porque a soma ainda não
+existe.</dd>
+<dt>group by</dt>
+<dd>Separa as linhas que sobraram em pilhas. Cada pilha é um cliente, um status, uma categoria.</dd>
+<dt>agregações e having</dt>
+<dd>Calcula as somas e contagens de cada pilha e descarta as pilhas que não passam na condição. É aqui que
+<code>sum</code> pode ser comparada com vinte.</dd>
+<dt>select</dt>
+<dd>Monta a linha de saída e dá nome às colunas — é agora que o apelido <code>gasto</code> nasce.</dd>
+<dt>order by</dt>
+<dd>Ordena o resultado. Última etapa, e por isso a única em que o apelido do <code>select</code> está
+disponível.</dd>
+</dl>
+
+<p>Com o quadro na cabeça, os erros viram avisos. Agregação no <code>where</code>: “você está pedindo a soma
+antes de somar”. <code>p.status</code> no <code>having</code>: “você está pedindo uma linha no meio de um
+grupo”. Apelido no <code>having</code>: “você está usando um nome que ainda não foi criado”. Nenhum dos três é
+capricho do banco; todos são a ordem sendo respeitada.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório de “clientes fiéis”</p>
+<p>A sócia pediu quem comprou mais de uma vez. A conta é <code>count(*)</code> por cliente, e o filtro é sobre
+a contagem — portanto <code>having count(*) &gt; 1</code>. Com os dados de hoje só a Ana aparece: dois
+pedidos, 36.90. Colocar esse filtro no <code>where</code> daria o erro de agregação, e colocar no
+<code>select</code> não filtraria nada.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O total que somava pedido cancelado</p>
+<p>Um relatório de faturamento por cliente incluía pedidos cancelados, porque a condição de status estava no
+<code>having</code> — e, para o banco, filtrar por status ali era pedir uma coluna solta. O conserto foi mover
+para o <code>where</code>: os cancelados saem antes de somar, e a soma passa a refletir só o que foi
+cobrado. Um filtro no lugar errado não dá erro de número; dá número errado.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O having que não filtrava nada</p>
+<p>Alguém escreveu <code>having count(*) &gt; 0</code> para “tirar os grupos vazios”. Como grupo vazio não
+existe — só vira grupo quem tem linha —, a condição nunca era falsa e o relatório saía igual. O filtro só
+serve quando pode ser falso para algum grupo: <code>&gt; 1</code>, <code>&gt; 20</code>, uma data de corte.
+Antes de escrever um <code>having</code>, vale perguntar quais grupos ele deveria excluir.</p>
+</div>
+
+<h2>8. As tabelas de referência</h2>
+
+<p>A primeira compara os dois filtros lado a lado — é a tabela para consultar quando bater dúvida. A segunda
+lista os erros desta aula com a causa e o conserto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>WHERE e HAVING, lado a lado</caption>
+<thead><tr><th></th><th><code>where</code></th><th><code>having</code></th></tr></thead>
+<tbody>
+<tr><td>Filtra o quê</td><td>linhas</td><td>grupos (ou o resultado das agregações)</td></tr>
+<tr><td>Quando roda</td><td>antes do <code>group by</code></td><td>depois do <code>group by</code></td></tr>
+<tr><td>Aceita agregação</td><td>não</td><td>sim</td></tr>
+<tr><td>Aceita apelido do <code>select</code></td><td>não</td><td>não</td></tr>
+<tr><td>Exemplo</td><td><code>where p.status = 'pago'</code></td><td><code>having sum(p.total) &gt; 20</code></td></tr>
+<tr><td>Sem <code>group by</code></td><td>funciona sozinho</td><td>trata a tabela inteira como um grupo</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros do filtro e o que fazer</caption>
+<thead><tr><th>Mensagem</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>aggregate functions are not allowed in WHERE</code></td><td><code>sum</code>,
+<code>count</code> etc. no <code>where</code></td><td>trocar por <code>having</code>, depois do
+<code>group by</code></td></tr>
+<tr><td><code>column "gasto" does not exist</code></td><td>apelido do <code>select</code> usado no
+<code>having</code></td><td>repetir a expressão, ou filtrar numa consulta externa</td></tr>
+<tr><td><code>column … must appear in the GROUP BY clause</code></td><td>coluna solta no
+<code>having</code></td><td>mover a condição para o <code>where</code></td></tr>
+<tr><td>resultado igual ao de antes do filtro</td><td>condição que nunca é falsa</td><td>rever o critério:
+<code>&gt; 1</code>, uma data de corte</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A sócia quer saber quais categorias têm mais de dois produtos. A consulta agrupa <code>produtos</code> por
+<code>categoria</code> e conta as linhas; o filtro é sobre a contagem, então vai no <code>having</code>. Com os
+dados do banco, bebidas e padaria têm dois produtos cada — nenhuma passa no critério, e o resultado é vazio.
+Isso não é erro: é a resposta correta para uma pergunta que ninguém tinha feito ainda.</p>
+
+<p>Para ver o filtro funcionando de verdade, troque a condição para <code>count(*) &gt;= 2</code> depois de
+completar o exercício. As duas categorias aparecem, com 2 cada. Vale rodar as duas versões e comparar: o mesmo
+agrupamento, o mesmo <code>select</code>, só o critério muda — e a lista de grupos muda com ele.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o filtro de grupos</p>
+<div class="ex-code">select categoria,
+       count(*) as produtos
+from produtos
+group by categoria
+<input data-answer="having"> count(*) &gt; 2
+order by 1;</div>
+<p class="ex-dica">Dica: é a cláusula que filtra <em>depois</em> de agrupar. Ela vem sempre depois do
+<code>group by</code> e antes do <code>order by</code>.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p><code>where</code> filtra linhas antes de agrupar; <code>having</code> filtra grupos depois de agrupar. A
+regra prática é olhar o que a condição usa: se cita uma coluna crua (<code>status</code>,
+<code>total</code>, <code>feito_em</code>), o lugar é o <code>where</code>; se cita uma agregação
+(<code>sum</code>, <code>count</code>), o lugar é o <code>having</code>. Quando a consulta precisa dos dois,
+eles convivem sem conflito, cada um na sua posição.</p>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. Por que <code>where sum(p.total) &gt; 20</code> é
+recusado?</p>
+<label><input type="radio" name="q1"> porque <code>sum</code> só funciona com <code>count</code></label>
+<label><input type="radio" name="q1"> porque falta um <code>group by</code> antes do
+<code>where</code></label>
+<label><input type="radio" name="q1"> porque o <code>where</code> roda antes do agrupamento, quando a soma
+ainda não existe</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. O que acontece com <code>having gasto &gt; 20</code>,
+quando <code>gasto</code> é o apelido da soma no <code>select</code>?</p>
+<label><input type="radio" name="q2"> funciona, porque o apelido vale em qualquer cláusula</label>
+<label><input type="radio" name="q2"> dá erro de coluna inexistente, porque o apelido nasce no
+<code>select</code>, depois do <code>having</code></label>
+<label><input type="radio" name="q2"> funciona, mas ignora o filtro</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. A condição é <code>p.status &lt;&gt; 'aberto'</code> e a
+consulta é agrupada por cliente. Onde ela vai?</p>
+<label><input type="radio" name="q3"> no <code>where</code>, porque é uma coluna crua e deve filtrar antes de
+contar</label>
+<label><input type="radio" name="q3"> no <code>having</code>, porque a consulta é agrupada</label>
+<label><input type="radio" name="q3"> no <code>order by</code>, para não interferir na contagem</label>
+</div>
+
+<p>Com agrupamento, filtro e junção no repertório, a Ana já monta os relatórios da padaria. As próximas aulas
+do guia seguem para assuntos que mudam o dado em vez de só lê-lo — e o cuidado com a ordem das cláusulas
+continua valendo lá.</p>
+
+<h2>Resumo</h2>
+
+<p><code>having</code> filtra grupos e roda depois do <code>group by</code>; <code>where</code> filtra linhas
+e roda antes. É por isso que agregação só entra no <code>having</code> — no <code>where</code> ela nem existe
+ainda, e o banco responde <code>aggregate functions are not allowed in WHERE</code>.</p>
+
+<p>Apelido do <code>select</code> não vale no <code>having</code>: o nome é criado no <code>select</code>,
+que vem depois. No filtro, escreva a expressão completa — <code>having sum(p.total) &gt; 20</code> — ou faça o
+resumo numa consulta interna e filtre fora. Coluna crua no <code>having</code> dá
+<code>must appear in the GROUP BY clause</code>: é sinal de que a condição pertence ao <code>where</code>.</p>
+
+<p>A ordem completa, agora fechada: <code>from</code> e <code>join</code>, <code>where</code>,
+<code>group by</code>, agregações e <code>having</code>, <code>select</code>, <code>order by</code>. Cada erro
+desta aula era essa ordem sendo respeitada. E o resultado prático que justifica tudo: a lista de quem gastou
+mais de vinte reais — Bia com 37.00, Ana com 36.90 — que o <code>where</code> nunca conseguiria produzir.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

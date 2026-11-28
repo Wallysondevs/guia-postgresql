@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Procedures | Guia PostgreSQL</title>
+<meta name="description" content="Procedures no PostgreSQL: create procedure, o call, a diferença para funções, transação dentro da procedure e quando não usar.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Procedures</span></h1>
+<p class="intro">Todo fim de expediente a Ana faz a mesma sequência: confere o total do dia, grava o
+fechamento e anota no log que o caixa foi fechado. São três passos que só fazem sentido juntos — se o
+segundo falhar, o primeiro tem de ser desfeito. Nesta aula ela transforma essa rotina numa
+<strong>procedure</strong>, aprende por que o comando é <code>call</code> e não <code>select</code>, e
+descobre o único lugar do PostgreSQL em que um <code>commit</code> pode aparecer no meio do código.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma procedure e o que ela tem de diferente de uma função.</li>
+  <li>Como criar com <code>create procedure</code> e chamar com <code>call</code>.</li>
+  <li>Por que <code>select</code> numa procedure dá erro — e o que as mensagens de dica querem dizer.</li>
+  <li>Transação dentro da procedure: o <code>commit</code> que funciona no topo e falha dentro de um bloco.</li>
+  <li>Parâmetros <code>in</code>, <code>out</code> e <code>inout</code>, e o que a procedure devolve.</li>
+  <li>Quando <em>não</em> usar procedure, e o que fazer no lugar.</li>
+</ul>
+</div>
+
+<h2>1. A cena: três passos que precisam ser um só</h2>
+
+<p>O fechamento do caixa da padaria tem uma ordem. Primeiro se grava o total do dia; depois se marca que o
+caixa está fechado; depois se anota o horário no log. Se o segundo passo falhar depois de o primeiro ter
+sido gravado, o banco fica com um total sem fechamento — um estado que ninguém sabe consertar no dia
+seguinte. O que a Ana precisa é que os três passos aconteçam ou não aconteçam, todos juntos.</p>
+
+<p>Até aqui, a ferramenta para “tudo junto” era a transação: <code>begin</code>, os comandos,
+<code>commit</code>. O problema é que a transação precisa ser aberta por quem chama, e cada programa que
+usa o banco precisa repetir a mesma sequência de comandos — o site, o aplicativo do caixa, o script do
+contador. Uma tarde alguém esquece um dos passos, e a rotina deixa de ser a rotina.</p>
+
+<p>A <strong>procedure</strong> existe para resolver exatamente isso: a sequência de passos fica escrita
+uma vez, dentro do banco, com nome. Quem precisa do fechamento chama o nome e pronto. E, por ser pensada
+para rotinas e não para contas, ela tem um poder que a função não tem: pode controlar a transação por
+dentro, com <code>commit</code> e <code>rollback</code> entre os passos.</p>
+
+<h2>2. O que é uma procedure</h2>
+
+<p>Pense na rotina de fechar a loja, aquela lista plastificada atrás do balcão: apagar a luz da vitrine,
+fechar o caixa, trancar a porta, anotar o horário. Ninguém “usa” a lista para obter um número: a lista é
+um roteiro de ações, executado em ordem, e o resultado é o estado da loja no fim — não um valor. Uma função,
+ao contrário, é uma calculadora: você entrega ingredientes e recebe um número de volta.</p>
+
+<p>Essa diferença de intenção aparece na sintaxe. A função declara <code>returns</code>; a procedure não
+declara nada. A função é chamada dentro de um <code>select</code>, como qualquer expressão; a procedure é
+chamada com <code>call</code>, como um comando. E só a procedure pode abrir e fechar transações por conta
+própria.</p>
+
+<dl class="anatomy">
+<dt>procedure</dt>
+<dd>Rotina nomeada que executa comandos no banco e não devolve valor pelo <code>returns</code>. Chamada
+com <code>call</code>.</dd>
+<dt><code>call</code></dt>
+<dd>O comando que executa uma procedure: <code>call nome(args);</code>. Não é <code>select</code>.</dd>
+<dt><code>in</code></dt>
+<dd>Parâmetro de entrada, o padrão: o valor entra e não volta. <code>p_total numeric</code> é um
+<code>in</code> implícito.</dd>
+<dt><code>inout</code></dt>
+<dd>Parâmetro que entra com um valor e volta alterado; é o jeito de a procedure “devolver” algo.</dd>
+<dt>transação</dt>
+<dd>A unidade “tudo ou nada”. Numa procedure, o <code>commit</code> pode aparecer no meio do corpo — o que
+não é permitido numa função.</dd>
+<dt><code>language plpgsql</code></dt>
+<dd>A linguagem do corpo, a mesma das funções: bloco <code>begin … end;</code> com <code>if</code>,
+variáveis e <code>raise</code>.</dd>
+</dl>
+
+<h2>3. <code>create procedure</code> e o <code>call</code></h2>
+
+<p>A procedure do fechamento tem duas instruções de escrita: gravar o total em <code>fechamentos</code> e
+anotar no <code>log_fech</code>. Repare que não há <code>returns</code> em lugar nenhum, e que a chamada é
+um comando sozinho, sem <code>select</code> na frente.</p>
+
+<div class="trypg" data-goal="texto:CALL;;valor:select count(*) from log_fech=1">
+  <p class="try-task">Crie a procedure <code>fecha_dia(p_total numeric)</code>, que grava o total do dia em
+  <code>fechamentos</code> e anota <code>'fechado dia'</code> em <code>log_fech</code>. Depois feche o dia
+  com 83,80 e confira que as duas escritas aconteceram.</p>
+<pre class="sql">create table fechamentos (
+  dia date,
+  total numeric(10,2)
+);
+
+create table log_fech (
+  msg text
+);
+
+call fecha_dia(83.80);
+</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+ERROR:  procedure fecha_dia(numeric) does not exist
+DETAIL:  There is no procedure of that name.
+LINE 1: call fecha_dia(83.80)
+             ^
+</pre>
+<pre class="solucao">create table fechamentos (
+  dia date,
+  total numeric(10,2)
+);
+
+create table log_fech (
+  msg text
+);
+
+create procedure
+  fecha_dia(p_total numeric)
+language plpgsql
+as $f$
+begin
+  insert into fechamentos
+    (dia, total)
+  values (current_date, p_total);
+
+  insert into log_fech (msg)
+  values ('fechado dia');
+end;
+$f$;
+
+call fecha_dia(83.80);
+
+select total from fechamentos;
+
+select count(*) from log_fech;
+</pre>
+</div>
+
+<p>O cabeçalho é o de uma função sem o <code>returns</code>: nome, parâmetros com tipo e
+<code>language</code>. O corpo é o mesmo bloco <code>begin … end</code> que você já viu. A saída do painel
+tem uma linha nova: <code>CALL</code>, e não <code>SELECT 1</code> nem <code>INSERT 0 1</code> — a
+procedure não relata quantas linhas mexeu, porque pode ter mexido em várias tabelas e feito outras coisas
+no meio. Quem quer saber o efeito consulta as tabelas, como a caixa faz no fim.</p>
+
+<p>Errar o verbo é o tropeço mais comum, e o PostgreSQL é gentil: ele identifica o que você quis fazer e
+diz como fazer. As duas mensagens abaixo são reais e aparecem sempre que alguém confunde os dois tipos —
+uma quando tenta usar <code>select</code> numa procedure, outra quando tenta usar <code>call</code> numa
+função:</p>
+
+<pre class="term">ERROR:  registra_fechamento() is a procedure
+HINT:  To call a procedure, use CALL.
+LINE 1: select registra_fechamento()
+               ^
+
+ERROR:  soma_dois(integer, integer) is not a procedure
+HINT:  To call a function, use SELECT.
+LINE 1: call soma_dois(1,2)
+             ^</pre>
+
+<p>Traduzindo: “é uma procedure, use <code>CALL</code>” e “não é uma procedure, use
+<code>SELECT</code>”. A caixa abaixo faz exatamente esses dois erros e mostra o conserto — vale rodar para
+ver a mensagem com os seus olhos, porque ela aparece em código de produção com uma frequência
+impressionante.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from fechamentos=1;;valor:select soma_dois(1, 2)=3">
+  <p class="try-task">Chame cada rotina com o verbo certo: <code>call</code> na procedure
+  <code>registra_fechamento()</code>, <code>select</code> na função <code>soma_dois(1, 2)</code>. O
+  fechamento tem de ficar gravado uma vez só, e a soma tem de dar 3.</p>
+<pre class="sql">create table fechamentos (
+  dia date,
+  total numeric(10,2)
+);
+
+create function
+  soma_dois(a int, b int)
+returns int
+language sql
+as $f$ select a + b $f$;
+
+create procedure
+  registra_fechamento()
+language plpgsql
+as $f$
+begin
+  insert into fechamentos
+    (dia, total)
+  values (current_date, 0);
+end;
+$f$;
+
+select registra_fechamento();
+
+call soma_dois(1, 2);
+
+select count(*) from fechamentos;
+</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ERROR:  registra_fechamento() is a procedure
+HINT:  To call a procedure, use CALL.
+LINE 1: select registra_fechamento()
+               ^
+ERROR:  soma_dois(integer, integer) is not a procedure
+HINT:  To call a function, use SELECT.
+LINE 1: call soma_dois(1, 2)
+             ^
+count
+-----
+    0
+(1 row)
+</pre>
+<pre class="solucao">create table fechamentos (
+  dia date,
+  total numeric(10,2)
+);
+
+create function
+  soma_dois(a int, b int)
+returns int
+language sql
+as $f$ select a + b $f$;
+
+create procedure
+  registra_fechamento()
+language plpgsql
+as $f$
+begin
+  insert into fechamentos
+    (dia, total)
+  values (current_date, 0);
+end;
+$f$;
+
+call registra_fechamento();
+
+select soma_dois(1, 2) as soma;
+
+select count(*) from fechamentos;
+</pre>
+</div>
+
+<p>Duas observações que valem para qualquer rotina que você escrever. A primeira: para ajustar uma procedure
+já criada, use <code>create or replace procedure</code> — sem o <code>or replace</code>, a segunda execução
+reclama que a procedure já existe e o script de migração para no meio. A segunda: o <code>\d</code> do
+painel mostra tabelas, colunas e índices, mas não lista procedures; o catálogo
+<code>pg_proc</code> sim, e é a consulta da próxima seção que responde “o que já existe aqui dentro”.</p>
+
+<p>Repare no que acontece no código inicial: os dois erros aparecem e o <code>select count(*)</code> do fim
+devolve zero, porque a procedure nunca chegou a rodar. É a prova de que a mensagem de erro não é um detalhe
+de estilo: enquanto o verbo estiver errado, o passo simplesmente não acontece.</p>
+
+<h2>4. Onde o banco guarda as duas: <code>pg_proc</code></h2>
+
+<p>Funções e procedures moram no mesmo catálogo, <code>pg_proc</code>, e a coluna <code>prokind</code> diz
+qual é qual: <code>f</code> para função, <code>p</code> para procedure. A consulta abaixo é a que você faz
+quando precisa saber o que existe e de que tipo — e a saída é do próprio painel:</p>
+
+<pre class="term">proname   | prokind
+----------+--------
+fecha_dia | p
+soma_dois | f
+(2 rows)</pre>
+
+<p>No <code>psql</code> de verdade existe um atalho, o <code>\df</code>, e a última coluna dele mostra
+<code>func</code> ou <code>proc</code>. A transcrição abaixo é de um servidor real, com as colunas
+encurtadas:</p>
+
+<pre class="term">loja=# \df
+ Schema |    Name     | Result data type | Argument data types | Type
+--------+-------------+------------------+---------------------+------
+ public | fecha_dia   |                  | p_total numeric     | proc
+ public | soma_dois   | integer          | a integer, b integer| func
+(2 rows)</pre>
+
+<p>As duas colunas que interessam: <code>Result data type</code> está vazia na procedure e preenchida na
+função; <code>Type</code> diz <code>proc</code> ou <code>func</code>. Isso também explica por que
+<code>drop function</code> não apaga uma procedure: são comandos separados (<code>drop procedure</code>),
+embora o objeto viva na mesma tabela de catálogo. E explica por que você não pode ter uma função e uma
+procedure com o mesmo nome e os mesmos parâmetros: seria o mesmo objeto com dois tipos.</p>
+
+<h2>5. Função ou procedure?</h2>
+
+<p>Depois de ver as duas, a pergunta prática é quando usar cada uma. A regra que resolve 90% dos casos:
+<strong>se você precisa do resultado dentro de uma consulta, é função; se você precisa de uma rotina de
+passos, é procedure</strong>. A tabela abaixo detalha o resto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Função e procedure lado a lado</caption>
+<thead><tr><th>Aspecto</th><th>Função</th><th>Procedure</th></tr></thead>
+<tbody>
+<tr><td>Chamada</td><td><code>select nome(args)</code>, dentro de qualquer expressão</td><td><code>call nome(args);</code>, comando sozinho</td></tr>
+<tr><td>Devolve valor</td><td>Sim, declarado em <code>returns</code></td><td>Não; só por parâmetros <code>inout</code></td></tr>
+<tr><td>Pode usar <code>commit</code></td><td>Não</td><td>Sim, quando chamada fora de um bloco de transação</td></tr>
+<tr><td>Serve em <code>where</code>, índice e <code>check</code></td><td>Sim, se for <code>immutable</code> ou <code>stable</code></td><td>Não</td></tr>
+<tr><td>Uso típico</td><td>Cálculo, conversão, regra reutilizada em consultas</td><td>Rotina de manutenção, carga em etapas, fechamento</td></tr>
+<tr><td>Quem chama</td><td>Qualquer <code>select</code>, inclusive de dentro de outra função</td><td>Um cliente, um job, uma sessão do <code>psql</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um detalhe de nomenclatura que confunde quem vem de outros bancos: em SQL Server e em MySQL, o termo
+“stored procedure” cobre as duas coisas, e muita gente chama de procedure o que no PostgreSQL é função.
+Quando um tutorial manda criar uma procedure que devolve um número, ele provavelmente quer uma
+função.</p>
+
+<h2>6. Transação dentro da procedure</h2>
+
+<p>Agora o poder exclusivo. Uma procedure pode conter <code>commit</code> e <code>rollback</code> entre os
+passos, o que permite fazer coisas que uma função não faz: gravar o primeiro lote, confirmar, e seguir para
+o segundo. Isso serve para cargas longas, em que confirmar de tempos em tempos evita uma transação gigante
+que trava tudo.</p>
+
+<p>Mas há uma condição, e ela pega todo mundo: <strong>o <code>commit</code> dentro da procedure só
+funciona se a procedure for chamada fora de um bloco de transação</strong>. Se quem chama já abriu uma
+transação — com <code>begin</code>, ou porque o driver da aplicação abre uma sozinho —, o banco recusa. Rode
+a caixa abaixo e veja a mensagem:</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pedidos_dia=2">
+  <p class="try-task">A procedure <code>duas_partes()</code> grava um cliente, confirma, e grava outro.
+  Faça as duas linhas entrarem: o <code>commit</code> do meio não pode estar dentro de um bloco de
+  transação aberto por quem chama.</p>
+<pre class="sql">create table pedidos_dia (
+  cliente text
+);
+
+create procedure
+  duas_partes()
+language plpgsql
+as $f$
+begin
+  insert into pedidos_dia
+    (cliente) values ('Ana');
+
+  commit;
+
+  insert into pedidos_dia
+    (cliente) values ('Caio');
+end;
+$f$;
+
+begin;
+call duas_partes();
+commit;
+
+select count(*) from pedidos_dia;
+</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+BEGIN
+ERROR:  invalid transaction termination
+ROLLBACK
+count
+-----
+    0
+(1 row)
+</pre>
+<pre class="solucao">create table pedidos_dia (
+  cliente text
+);
+
+create procedure
+  duas_partes()
+language plpgsql
+as $f$
+begin
+  insert into pedidos_dia
+    (cliente) values ('Ana');
+
+  commit;
+
+  insert into pedidos_dia
+    (cliente) values ('Caio');
+end;
+$f$;
+
+call duas_partes();
+
+select count(*) from pedidos_dia;
+</pre>
+</div>
+
+<p>A saída do código inicial é uma aula por si só:</p>
+
+<pre class="term">CREATE TABLE
+CREATE TABLE
+BEGIN
+ERROR:  invalid transaction termination
+ROLLBACK
+count
+-----
+    0
+(1 row)</pre>
+
+<p><code>invalid transaction termination</code> — “encerramento de transação inválido”. O <code>BEGIN</code>
+mostra que a transação foi aberta, o <code>ERROR</code> acontece no <code>commit</code> de dentro da
+procedure, e o <code>ROLLBACK</code> é o banco desfazendo tudo: zero linhas. Na solução, o <code>call</code>
+está no topo, sem <code>begin</code> em volta, e as duas linhas entram — a primeira confirmada pelo
+<code>commit</code> do meio, a segunda pela confirmação automática do fim do comando.</p>
+
+<p>Guarde a consequência prática, porque ela é a origem de muitos chamados: a maioria dos drivers de
+aplicação e dos painéis de administração abre uma transação antes de mandar o comando. Se a sua procedure
+tem <code>commit</code> dentro e ela passou a falhar “do nada” quando mudou de biblioteca, é isso. As saídas
+honestas são duas: tirar o <code>commit</code> do corpo (e deixar quem chama decidir) ou chamar a procedure
+numa conexão com confirmação automática, sabendo o que isso significa.</p>
+
+<h2>7. Parâmetros <code>out</code> e <code>inout</code></h2>
+
+<p>Procedure não tem <code>returns</code>, mas precisa às vezes devolver alguma coisa — o número do lote, a
+mensagem de erro, o total conferido. O caminho são parâmetros de saída. Com <code>inout</code>, o valor entra
+e volta alterado; com <code>out</code>, só volta. O <code>call</code> então exibe uma linha de resultado,
+como uma consulta exibiria.</p>
+
+<pre class="file" data-file="inout.sql">create procedure soma_um(inout n int)
+language plpgsql
+as $f$
+begin
+  n := n + 1;
+end;
+$f$;
+
+call soma_um(5);   -- devolve n = 6
+</pre>
+
+<p>O que a procedure devolve veio de <code>n := n + 1</code> no parâmetro de saída. Isso não a transforma
+numa função: você continua não podendo escrever <code>select soma_um(5)</code> no meio de outra consulta,
+nem usar o resultado num <code>where</code>. Se a sua necessidade é essa, o objeto certo é a função — e o
+custo de trocar depois é maior do que o de decidir agora.</p>
+
+<h2>8. Quando não usar procedure</h2>
+
+<p>Procedure é poderosa e paga por isso: ela mora no banco, precisa de migração para mudar, é mais difícil
+de testar do que código de aplicação e, quando a transação está no meio dela, o controle deixa de ser de
+quem chama. A tabela abaixo resume os casos em que ela atrapalha mais do que ajuda.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Sinais de que a procedure não é a ferramenta</caption>
+<thead><tr><th>Situação</th><th>Por que evitar</th><th>Alternativa</th></tr></thead>
+<tbody>
+<tr><td>A regra muda toda semana</td><td>Cada mudança exige migração e janela de deploy</td><td>Manter a regra na aplicação, no banco só o dado</td></tr>
+<tr><td>Você precisa do valor numa consulta</td><td>Procedure não entra em <code>select</code></td><td>Função <code>returns</code></td></tr>
+<tr><td>O driver abre transação sozinho</td><td><code>commit</code> interno falha com <code>invalid transaction termination</code></td><td>Transação na aplicação</td></tr>
+<tr><td>A rotina chama serviço externo</td><td>O banco fica preso esperando rede, com transação aberta</td><td>Fila ou job fora do banco</td></tr>
+<tr><td>Ninguém no time lê <code>plpgsql</code></td><td>Código que ninguém mantém vira armadilha</td><td>Lógica na aplicação, com testes</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Nada disso é proibição, é ponderação. Uma rotina de fechamento que precisa ser idêntica em qualquer
+programa que use o banco é um bom lugar para procedure. Uma regra de desconto que o time de produto muda a
+cada campanha, não.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O job parou de rodar depois da atualização da biblioteca</p>
+<p>A procedure de fechamento funcionava há um ano e, depois de atualizar o driver do banco, começou a
+falhar com <code>invalid transaction termination</code>. A causa: a versão nova passou a abrir transação
+antes de cada comando. O código da procedure estava certo; o ambiente mudou. O conserto mais seguro é tirar
+o <code>commit</code> de dentro dela e deixar o job confirmar no fim — a rotina continua “tudo ou nada”, só
+que a decisão volta para quem chama.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A procedure foi chamada com <code>select</code> no script do contador</p>
+<p>O script antigo fazia <code>select fecha_dia(hoje)</code>, porque na época aquilo era uma função. Depois
+da migração para procedure, ele passou a devolver <code>is a procedure</code> e a dica
+<code>Use CALL</code> — e nada era gravado. O conserto é uma palavra:
+<code>call fecha_dia(hoje);</code>. Vale lembrar que essa mensagem é um bom sinal: o banco sabe que o
+objeto existe e está apenas dizendo que o verbo está errado.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A procedure ficou gigante e ninguém mexe</p>
+<p>Começou como fechamento de caixa, seis meses depois tinha envio de e-mail, cálculo de imposto e limpeza
+de tabela temporária. A regra prática: se o corpo passou de umas trinta linhas ou se ela chama serviços que
+não são do banco, é hora de dividir. Uma procedure pequena que faz uma coisa é fácil de testar; uma rotina
+de duzentas linhas que ninguém entende é o motivo pelo qual algumas equipes proíbem procedures por
+completo.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual é o comando que executa uma procedure?</p>
+<label><input type="radio" name="q1"> <code>select nome(args)</code></label>
+<label><input type="radio" name="q1"> <code>call nome(args);</code></label>
+<label><input type="radio" name="q1"> <code>execute nome(args);</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. O que a mensagem <code>invalid transaction
+termination</code> quer dizer?</p>
+<label><input type="radio" name="q2"> a procedure tentou confirmar (<code>commit</code>) estando dentro de um bloco de transação aberto</label>
+<label><input type="radio" name="q2"> a procedure tem mais de uma instrução <code>insert</code></label>
+<label><input type="radio" name="q2"> a tabela usada pela procedure não existe</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">3. Você precisa do resultado de uma rotina dentro de um
+<code>where</code>. O que usar?</p>
+<label><input type="radio" name="q3"> uma procedure com parâmetro <code>inout</code></label>
+<label><input type="radio" name="q3"> uma procedure chamada com <code>call</code> dentro do <code>where</code></label>
+<label><input type="radio" name="q3"> uma função com <code>returns</code>, chamada no <code>select</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a chamada</p>
+<p>A procedure <code>fecha_dia</code> já existe e recebe o total do dia. Complete o comando que a executa
+com o total de 83,80.</p>
+<div class="ex-code"><input data-answer="call" placeholder="..."> fecha_dia(83.80);</div>
+<p class="ex-dica">Dica: são quatro letras, em minúsculas, e não é <code>select</code> nem
+<code>execute</code> — é o verbo que o <code>HINT</code> do PostgreSQL manda usar.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Procedure é a rotina de passos do banco: criada com <code>create procedure</code>, sem
+<code>returns</code>, com corpo em <code>plpgsql</code>, e executada com <code>call</code>. Função é a
+calculadora: tem <code>returns</code>, entra em qualquer <code>select</code> e não pode confirmar transação.
+Confundir os verbos gera as duas mensagens mais didáticas do PostgreSQL — <code>is a procedure</code> com a
+dica <code>Use CALL</code>, e <code>is not a procedure</code> com a dica <code>Use SELECT</code>.</p>
+
+<p>O poder exclusivo da procedure é controlar a transação por dentro, com <code>commit</code> e
+<code>rollback</code> entre os passos. O preço é a condição: ela precisa ser chamada fora de um bloco de
+transação, senão o banco responde <code>invalid transaction termination</code> e desfaz tudo. Como os
+drivers costumam abrir transação sozinhos, esse é o erro que mais aparece quando uma procedure “para de
+funcionar do nada”.</p>
+
+<p>E o critério de escolha continua sendo o de sempre: use procedure quando a rotina precisa ser a mesma em
+qualquer programa que use o banco, e mantenha na aplicação o que muda toda semana. Na próxima aula, o
+assunto é o dado sensível da padaria — o que proteger, como o banco faz sozinho e o que só você pode
+decidir.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

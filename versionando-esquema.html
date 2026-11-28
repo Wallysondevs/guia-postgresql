@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Versionar o esquema | Guia PostgreSQL</title>
+<meta name="description" content="Versionar o esquema no PostgreSQL: uma tabela de controle de versões, migrações com up e down, o esquema como código e o que fazer quando alguém mudou o banco na mão.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Versionar o <span class="hl">esquema</span></h1>
+<p class="intro">Depois de três semanas de mudanças, a Ana não sabe mais o que já rodou no banco da
+padaria. A coluna <code>ativo</code> existe no servidor da loja, mas não no notebook dela. O índice de
+categoria foi criado duas vezes, com nomes diferentes. E quando o sobrinho dela pergunta “qual é a
+versão do banco?”, ela percebe que nunca ninguém anotou nada. Nesta aula a Ana transforma o esquema em
+algo que tem versão: uma tabela de controle, scripts numerados, up e down — e um jeito de descobrir
+quando alguém mexeu no banco por fora.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que o esquema precisa de versão, como o código de um programa.</li>
+  <li>Como montar uma tabela de controle de versões e o que guardar nela.</li>
+  <li>O que é <em>up</em>, o que é <em>down</em> e quando o down é perigoso.</li>
+  <li>Como rodar o mesmo script duas vezes sem duplicar nada.</li>
+  <li>Como descobrir que alguém mudou o banco na mão.</li>
+  <li>Em que ordem banco e aplicação sobem num deploy.</li>
+  <li>O que fazer quando a versão do banco não bate com a do código.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a migração que ninguém sabe se rodou</h2>
+
+<p>A primeira migração da Ana foi feita no terminal, na sexta à noite: um <code>alter table</code>
+para acrescentar a coluna <code>ativo</code>. Funcionou. Na semana seguinte, ela abriu o banco de
+testes, rodou o mesmo comando e recebeu <code>column "ativo" of relation "produtos" already
+exists</code>. No servidor de produção, o comando não existia — e ela não sabia mais onde tinha
+rodado.</p>
+
+<p>Esse é o problema que a versão resolve, e ele não tem a ver com SQL difícil. Tem a ver com
+memória. Um banco muda aos poucos: uma coluna aqui, um índice ali, uma constraint depois de um
+incidente. Se cada mudança mora só na cabeça de quem fez, o banco vira um artefato arqueológico — e a
+única pergunta que importa (“o que este banco tem?”) passa a exigir escavação.</p>
+
+<p>A ideia é simples e é a mesma do código-fonte. O seu programa tem versão porque as mudanças são
+numeradas e guardadas em ordem. O esquema também pode ter: cada mudança vira um arquivo numerado, e o
+banco guarda numa tabela qual foi a última que aplicou. A partir daí, “o que este banco tem?” tem
+resposta em uma consulta.</p>
+
+<h2>2. O esquema como código</h2>
+
+<p>Quando o esquema é “o que está no servidor”, ele é único e invisível: existe só ali, do jeito que
+alguém deixou. Quando o esquema é “a sequência de mudanças que aplicamos”, ele é reproduzível: dá para
+criar um banco novo do zero rodando os arquivos na ordem, e dá para comparar dois bancos olhando as
+versões.</p>
+
+<p>Na prática, isso quer dizer três coisas. A primeira: toda mudança nasce num arquivo versionado,
+com nome que ordena — <code>001_cria_controle.sql</code>, <code>002_coluna_ativo.sql</code>,
+<code>003_indice_categoria.sql</code>. A segunda: o arquivo é aplicado uma vez, e o banco registra que
+aplicou. A terceira: ninguém muda o banco “à mão” sem depois escrever o arquivo equivalente — porque
+senão o código deixa de contar a história real.</p>
+
+<p>Existe um atalho que parece tentador e cobra caro depois: em vez de arquivos numerados, guardar um
+único <code>esquema.sql</code> com o estado final e recriar o banco toda vez. Funciona para projeto
+pequeno e para quem pode jogar os dados fora. A padaria não pode: os pedidos de ontem precisam
+continuar lá amanhã. Quem tem dados de verdade precisa de migração, não de recriação.</p>
+
+<dl class="anatomy">
+<dt>migração</dt>
+<dd>Um arquivo versionado que leva o banco de uma versão do esquema para a seguinte.</dd>
+<dt>up</dt>
+<dd>O sentido que aplica a mudança: cria a coluna, o índice, a constraint.</dd>
+<dt>down</dt>
+<dd>O sentido que desfaz. Bom para teste e para migração recém-falhada; ruim depois que há dados novos
+na estrutura.</dd>
+<dt>versão aplicada</dt>
+<dd>A linha na tabela de controle que diz que aquele arquivo já rodou naquele banco.</dd>
+<dt>drift</dt>
+<dd>Desvio: o banco tem algo que os arquivos não preveem, ou não tem algo que eles prometem.</dd>
+<dt>baseline</dt>
+<dd>O ponto de partida registrado de um banco que já existia antes de o versionamento começar.</dd>
+<dt>idempotente</dt>
+<dd>Script que pode rodar duas vezes sem estragar nada. É o que o <code>if not exists</code> compra.</dd>
+</dl>
+
+<h2>3. A tabela de controle</h2>
+
+<p>O coração da versão é uma tabela comum, criada como qualquer outra. Cada linha é uma migração que
+já rodou, identificada por um número. O número é a chave primária, e é essa chave que impede a mesma
+migração de ser aplicada duas vezes — se alguém tentar, o banco recusa com erro de duplicidade, e o
+erro é a proteção funcionando.</p>
+
+<div class="trypg" data-goal="existe:tabela:schema_versoes;;valor:select count(*) from schema_versoes=1;;texto:INSERT 0 1">
+  <p class="try-task">Crie a tabela de controle <code>schema_versoes</code> (versão, descrição e data
+  de aplicação) e registre a versão 1, que acrescentou a coluna <code>ativo</code>.</p>
+<pre class="sql">
+insert into schema_versoes
+  (versao, descricao)
+values (1, 'cria a coluna ativo');
+</pre>
+<pre class="out">
+ERROR:  relation "schema_versoes" does not exist
+LINE 1: insert into schema_versoes
+                    ^
+</pre>
+<pre class="solucao">create table schema_versoes (
+  versao int primary key,
+  descricao text not null,
+  aplicada_em timestamptz not null default now()
+);
+
+insert into schema_versoes (versao, descricao)
+values (1, 'cria a coluna ativo');</pre>
+</div>
+
+<p>O erro do inicial é <code>relation "schema_versoes" does not exist</code>: a tabela ainda não
+existe. A solução cria e registra na mesma caixa, e a resposta mostra <code>INSERT 0 1</code> no fim.
+Repare na escolha do tipo da data: <code>timestamptz</code>, com fuso. A hora em que a migração rodou
+importa quando duas pessoas juram que aplicaram coisas diferentes na mesma tarde.</p>
+
+<p>Uma decisão de projeto que vale a pena tomar agora: essa tabela guarda só o número e a descrição, ou
+também o nome do arquivo e quem aplicou? Em equipe, vale guardar o nome do arquivo (para achar o
+script) e o autor (para perguntar). O número continua sendo a chave; o resto é contexto. Guardar
+demais também atrapalha: o conteúdo inteiro do script dentro do banco vira um segundo repositório,
+sem as ferramentas do primeiro.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que costuma morar na tabela de versões</caption>
+<thead><tr><th>Coluna</th><th>Tipo</th><th>Para que serve</th></tr></thead>
+<tbody>
+<tr><td><code>versao</code></td><td><code>int primary key</code></td><td>ordem e unicidade; impede aplicar duas vezes</td></tr>
+<tr><td><code>descricao</code></td><td><code>text not null</code></td><td>o que a migração fez, em uma frase</td></tr>
+<tr><td><code>aplicada_em</code></td><td><code>timestamptz default now()</code></td><td>quando rodou, com fuso</td></tr>
+<tr><td><code>arquivo</code></td><td><code>text</code></td><td>o nome do script, para achar depois</td></tr>
+<tr><td><code>autor</code></td><td><code>text</code></td><td>quem aplicou, para perguntar depois</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>4. Lendo o histórico no banco</h2>
+
+<p>Depois de aplicar duas versões, a tabela de controle conta a história em ordem. Esta é a consulta
+que a Ana passou a rodar antes de qualquer deploy — e a saída real, com as duas versões registradas:</p>
+
+<pre class="term">select versao, descricao, aplicada_em from schema_versoes order by versao;
+versao | descricao           | aplicada_em
+-------+---------------------+-----------------------
+     1 | cria a coluna ativo | 2026-11-27 22:44:11-03
+     2 | indice de categoria | 2026-11-27 22:44:12-03
+(2 rows)</pre>
+
+<p>Duas linhas, dois momentos. Se a versão 3 do repositório não aparece aqui, ela não rodou — e o
+contrário também vale: se aparece uma linha que ninguém reconhece, alguém aplicou algo por fora. A
+consulta é boba de tão simples, e é a diferença entre “acho que rodou” e “rodou”.</p>
+
+<p>Repare que a tabela não guarda o estado do esquema, só o histórico. Quem guarda o estado é o próprio
+banco, nos catálogos internos que o <code>\d</code> mostra. A tabela de versões é um índice do
+histórico, e é por isso que ela é pequena: uma linha por migração, para sempre.</p>
+
+<h2>5. Rodar duas vezes sem estragar</h2>
+
+<p>Todo script de migração vai rodar duas vezes na vida: uma na sua máquina, outra no servidor — ou
+duas no servidor, porque o deploy repetiu. Se a segunda execução quebra, o time perde a confiança no
+script e começa a aplicar coisa na mão, que é o caminho de volta ao problema da seção 1. Por isso o
+registro precisa ser idempotente: rodar de novo não muda nada e não dá erro.</p>
+
+<p>Há duas formas comuns de conseguir isso. A primeira pergunta antes de inserir: <code>insert …
+select … where not exists (…)</code>. A segunda usa um recurso do PostgreSQL feito exatamente para
+isso: <code>on conflict do nothing</code>, que manda o banco ignorar a linha que já existe em vez de
+reclamar. As duas funcionam; a segunda é mais curta e mais difícil de errar.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from schema_versoes=1;;texto:INSERT 0 0">
+  <p class="try-task">O script registra a versão 2 duas vezes (o deploy repetiu). Faça o segundo
+  registro não duplicar nem dar erro, mantendo uma linha só.</p>
+<pre class="sql">
+create table schema_versoes (
+  versao int primary key,
+  descricao text not null,
+  aplicada_em timestamptz
+    not null default now()
+);
+
+insert into schema_versoes
+  (versao, descricao)
+values (2, 'indice de categoria');
+insert into schema_versoes
+  (versao, descricao)
+values (2, 'indice de categoria');
+</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "schema_versoes_pkey"
+DETAIL:  Key (versao)=(2) already exists.
+</pre>
+<pre class="solucao">create table schema_versoes (
+  versao int primary key,
+  descricao text not null,
+  aplicada_em timestamptz not null default now()
+);
+
+insert into schema_versoes (versao, descricao) values (2, 'indice de categoria');
+insert into schema_versoes (versao, descricao) values (2, 'indice de categoria') on conflict do nothing;</pre>
+</div>
+
+<p>O inicial morre na segunda linha com <code>duplicate key value violates unique constraint
+"schema_versoes_pkey"</code>. A solução acrescenta <code>on conflict do nothing</code> e a resposta traz
+<code>INSERT 0 0</code> — zero linhas inseridas, nenhum erro. Esse zero é a assinatura do “já estava
+lá”, e é bom vê-lo aparecer.</p>
+
+<p>O mesmo cuidado vale para os comandos de esquema. O PostgreSQL aceita <code>create table if not
+exists</code>, <code>drop table if exists</code>, <code>create index if not exists</code> e
+<code>alter table … add column if not exists</code>. Usar essas cláusulas deixa o script repetível sem
+depender da tabela de controle — e as duas proteções juntas são o que se chama de script idempotente.</p>
+
+<h2>6. Up e down</h2>
+
+<p>Cada arquivo de migração costuma vir em dois sentidos. O <em>up</em> leva o banco da versão anterior
+para a nova: cria a coluna, adiciona o índice, muda a constraint. O <em>down</em> faz o caminho de
+volta: apaga a coluna, remove o índice, desfaz a regra. Ferramentas de migração chamam um ou outro
+conforme a direção em que você está indo.</p>
+
+<p>O down tem uma reputação melhor do que merece. Ele é ótimo para desfazer uma migração que acabou de
+falhar, ou para voltar uma versão num ambiente de teste. Ele é péssimo para “voltar atrás” depois que
+o sistema já gravou dados na estrutura nova — porque apagar uma coluna apaga os dados que estavam
+nela, e não há <code>rollback</code> que traga de volta o que já foi confirmado e sobrescrito.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from information_schema.columns where table_name = 'produtos' and column_name = 'ativo'=0;;valor:select count(*) from schema_versoes where versao = 2=0;;texto:DELETE 1">
+  <p class="try-task">Este é o banco depois da versão 2. Escreva o down dela: remova a coluna
+  <code>ativo</code> e o registro da versão 2, nessa ordem.</p>
+<pre class="sql">
+create table schema_versoes (
+  versao int primary key,
+  descricao text not null,
+  aplicada_em timestamptz
+    not null default now()
+);
+
+alter table produtos
+  add column ativo
+  boolean not null default true;
+insert into schema_versoes
+  (versao, descricao)
+values (2, 'coluna ativo');
+
+delete from schema_versoes
+where versao = 2;
+</pre>
+<pre class="out">
+CREATE TABLE
+ALTER
+INSERT 0 1
+DELETE 1
+</pre>
+<pre class="solucao">create table schema_versoes (
+  versao int primary key,
+  descricao text not null,
+  aplicada_em timestamptz not null default now()
+);
+
+alter table produtos add column ativo boolean not null default true;
+insert into schema_versoes (versao, descricao) values (2, 'coluna ativo');
+
+alter table produtos drop column ativo;
+delete from schema_versoes where versao = 2;</pre>
+</div>
+
+<p>O inicial apaga só o registro e deixa a coluna para trás: o banco fica dizendo que a versão 2 não
+rodou, mas a coluna está lá. É o pior dos dois mundos, e a meta da caixa pega exatamente isso — ela
+confere que a coluna sumiu <em>e</em> que a linha sumiu. Na solução, o <code>drop column</code> vem
+antes do <code>delete</code>, porque se o drop falhar você ainda não perdeu o registro do que faltava
+desfazer.</p>
+
+<p>Por causa desse risco, muita equipe adota a regra de <strong>só ir para a frente</strong>: em vez de
+escrever o down, escreve-se uma migração nova que conserta o que a anterior fez. Apagar uma coluna
+vira “parar de usar a coluna e, semanas depois, removê-la”; renomear vira “criar a nova, copiar,
+apontar o código, remover a velha”. É mais trabalho e menos noite em claro.</p>
+
+<h2>7. Quando alguém mudou na mão</h2>
+
+<p>Vai acontecer: num incidente, alguém abre o psql e roda um <code>alter table</code> direto no
+servidor. O site volta, todo mundo respira, e o esquema do servidor deixa de ser o que os arquivos
+dizem. Esse desvio tem nome — <em>drift</em> — e não se resolve com fé: resolve-se comparando.</p>
+
+<p>A comparação é sempre entre duas fontes: o que o banco tem (catálogos, <code>information_schema</code>)
+e o que o código espera (as migrações numeradas). Uma consulta simples já responde a pergunta que
+importa: “este objeto existe no banco e está registrado numa versão?”. O resultado abaixo foi medido
+num banco em que a coluna foi criada à mão, sem registro:</p>
+
+<pre class="term">select 'produtos.ativo' as objeto,
+       exists (select 1 from information_schema.columns
+               where table_name = 'produtos' and column_name = 'ativo') as no_banco,
+       exists (select 1 from schema_versoes where versao = 2) as registrado;
+objeto         | no_banco | registrado
+---------------+----------+------------
+produtos.ativo | t        | f
+(1 row)</pre>
+
+<p><code>no_banco = t</code> e <code>registrado = f</code>: o objeto existe e ninguém sabe por quê. O
+conserto não é apagar a coluna (ela pode estar sendo usada) nem fingir que não viu: é escrever o
+arquivo de migração que reproduz o que foi feito, registrar a versão, e só então seguir. O banco de
+produção passa a ter a mesma história do código; o próximo ambiente criado do zero chega ao mesmo
+lugar.</p>
+
+<p>Uma variação comum do problema é o contrário: a versão está registrada, mas o objeto não existe.
+Isso quase sempre é migração aplicada com erro no meio, sem transação, ou restauração de backup
+antigo. Nos dois casos, a tabela de versões está certa e o banco está errado — e a única saída é
+reaplicar o que falta, conferindo objeto por objeto.</p>
+
+<h2>8. A ordem no deploy</h2>
+
+<p>Com o esquema versionado, o deploy tem uma ordem que não é negociável: o banco primeiro, o código
+depois. A aplicação nova pode precisar da coluna nova; a aplicação antiga não sabe que ela existe e
+continua funcionando com o banco novo, porque uma coluna a mais não atrapalha ninguém. O contrário
+não é verdade: código novo com banco velho é <code>column … does not exist</code> na cara do cliente.</p>
+
+<p>Por isso as migrações devem ser compatíveis com as duas versões do código durante a janela de
+deploy. Criar coluna com padrão, criar tabela nova, criar índice: tudo isso é seguro. Apagar coluna,
+renomear coluna e apertar constraint são mudanças que quebram o código antigo — e por isso ficam para
+um segundo deploy, depois que o código que usava aquilo já saiu de circulação.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Mudanças e a janela de deploy</caption>
+<thead><tr><th>Mudança</th><th>O código antigo continua funcionando?</th><th>Quando aplicar</th></tr></thead>
+<tbody>
+<tr><td>criar tabela nova</td><td>sim</td><td>antes do deploy do código, sem pressa</td></tr>
+<tr><td>criar coluna com padrão</td><td>sim: o código antigo ignora a coluna</td><td>antes do deploy</td></tr>
+<tr><td>criar índice <code>concurrently</code></td><td>sim</td><td>a qualquer momento, sozinho no arquivo</td></tr>
+<tr><td>apertar constraint em dois passos</td><td>sim, se os dados obedecerem</td><td><code>not valid</code> antes, <code>validate</code> depois de limpar</td></tr>
+<tr><td>renomear ou apagar coluna</td><td>não: o código antigo quebra</td><td>num segundo deploy, quando o código já não usa</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vale também aplicar cada migração dentro de uma transação, quando o banco permite (no PostgreSQL,
+DDL é transacional). Se o script tem cinco comandos e o terceiro falha, os dois primeiros são
+desfeitos junto e o banco não fica no meio do caminho. A exceção é <code>create index
+concurrently</code>, que não roda dentro de transação e precisa ficar sozinho no arquivo.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O banco de teste e o de produção divergiram</p>
+<p>O teste tinha a coluna <code>ativo</code>, produção não, e o código novo funcionava em um e falhava
+no outro. A causa: a migração foi aplicada à mão no teste e nunca entrou no repositório. A correção é
+a rotina que a Ana adotou — antes de cada deploy, rodar a consulta de versões nos dois bancos e
+comparar. Diferença de versão é aviso; diferença de objeto sem diferença de versão é drift.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Duas pessoas aplicaram a mesma migração</p>
+<p>O deploy automático e uma pessoa apertaram “aplicar” quase ao mesmo tempo. A chave primária em
+<code>versao</code> recusou a segunda tentativa com <code>duplicate key</code>, e a transação desfez o
+que ela tinha feito. Foi um susto e não um estrago, exatamente porque o número é único. Sem a chave, as
+duas teriam rodado, e o segundo <code>add column</code> teria falhado no meio do script.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O down apagou a coluna com os dados</p>
+<p>Uma migração foi revertida para “voltar à versão anterior” e o down fazia <code>drop column</code>
+na coluna que guardava o código do produto. Os dados sumiram junto, e o backup tinha seis horas de
+atraso. A lição: down é para desfazer o que acabou de ser feito, não para voltar no tempo. Depois que
+o sistema grava dados na estrutura nova, o caminho é para a frente.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. Para que serve a tabela de versões?</p>
+<label><input type="radio" name="q1"> para saber quais migrações já foram aplicadas, e em que ordem</label>
+<label><input type="radio" name="q1"> para guardar uma cópia dos dados de todas as tabelas</label>
+<label><input type="radio" name="q1"> para acelerar as consultas do dia a dia</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que o <em>down</em> de uma migração faz?</p>
+<label><input type="radio" name="q2"> apaga o banco inteiro e restaura o backup mais recente</label>
+<label><input type="radio" name="q2"> registra a versão sem mexer no esquema</label>
+<label><input type="radio" name="q2"> desfaz a mudança de esquema daquela versão</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Alguém criou uma coluna à mão no servidor. Qual é o
+conserto?</p>
+<label><input type="radio" name="q3"> apagar a coluna na hora, para o banco voltar ao esquema do código</label>
+<label><input type="radio" name="q3"> escrever a migração que reproduz a mudança e registrar a versão</label>
+<label><input type="radio" name="q3"> reiniciar o servidor para o esquema ser recarregado</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o registro</p>
+<p>Este <code>insert</code> roda toda vez que o deploy repete e não pode duplicar nem dar erro.
+Complete a cláusula que manda o banco ignorar a linha que já existe:</p>
+<div class="ex-code">insert into schema_versoes (versao, descricao)
+values (2, 'coluna ativo') <input data-answer="on conflict do nothing|ON CONFLICT DO NOTHING">;</div>
+<p class="ex-dica">Dica: são quatro palavras. A outra alternativa é o <code>insert … select … where
+not exists (…)</code>, que decide antes de tentar inserir.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Versionar o esquema é tratar mudança de banco como mudança de código: cada migração vira um arquivo
+numerado, aplicado uma vez, e o banco guarda numa tabela simples qual número já rodou. A chave primária
+em <code>versao</code> é o que impede a aplicação dupla; o <code>on conflict do nothing</code> e as
+cláusulas <code>if not exists</code> fazem o script poder repetir sem estrago.</p>
+
+<p>Cada migração tem um up e, quando faz sentido, um down — mas down é para desfazer o que acabou de
+ser feito, não para voltar no tempo depois que os dados entraram. No deploy, banco primeiro, código
+depois, e sempre com as duas versões do código convivendo durante a janela. E quando alguém mexer no
+banco à mão, a resposta é comparar o que existe com o que está registrado e escrever a migração que
+conta a história de verdade.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

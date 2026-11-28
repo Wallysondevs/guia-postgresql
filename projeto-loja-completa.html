@@ -1,0 +1,671 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A loja completa | Guia PostgreSQL</title>
+<meta name="description" content="Projeto guiado: construir do zero o esquema da padaria — clientes, produtos, pedidos e itens — com as constraints certas, dados de exemplo e a prova de que as contas fecham.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>A Loja <span class="hl">Completa</span></h1>
+<p class="intro">Até aqui a Ana aprendeu cada peça separada: criar uma tabela, escolher um tipo, marcar
+uma coluna como obrigatória, apontar uma chave estrangeira. Agora ela junta tudo e constrói o banco da
+padaria do nada — as quatro tabelas, na ordem certa, com as regras no lugar, com dados e com uma
+consulta que prova que a conta fecha. É o primeiro projeto do guia: em vez de uma ideia nova por
+seção, é uma receita longa, da tela em branco até o banco que responde perguntas de verdade.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A ordem em que as tabelas precisam ser criadas, e por que ela não é livre.</li>
+  <li>Como escrever as quatro tabelas da padaria com os tipos certos.</li>
+  <li>O que cada constraint impede e qual é o nome que o PostgreSQL dá a ela.</li>
+  <li>Como inserir dados respeitando as chaves estrangeiras.</li>
+  <li>Como conferir o esquema pelo banco, e não pela memória.</li>
+  <li>Como descobrir que um total gravado não bate com a soma dos itens — e consertar.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>No fim deste projeto você terá quatro tabelas que conversam entre si. <code>clientes</code> guarda
+quem compra. <code>produtos</code> guarda o que se vende. <code>pedidos</code> guarda a compra, com
+data, status e o cliente. <code>itens_pedido</code> guarda o que foi comprado em cada pedido, produto
+por produto, com quantidade e preço do dia. É o mesmo desenho do banco <code>loja</code> que aparece
+em todas as aulas do guia — só que agora ele nasce das suas mãos.</p>
+
+<p>A imagem mental é a comanda de padaria: um cabeçalho (quem pediu, quando, quanto ficou) e as
+linhas (dez pães, um suco, um bolo). O cabeçalho é uma linha em <code>pedidos</code>; as linhas são
+três em <code>itens_pedido</code>. Numa tabela só, o nome do cliente e a data se repetiriam três vezes
+— e corrigir o nome exigiria acertar três lugares.</p>
+
+<p>O caminho tem três passos, um por caixa: as duas tabelas sem dependência, as duas que apontam para
+as primeiras, e os dados com a conta fechando. Cada caixa começa do banco vazio, para você rodar várias
+vezes sem sujeira da tentativa anterior.</p>
+
+<h2>2. O problema da padaria</h2>
+
+<p>Hoje a Ana controla tudo num caderno de capa dura e numa planilha que ela mesma montou. O caderno
+serve ao dia a dia; no fim do mês, quando quer saber quanto vendeu, quem compra mais e o que está
+encalhado, a planilha responde com erro — e ela já sabe por quê.</p>
+
+<p>O erro é o total. Na planilha, o total é um número que alguém digitou; quando o cliente muda um
+item na hora de pagar, o item muda e o total fica velho. O banco não tem esse problema se você guardar
+as duas coisas de um jeito conferível: os itens, sempre; o total, como cópia que se recalcula e se
+compara.</p>
+
+<p>O banco da padaria que você conhece nas aulas tem exatamente essa cicatriz em um pedido. Vale ver
+com os próprios olhos, porque é o tipo de coisa que só aparece quando alguém pergunta:</p>
+
+<pre class="term">loja=# select p.id, p.total,
+loja-#        (select sum(i.quantidade * i.preco_unitario)
+loja-#           from itens_pedido i where i.pedido_id = p.id) as soma_dos_itens
+loja-# from pedidos p order by p.id;
+ id | total | soma_dos_itens
+----+-------+----------------
+  1 | 24.90 |          37.40
+  2 | 12.00 |          12.00
+  3 | 37.00 |          37.00
+  4 |  9.90 |           9.90
+(4 rows)</pre>
+
+<p>O pedido 1 está gravado como 24.90 e os itens dele somam 37.40. Dez pães a noventa centavos dão nove
+reais, mais um bolo de dezoito e cinquenta, mais um suco de nove e noventa: trinta e sete e quarenta.
+O total está errado, e o banco guardou o erro sem reclamar, porque <code>total</code> é só uma coluna
+com um número dentro — o banco não sabe que ela deveria ser a soma de outra tabela.</p>
+
+<p>Este projeto não resolve isso com mágica. Ele resolve com a estrutura certa e com uma consulta de
+conferência que você pode rodar quando quiser. A lição que fica: o banco garante o que você mandar ele
+garantir. Onde não há regra, há espaço para o erro morar.</p>
+
+<h2>3. Antes de começar: a ordem das tabelas</h2>
+
+<p>Criar tabelas tem uma ordem obrigatória, e o motivo é a chave estrangeira: ela é a promessa de que
+todo <code>cliente_id</code> existe em <code>clientes</code>. Para aceitar a promessa, o PostgreSQL
+precisa que a tabela apontada já exista. Criando <code>pedidos</code> primeiro, ele recusa com
+<code>relation &quot;clientes&quot; does not exist</code> — e o erro está certo.</p>
+
+<p>Por isso a ordem é: primeiro as tabelas que não apontam para ninguém (<code>clientes</code> e
+<code>produtos</code>), depois as que apontam (<code>pedidos</code> para <code>clientes</code>;
+<code>itens_pedido</code> para <code>pedidos</code> e <code>produtos</code>). É como montar uma
+estante: primeiro as prateleiras de baixo.</p>
+
+<dl class="anatomy">
+<dt>coluna</dt>
+<dd>Uma característica da tabela: <code>nome</code>, <code>preco</code>. Cada coluna tem um tipo e
+algumas promessas.</dd>
+<dt>tipo</dt>
+<dd>O que a coluna aceita: <code>text</code> para texto, <code>int</code> para inteiro,
+<code>numeric(8,2)</code> para dinheiro com duas casas.</dd>
+<dt>constraint</dt>
+<dd>Uma regra que o banco passa a cobrar sozinho: obrigatório, único, maior que zero, existente em
+outra tabela. Toda constraint tem nome, e o PostgreSQL inventa um se você não der.</dd>
+<dt>chave estrangeira</dt>
+<dd>A constraint que liga duas tabelas: o valor da coluna tem de existir na tabela apontada.</dd>
+<dt>default</dt>
+<dd>O valor usado quando você não informa nada: <code>now()</code> para a data de criação,
+<code>0</code> para o total que começa zerado.</dd>
+<dt>esquema</dt>
+<dd>O gaveteiro onde as tabelas moram. O padrão é <code>public</code>, e é onde as suas vão
+aparecer.</dd>
+</dl>
+
+<p>Uma dica de quem já errou muito: escreva o esquema num arquivo, não direto no banco. As caixas
+aqui fazem esse papel — o texto que você edita é o script inteiro.</p>
+
+<h2>4. Passo 1 — as duas tabelas que não dependem de ninguém</h2>
+
+<p>Comece por <code>clientes</code> e <code>produtos</code>. As duas têm a mesma forma: um número de
+identidade que o banco gera sozinho (<code>serial primary key</code>), um nome que ninguém pode deixar
+vazio, e algumas colunas específicas. Em <code>clientes</code>, o e-mail é único — dois clientes não
+podem ter o mesmo. Em <code>produtos</code>, o preço tem de ser maior que zero: um produto de graça é
+bug, não promoção.</p>
+
+<p>A caixa abaixo já tem as duas tabelas criadas, mas sem as regras. Rode como está e olhe: nada
+reclama. É esse o perigo — um banco sem constraints aceita lixo sem avisar. Depois acrescente
+<code>not null</code>, <code>unique</code> e o <code>check</code> do preço, e rode de novo.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="existe:tabela:clientes;;existe:tabela:produtos;;existe:constraint:clientes_email_key;;existe:constraint:clientes_nome_not_null;;existe:constraint:produtos_preco_check;;texto:CREATE TABLE">
+  <p class="try-task">Dê às duas tabelas as regras que faltam: <code>nome</code> obrigatório em ambas,
+  <code>email</code> único em <code>clientes</code>, <code>preco &gt; 0</code> e <code>categoria</code>
+  obrigatória em <code>produtos</code>. O banco começa vazio: as duas tabelas são suas.</p>
+<pre class="sql">create table clientes (
+  id serial primary key,
+  nome text,
+  email text,
+  cidade text,
+  criado_em timestamptz
+);
+
+create table produtos (
+  id serial primary key,
+  nome text,
+  categoria text,
+  preco numeric(8,2),
+  estoque int
+);</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+</pre>
+<pre class="solucao">create table clientes (
+  id serial primary key,
+  nome text not null,
+  email text unique,
+  cidade text,
+  criado_em timestamptz not null default now()
+);
+
+create table produtos (
+  id serial primary key,
+  nome text not null,
+  categoria text not null,
+  preco numeric(8,2) not null check (preco &gt; 0),
+  estoque int not null default 0
+);</pre>
+</div>
+
+<p>Repare no que a meta confere: ela não olha o seu texto, olha o banco. <code>existe:constraint:</code>
+pergunta ao catálogo do PostgreSQL se a regra <code>clientes_email_key</code> está lá. Esse nome não
+foi escolhido por mim: é o que o PostgreSQL inventa quando você escreve <code>unique</code> na coluna
+<code>email</code> da tabela <code>clientes</code>. Ou seja, a meta exige a regra de verdade, não uma
+palavra parecida no seu arquivo.</p>
+
+<p>Agora, a primeira vez que você rodar o esquema inteiro, vale ver a sessão como ela acontece no
+terminal — porque o painel das caixas mostra o resultado sem o prompt, e no começo a gente precisa ver
+o prompt para se orientar. O trecho abaixo é uma transcrição de um servidor real:</p>
+
+<pre class="term">ana@notebook:~$ psql -h localhost -U ana -d loja
+Password for user ana:
+psql (19.0)
+Type "help" for help.
+
+loja=# \dt
+Did not find any relations.
+loja=# \i esquema.sql
+CREATE TABLE
+CREATE TABLE
+loja=# \dt
+ Schema |   Name   | Type  |  Owner
+--------+----------+-------+----------
+ public | clientes | table | ana
+ public | produtos | table | ana
+(2 rows)</pre>
+
+<p>O <code>\i esquema.sql</code> lê o arquivo e executa tudo de uma vez. É assim que se monta um banco
+de verdade: um arquivo, um comando, o mesmo resultado em qualquer máquina. E note o
+<code>Did not find any relations.</code> antes: banco vazio é banco sem tabela nenhuma, não é banco
+quebrado.</p>
+
+<h2>5. Passo 2 — as duas tabelas que apontam para outras</h2>
+
+<p>Agora as tabelas do meio. <code>pedidos</code> tem <code>cliente_id</code>, data, status e total.
+<code>itens_pedido</code> é a comanda: uma linha por produto, com quantidade e o preço do dia — guardado
+no item, não buscado no produto, porque o preço muda e o pedido antigo tem de continuar valendo o que
+valia.</p>
+
+<dl class="anatomy">
+<dt>primary key</dt>
+<dd>A identidade da linha. Não repete e não aceita nulo. Em <code>pedidos</code> é o
+<code>id</code>; em <code>itens_pedido</code> é o par <code>pedido_id + produto_id</code>.</dd>
+<dt>foreign key</dt>
+<dd>A seta para outra tabela. <code>references clientes (id)</code> garante que o cliente existe.</dd>
+<dt>on delete cascade</dt>
+<dd>Quando o pedido é apagado, os itens dele vão junto. Sem isso, os itens ficariam órfãos.</dd>
+<dt>check</dt>
+<dd>Uma condição que o valor tem de cumprir: <code>quantidade &gt; 0</code>,
+<code>status in ('aberto', …)</code>.</dd>
+<dt>unique</dt>
+<dd>Não pode repetir. Na chave composta, a combinação inteira é única, não cada coluna sozinha.</dd>
+<dt>not null</dt>
+<dd>A coluna é obrigatória. Sem valor, o <code>insert</code> é recusado com
+<code>null value in column … violates not-null constraint</code>.</dd>
+</dl>
+
+<p>A caixa do passo 2 tem as quatro tabelas, mas <code>pedidos</code> e <code>itens_pedido</code>
+nasceram sem as regras: sem <code>references</code>, sem <code>primary key</code> composta, sem o
+<code>check</code> do status. No fim do script, ela apaga um pedido e conta os itens que sobraram. Sem
+o <code>on delete cascade</code>, o item fica para trás — órfão, apontando para um pedido que não
+existe mais.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="existe:constraint:pedidos_cliente_id_fkey;;existe:constraint:pedidos_status_check;;existe:constraint:itens_pedido_pedido_id_fkey;;existe:constraint:itens_pedido_pkey;;valor:select count(*) from itens_pedido=0">
+  <p class="try-task">Acrescente as regras das duas tabelas do meio:
+  <code>references clientes (id)</code> em <code>pedidos</code>, o <code>check</code> do status,
+  <code>references pedidos (id) on delete cascade</code> e <code>references produtos (id)</code> em
+  <code>itens_pedido</code>, mais a <code>primary key (pedido_id, produto_id)</code>. O
+  <code>delete</code> no fim tem de levar os itens junto: a contagem precisa terminar em zero.</p>
+<pre class="sql">create table clientes (
+  id serial primary key,
+  nome text not null,
+  email text unique,
+  cidade text,
+  criado_em timestamptz not null default now()
+);
+
+create table produtos (
+  id serial primary key,
+  nome text not null,
+  categoria text not null,
+  preco numeric(8,2) not null check (preco &gt; 0),
+  estoque int not null default 0
+);
+
+create table pedidos (
+  id serial primary key,
+  cliente_id int not null,
+  feito_em timestamptz not null default now(),
+  status text not null default 'aberto',
+  total numeric(10,2) not null default 0
+);
+
+create table itens_pedido (
+  pedido_id int not null,
+  produto_id int not null,
+  quantidade int not null,
+  preco_unitario numeric(8,2) not null
+);
+
+insert into clientes (nome, email) values ('Ana', 'ana@loja.test');
+insert into produtos (nome, categoria, preco) values ('Pão francês', 'padaria', 0.90);
+insert into pedidos (cliente_id) values (1);
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (1, 1, 10, 0.90);
+
+delete from pedidos where id = 1;
+select count(*) from itens_pedido;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+DELETE 1
+count
+-----
+    1
+(1 row)
+</pre>
+<pre class="solucao">create table clientes (
+  id serial primary key,
+  nome text not null,
+  email text unique,
+  cidade text,
+  criado_em timestamptz not null default now()
+);
+
+create table produtos (
+  id serial primary key,
+  nome text not null,
+  categoria text not null,
+  preco numeric(8,2) not null check (preco &gt; 0),
+  estoque int not null default 0
+);
+
+create table pedidos (
+  id serial primary key,
+  cliente_id int not null references clientes (id),
+  feito_em timestamptz not null default now(),
+  status text not null default 'aberto'
+    check (status in ('aberto', 'pago', 'entregue', 'cancelado')),
+  total numeric(10,2) not null default 0
+);
+
+create table itens_pedido (
+  pedido_id int not null references pedidos (id) on delete cascade,
+  produto_id int not null references produtos (id),
+  quantidade int not null check (quantidade &gt; 0),
+  preco_unitario numeric(8,2) not null,
+  primary key (pedido_id, produto_id)
+);
+
+insert into clientes (nome, email) values ('Ana', 'ana@loja.test');
+insert into produtos (nome, categoria, preco) values ('Pão francês', 'padaria', 0.90);
+insert into pedidos (cliente_id) values (1);
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (1, 1, 10, 0.90);
+
+delete from pedidos where id = 1;
+select count(*) from itens_pedido;</pre>
+</div>
+
+<p>Rodando o inicial, a contagem devolve 1: o item sobreviveu ao pedido — o retrato de um banco sem
+regra. Na solução, devolve 0: o <code>cascade</code> agiu. A meta conferiu isso de dois jeitos, no
+catálogo e no resultado: não basta escrever a palavra, a regra tem de estar valendo.</p>
+
+<p>O <code>on delete cascade</code> é uma decisão, não um enfeite. Ele diz que o item não faz sentido
+sozinho — sem o pedido, não existe comanda. Já o <code>produto_id</code> não tem cascade: se alguém
+tentar apagar um produto que aparece em pedidos, o banco recusa. E recusar é o certo nesse caso: o
+histórico de vendas não pode perder a referência ao que foi vendido.</p>
+
+<h2>6. Passo 3 — os dados e a prova de que fecha</h2>
+
+<p>Esquema pronto é metade do trabalho. A outra metade é provar que ele funciona com dados de verdade.
+Nesta caixa você cria as quatro tabelas, cadastra três clientes e quatro produtos, abre o pedido 1 e
+insere os três itens dele. O pedido nasce com total zero, e é você quem faz o total virar a soma dos
+itens — com um <code>update</code> que recalcula em vez de digitar.</p>
+
+<p>Comece rodando o que está lá: o pedido está gravado como 24.90 e não tem item nenhum. A consulta do
+fim mostra a diferença entre o total gravado e a soma dos itens — que ainda é vazia, porque não há
+itens. Depois insira os três itens e recalcule. A conta tem de fechar em 37.40, com diferença 0.00.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select total from pedidos where id = 1=37.40;;conta:select * from itens_pedido=3;;valor:select total - (select sum(quantidade * preco_unitario) from itens_pedido where pedido_id = 1) from pedidos where id = 1=0.00">
+  <p class="try-task">Insira os três itens do pedido 1 (10 pães a 0.90, 1 bolo a 18.50, 1 suco a 9.90) e
+  faça o <code>total</code> do pedido ser a soma deles. A diferença entre o total gravado e a soma tem
+  de terminar em 0.00.</p>
+<pre class="sql">create table clientes (
+  id serial primary key,
+  nome text not null,
+  email text unique,
+  cidade text,
+  criado_em timestamptz not null default now()
+);
+
+create table produtos (
+  id serial primary key,
+  nome text not null,
+  categoria text not null,
+  preco numeric(8,2) not null check (preco &gt; 0),
+  estoque int not null default 0
+);
+
+create table pedidos (
+  id serial primary key,
+  cliente_id int not null references clientes (id),
+  feito_em timestamptz not null default now(),
+  status text not null default 'aberto'
+    check (status in ('aberto', 'pago', 'entregue', 'cancelado')),
+  total numeric(10,2) not null default 0
+);
+
+create table itens_pedido (
+  pedido_id int not null references pedidos (id) on delete cascade,
+  produto_id int not null references produtos (id),
+  quantidade int not null check (quantidade &gt; 0),
+  preco_unitario numeric(8,2) not null,
+  primary key (pedido_id, produto_id)
+);
+
+insert into clientes (nome, email, cidade) values
+  ('Ana', 'ana@loja.test', 'São Paulo'),
+  ('Bia', 'bia@loja.test', 'Campinas'),
+  ('Caio', 'caio@loja.test', 'São Paulo');
+
+insert into produtos (nome, categoria, preco, estoque) values
+  ('Pão francês', 'padaria', 0.90, 200),
+  ('Café coado', 'bebidas', 6.00, 80),
+  ('Bolo de fubá', 'padaria', 18.50, 12),
+  ('Suco de laranja', 'bebidas', 9.90, 40);
+
+insert into pedidos (cliente_id, total) values (1, 24.90);
+
+select p.id, p.total,
+       (select sum(i.quantidade * i.preco_unitario)
+          from itens_pedido i where i.pedido_id = p.id) as soma_dos_itens
+from pedidos p;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 3
+INSERT 0 4
+INSERT 0 1
+id | total | soma_dos_itens
+---+-------+---------------
+ 1 | 24.90 |
+(1 row)
+</pre>
+<pre class="solucao">create table clientes (
+  id serial primary key,
+  nome text not null,
+  email text unique,
+  cidade text,
+  criado_em timestamptz not null default now()
+);
+
+create table produtos (
+  id serial primary key,
+  nome text not null,
+  categoria text not null,
+  preco numeric(8,2) not null check (preco &gt; 0),
+  estoque int not null default 0
+);
+
+create table pedidos (
+  id serial primary key,
+  cliente_id int not null references clientes (id),
+  feito_em timestamptz not null default now(),
+  status text not null default 'aberto'
+    check (status in ('aberto', 'pago', 'entregue', 'cancelado')),
+  total numeric(10,2) not null default 0
+);
+
+create table itens_pedido (
+  pedido_id int not null references pedidos (id) on delete cascade,
+  produto_id int not null references produtos (id),
+  quantidade int not null check (quantidade &gt; 0),
+  preco_unitario numeric(8,2) not null,
+  primary key (pedido_id, produto_id)
+);
+
+insert into clientes (nome, email, cidade) values
+  ('Ana', 'ana@loja.test', 'São Paulo'),
+  ('Bia', 'bia@loja.test', 'Campinas'),
+  ('Caio', 'caio@loja.test', 'São Paulo');
+
+insert into produtos (nome, categoria, preco, estoque) values
+  ('Pão francês', 'padaria', 0.90, 200),
+  ('Café coado', 'bebidas', 6.00, 80),
+  ('Bolo de fubá', 'padaria', 18.50, 12),
+  ('Suco de laranja', 'bebidas', 9.90, 40);
+
+insert into pedidos (cliente_id, total) values (1, 24.90);
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario) values
+  (1, 1, 10, 0.90),
+  (1, 3, 1, 18.50),
+  (1, 4, 1, 9.90);
+
+update pedidos
+set total = (select sum(i.quantidade * i.preco_unitario)
+               from itens_pedido i where i.pedido_id = pedidos.id)
+where id = 1;
+
+select p.id, p.total,
+       (select sum(i.quantidade * i.preco_unitario)
+          from itens_pedido i where i.pedido_id = p.id) as soma_dos_itens,
+       p.total - (select sum(i.quantidade * i.preco_unitario)
+                    from itens_pedido i where i.pedido_id = p.id) as diferenca
+from pedidos p;</pre>
+</div>
+
+<p>Vale ler o <code>update</code> com cuidado, porque ele tem uma armadilha de nome. Dentro do
+<code>select</code> que calcula a soma, <code>i.pedido_id</code> é da tabela de itens e
+<code>pedidos.id</code> é da tabela de pedidos — o banco olha para fora da subconsulta e acha o pedido
+certo. Se você escrevesse <code>where pedido_id = 1</code> no lugar, o total de cada pedido receberia a
+soma do pedido 1, e a conta passaria a mentir bonito. Sempre que a subconsulta menciona a tabela de
+fora, confira o nome que ficou lá dentro.</p>
+
+<h2>7. Conferindo o esquema</h2>
+
+<p>Depois de montar, a pergunta é &quot;ficou como eu queria?&quot;, e a resposta vem do banco, não da
+memória. Três conferências resolvem: a lista de tabelas, a lista de constraints e uma contagem em cada
+uma.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As quatro tabelas e o papel de cada uma</caption>
+<thead><tr><th>Tabela</th><th>Guarda</th><th>Depende de</th></tr></thead>
+<tbody>
+<tr><td><code>clientes</code></td><td>quem compra: nome, e-mail único, cidade</td><td>ninguém</td></tr>
+<tr><td><code>produtos</code></td><td>o que se vende: nome, categoria, preço, estoque</td><td>ninguém</td></tr>
+<tr><td><code>pedidos</code></td><td>a comanda: cliente, data, status, total</td><td><code>clientes</code></td></tr>
+<tr><td><code>itens_pedido</code></td><td>as linhas da comanda: produto, quantidade, preço do dia</td><td><code>pedidos</code> e <code>produtos</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que conferir depois de criar o esquema</caption>
+<thead><tr><th>Conferência</th><th>Como</th><th>O que deve dar</th></tr></thead>
+<tbody>
+<tr><td>as tabelas existem</td><td><code>\dt</code></td><td>quatro linhas, todas em <code>public</code></td></tr>
+<tr><td>as regras existem</td><td><code>select conname from pg_constraint where conrelid = 'itens_pedido'::regclass;</code></td><td><code>itens_pedido_pkey</code> e as duas chaves estrangeiras</td></tr>
+<tr><td>os dados entraram</td><td><code>select count(*) from produtos;</code></td><td>4</td></tr>
+<tr><td>a conta fecha</td><td>a consulta do passo 3</td><td>diferença 0.00 em todos os pedidos</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A segunda linha é a que quase ninguém conhece: <code>pg_constraint</code> é uma tabela do próprio
+PostgreSQL que lista todas as regras do banco — e é o que a meta das caixas consulta. Rode uma vez:</p>
+
+<pre class="term">loja=# select conname, contype
+loja-# from pg_constraint
+loja-# where conrelid = 'itens_pedido'::regclass
+loja-# order by conname;
+            conname             | contype
+--------------------------------+---------
+ itens_pedido_pedido_id_fkey    | f
+ itens_pedido_pkey              | p
+ itens_pedido_produto_id_fkey   | f
+ itens_pedido_quantidade_check  | c
+(4 rows)</pre>
+
+<p>O <code>contype</code> é o tipo da regra: <code>p</code> de primary key, <code>f</code> de foreign
+key, <code>c</code> de check, <code>u</code> de unique, <code>n</code> de not null. Com esse mapa você
+lê qualquer esquema, inclusive os que outra pessoa escreveu — e descobre em segundos que a tabela
+&quot;está sem a chave estrangeira&quot;, em vez de descobrir seis meses depois com um dado órfão.</p>
+
+<h2>8. Quando não funciona</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O pedido nasce antes do cliente</p>
+<p>Você rodou os <code>create table</code> na ordem do arquivo e o banco reclamou de
+<code>relation &quot;clientes&quot; does not exist</code> ao criar <code>pedidos</code>. A causa é a
+ordem: a chave estrangeira exige a tabela apontada. Conserte movendo o <code>create table
+clientes</code> para cima — e, se as duas já existem e falta só a seta, use
+<code>alter table pedidos add foreign key (cliente_id) references clientes (id);</code> em vez de
+recriar tudo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O item insiste em ficar órfão</p>
+<p>Ela apagou o pedido e os itens continuaram na tabela, apontando para um id que não existe mais. Foi
+criar a chave estrangeira sem <code>on delete cascade</code>. Sem essa cláusula, o padrão é recusar a
+exclusão do pai — mas se a chave foi criada depois dos dados, ou se alguém apagou com a regra
+desligada, o órfão fica. A conferência é a consulta do passo 3: itens cujo <code>pedido_id</code> não
+aparece em <code>pedidos</code> são órfãos, e a contagem tem de ser zero.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O total que não fecha</p>
+<p>Ela inseriu o pedido com o total digitado e depois mudou um item. O total ficou velho, exatamente
+como na planilha. O conserto é o <code>update</code> do passo 3, que recalcula a partir dos itens; a
+prevenção é rodar a consulta de diferença de vez em quando, ou fazer o cálculo virar rotina (uma
+transação, uma função ou uma view, assuntos dos próximos níveis). Enquanto o total for digitado, ele
+vai divergir — e o banco vai guardar a divergência sem reclamar.</p>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os erros que este projeto provoca, traduzidos</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>Como consertar</th></tr></thead>
+<tbody>
+<tr><td><code>relation &quot;clientes&quot; does not exist</code></td><td>ordem errada dos <code>create</code></td><td>crie a tabela apontada antes</td></tr>
+<tr><td><code>violates foreign key constraint</code></td><td>o <code>cliente_id</code> não existe em <code>clientes</code></td><td>insira o cliente antes do pedido</td></tr>
+<tr><td><code>violates not-null constraint</code></td><td>faltou uma coluna obrigatória no <code>insert</code></td><td>informe o valor ou dê um <code>default</code></td></tr>
+<tr><td><code>violates check constraint &quot;produtos_preco_check&quot;</code></td><td>preço zero ou negativo</td><td>corrija o valor antes de inserir</td></tr>
+<tr><td><code>duplicate key value violates unique constraint</code></td><td>e-mail repetido ou item repetido no pedido</td><td>use outro e-mail, ou <code>on conflict do nothing</code></td></tr>
+<tr><td><code>relation &quot;pedidos&quot; already exists</code></td><td>rodou o script duas vezes no mesmo banco</td><td><code>drop table</code> antes, ou comece de um banco vazio</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A última linha atrapalha quem começa: script de criação não é repetível por natureza. A saída é
+<code>drop table if exists</code> no começo, ou uma ferramenta de migração que anota o que já rodou.
+Aqui cada caixa começa do banco vazio, mas o comportamento é esse.</p>
+
+<h2>9. O que ficou de aprendizado</h2>
+
+<p>Você construiu o banco da padaria inteiro, do zero, com as regras no lugar. A ordem importa: primeiro
+quem não depende de ninguém. Cada constraint é uma promessa que o banco passa a cobrar sozinho, e cada
+uma tem nome — <code>clientes_pkey</code>, <code>produtos_preco_check</code>,
+<code>itens_pedido_pedido_id_fkey</code> — que você pode consultar em <code>pg_constraint</code>. O
+<code>on delete cascade</code> é uma decisão de negócio: item de pedido morre com o pedido, produto
+usado em pedido não morre.</p>
+
+<p>E ficou a lição mais importante do projeto: regra no banco é o que separa um caderno de um sistema.
+Sem <code>check</code>, o preço negativo entra. Sem <code>unique</code>, dois clientes têm o mesmo
+e-mail. Sem <code>references</code>, o pedido aponta para um cliente fantasma. Com as regras, o erro
+chega na hora em que é cometido — e não no fim do mês, quando ninguém lembra de onde veio.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Por que <code>pedidos</code> tem de ser criada depois
+de <code>clientes</code>?</p>
+<label><input type="radio" name="q1"> porque o PostgreSQL cria as tabelas em ordem alfabética</label>
+<label><input type="radio" name="q1"> porque a chave estrangeira exige que a tabela apontada já exista</label>
+<label><input type="radio" name="q1"> porque <code>pedidos</code> tem mais colunas</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>on delete cascade</code> faz em
+<code>itens_pedido</code>?</p>
+<label><input type="radio" name="q2"> apaga a tabela de itens quando o pedido é apagado</label>
+<label><input type="radio" name="q2"> impede apagar um pedido que tenha itens</label>
+<label><input type="radio" name="q2"> apaga as linhas de itens daquele pedido quando o pedido é apagado</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual consulta responde &quot;a constraint
+<code>produtos_preco_check</code> existe?&quot;</p>
+<label><input type="radio" name="q3"> <code>select conname from pg_constraint where conname = 'produtos_preco_check';</code></label>
+<label><input type="radio" name="q3"> <code>\dt produtos</code></label>
+<label><input type="radio" name="q3"> <code>select * from produtos limit 1;</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a tabela</p>
+<div class="ex-code">create table itens_pedido (
+  pedido_id int not null references pedidos (id) on delete <input data-answer="cascade">,
+  produto_id int not null references produtos (id),
+  quantidade int not null check (quantidade &gt; 0),
+  preco_unitario numeric(8,2) not null,
+  primary key (pedido_id, produto_id)
+);</div>
+<p class="ex-dica">Dica: é a palavra em inglês para &quot;em cascata&quot;. Sem ela, o banco recusa
+apagar um pedido que tenha itens — o que às vezes é o que você quer, e às vezes não.</p>
+</div>
+
+<p>Para continuar sozinha: acrescente uma tabela de pagamentos ligada a <code>pedidos</code>, como
+<code>itens_pedido</code> está, e depois tente apagar um produto que aparece em pedidos — o banco vai
+recusar, e você vai entender por que recusar é o certo.</p>
+
+<h2>Resumo</h2>
+
+<p>Construir um banco é criar tabelas na ordem das dependências, dar a cada coluna um tipo e as
+promessas que ela cumpre, e só então inserir dados: <code>clientes</code> e <code>produtos</code> sem
+dependência, <code>pedidos</code> apontando para clientes, <code>itens_pedido</code> apontando para
+pedidos e produtos com chave primária composta. As constraints são <code>primary key</code>,
+<code>foreign key</code> (com <code>on delete cascade</code> só onde faz sentido), <code>check</code>,
+<code>unique</code> e <code>not null</code>, cada uma com nome consultável em
+<code>pg_constraint</code>. A conferência final é contagem por tabela mais a comparação entre total
+gravado e soma dos itens: quando a diferença é zero, o banco conta a verdade.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

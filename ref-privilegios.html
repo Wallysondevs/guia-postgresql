@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privilégios | Guia PostgreSQL</title>
+<meta name="description" content="Privilégios no PostgreSQL: a matriz por objeto, GRANT e REVOKE, roles, herança, privilégios padrão e como conferir com has_table_privilege — com exemplos da padaria.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Privilégios</span></h1>
+<p class="intro">A Ana contratou a Bia para o balcão. A Bia precisa ver os produtos e os preços, precisa
+registrar pedidos — e <em>não</em> pode mudar preço nem apagar pedido antigo. No papel isso se resolve
+com um combinado; no PostgreSQL, com <strong>privilégios</strong>. Cada objeto do banco tem a sua
+própria lista de quem pode o quê, e quem manda nessa lista é o dono do objeto, com uma linha de
+<code>grant</code> ou de <code>revoke</code>. Esta página é a que se abre quando aparece
+<em>permission denied</em> na tela ou quando alguém pergunta "quem pode mexer aqui?".</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Quais privilégios existem em cada tipo de objeto — e o que cada um libera.</li>
+  <li>A sintaxe de <code>grant</code> e <code>revoke</code>, incluindo por coluna e em lote.</li>
+  <li>O que é um role, o que é herança e por que criar usuário é criar role com <code>login</code>.</li>
+  <li>Por que conceder <code>select</code> na tabela às vezes não basta.</li>
+  <li>Como conferir o que está valendo, com <code>has_table_privilege</code> e os catálogos.</li>
+  <li>Como deixar o privilégio pronto para as tabelas que ainda vão nascer.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página (e o que ela não cobre)</h2>
+
+<p>Privilégio é permissão por objeto: nesta tabela, este role pode ler; naquela, só o dono escreve.
+Ele responde a uma pergunta diferente da que a senha responde. A senha diz <em>quem é você</em>
+(autenticação); o privilégio diz <em>o que você pode fazer</em> depois de entrar (autorização). O
+PostgreSQL separa as duas coisas de propósito: um role pode existir sem senha, e uma senha correta não
+abre nada além do que os privilégios permitem.</p>
+
+<p>Esta página é a referência dessa segunda metade: a lista de privilégios por tipo de objeto, os
+comandos <code>grant</code> e <code>revoke</code>, os roles e como eles se herdam, os privilégios
+padrão das tabelas futuras e o jeito de conferir tudo isso por consulta. Ela assume que o banco já
+existe e que as tabelas da padaria já foram criadas.</p>
+
+<p>Ela <strong>não</strong> cobre três assuntos vizinhos, cada um com página própria. Não cobre
+autenticação nem o arquivo que decide quem pode conectar de qual máquina (<code>pg_hba.conf</code>);
+não cobre segurança por linha, aquela em que cada usuário vê apenas as suas linhas; e não cobre
+criptografia de dados parados. Aqui o recorte é o ACL — a lista de controle de acesso que o
+<code>grant</code> modifica.</p>
+
+<p>Um aviso que economiza meia hora de procura: privilégio não se aplica a superusuário. O role
+<code>postgres</code>, criado na instalação, é superusuário e passa por cima de qualquer
+<code>revoke</code>. Se você revogou tudo e a consulta continua funcionando, confira em qual role você
+está — provavelmente é o dono do banco ou um superusuário.</p>
+
+<h2>2. O essencial em 10 linhas</h2>
+
+<p>Cada objeto (tabela, coluna, sequência, esquema, função) tem uma lista de permissões. O dono do
+objeto sempre pode tudo: ele não precisa de <code>grant</code> para si mesmo e não perde o acesso por
+<code>revoke</code> — para isso teria de transferir a posse. Todo o resto é explícito: quem não foi
+citado não pode nada.</p>
+
+<p>Conceder é <code>grant select on produtos to caixa;</code>. Tirar é
+<code>revoke select on produtos from caixa;</code>. Vários privilégios de uma vez:
+<code>grant select, insert on produtos to caixa;</code>. O atalho <code>all</code> concede todos os
+privilégios que aquele tipo de objeto aceita. Por coluna, o privilégio vem entre parênteses:
+<code>grant select (nome, preco) on produtos to conferente;</code>.</p>
+
+<p>Para ler uma tabela, o role precisa de duas coisas: <code>usage</code> no esquema onde ela mora e
+<code>select</code> na tabela. Para inserir em tabela com <code>id serial</code>, precisa de
+<code>usage</code> na sequência do <code>id</code>. Faltando qualquer uma das duas, a mensagem é a mesma
+— <code>permission denied</code> — e é por isso que se confere com função, não com achismo. Por fim:
+<code>grant select on all tables in schema public</code> vale para as tabelas que já existem; para as
+futuras, o caminho é <code>alter default privileges</code>.</p>
+
+<h2>3. Anatomia de uma concessão</h2>
+
+<p>Toda linha de <code>grant</code> tem as mesmas cinco peças: quem recebe, o que recebe, em qual
+objeto, de quem recebe e com qual poder de repasse. As palavras em inglês são curtas e sempre as
+mesmas.</p>
+
+<dl class="anatomy">
+<dt><code>grantee</code></dt>
+<dd>Quem recebe. Um role, vários roles separados por vírgula, ou <code>public</code>, que significa
+"todos os roles do banco, inclusive os que ainda serão criados".</dd>
+<dt>privilégio</dt>
+<dd>O que está sendo liberado: <code>select</code>, <code>insert</code>, <code>update</code>,
+<code>delete</code>, <code>truncate</code>, <code>references</code>, <code>trigger</code>,
+<code>usage</code>, <code>execute</code>, <code>create</code>, <code>connect</code>.</dd>
+<dt>objeto</dt>
+<dd>Onde vale. Pode ser uma tabela (<code>produtos</code>), uma coluna
+(<code>produtos (preco)</code>), uma sequência, um esquema, uma função ou o banco inteiro.</dd>
+<dt><code>grantor</code></dt>
+<dd>Quem concede: você, na sessão atual. Fica gravado no catálogo junto com a concessão — é o que
+permite saber depois quem deu o quê.</dd>
+<dt>dono (owner)</dt>
+<dd>Quem criou o objeto. Tem todos os privilégios por definição e é o único que pode conceder,
+revogar ou apagar o objeto.</dd>
+<dt><code>with grant option</code></dt>
+<dd>Um extra no fim da linha: além de usar o privilégio, o grantee pode repassá-lo a outros. Sem esse
+extra, quem recebe usa e não repassa.</dd>
+<dt><code>public</code></dt>
+<dd>Um pseudo-role que representa todos. Uma concessão para <code>public</code> é, na prática, uma
+concessão para o mundo inteiro que acessa aquele banco.</dd>
+</dl>
+
+<p>Repare no que não existe na lista: não há privilégio negativo, tipo "pode tudo menos apagar". A
+revogação é sempre a retirada de um item positivo. Quem precisa de exceção dentro da permissão — o
+gerente vê as suas lojas, a atendente vê as dela — está no terreno da segurança por linha, não do
+<code>grant</code>. E não há privilégio "para sempre": o que está concedido fica até alguém revogar.</p>
+
+<h2>4. O que se usa todo dia</h2>
+
+<p>Duas tabelas resolvem o expediente. A primeira é a matriz: qual privilégio existe em qual tipo de
+objeto. A segunda é a lista de comandos, com a sintaxe que se copia e cola.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>A matriz de privilégios por objeto</caption>
+<thead>
+<tr><th>Objeto</th><th>Privilégios</th><th>O que cada um libera</th></tr>
+</thead>
+<tbody>
+<tr><td>tabela</td><td><code>select</code>, <code>insert</code>, <code>update</code>,
+<code>delete</code></td><td>Ler, acrescentar, alterar e apagar linhas.</td></tr>
+<tr><td>tabela</td><td><code>truncate</code></td><td>Esvaziar a tabela de uma vez, sem
+<code>where</code>.</td></tr>
+<tr><td>tabela</td><td><code>references</code></td><td>Criar chave estrangeira apontando para
+ela.</td></tr>
+<tr><td>tabela</td><td><code>trigger</code></td><td>Criar gatilho que dispara nas linhas
+dela.</td></tr>
+<tr><td>coluna</td><td><code>select</code>, <code>insert</code>, <code>update</code>,
+<code>references</code></td><td>O mesmo, limitado às colunas nomeadas na concessão.</td></tr>
+<tr><td>sequência</td><td><code>usage</code>, <code>select</code>, <code>update</code></td>
+<td>Usar o próximo número (<code>nextval</code>) e ler ou ajustar o contador. Sem
+<code>usage</code>, o <code>insert</code> em tabela com <code>serial</code> falha.</td></tr>
+<tr><td>esquema</td><td><code>usage</code>, <code>create</code></td><td>Enxergar os objetos do
+esquema e criar objetos novos nele.</td></tr>
+<tr><td>banco</td><td><code>connect</code>, <code>create</code>, <code>temporary</code></td>
+<td>Conectar, criar esquemas e criar tabelas temporárias.</td></tr>
+<tr><td>função</td><td><code>execute</code></td><td>Chamar a função — inclusive as de
+agregação.</td></tr>
+<tr><td>tipo / domínio</td><td><code>usage</code></td><td>Usar o tipo em coluna, variável ou
+<code>cast</code>.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A leitura útil dessa matriz é vertical: cada objeto tem o seu próprio vocabulário, e conceder
+<code>select</code> em uma sequência é erro de sintaxe — o nome do privilégio é <code>usage</code>.
+Quando a mensagem de erro reclamar de privilégio inválido, a causa costuma ser essa troca de
+vocabulário entre tipos de objeto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os comandos, na forma que se copia</caption>
+<thead>
+<tr><th>Comando</th><th>Efeito</th></tr>
+</thead>
+<tbody>
+<tr><td><code>grant select on produtos to caixa;</code></td><td>Dá leitura da tabela ao role
+<code>caixa</code>.</td></tr>
+<tr><td><code>grant select, insert on produtos to caixa;</code></td><td>Dá os dois privilégios de uma
+vez.</td></tr>
+<tr><td><code>grant select (nome, preco) on produtos to conferente;</code></td><td>Dá leitura só
+dessas colunas; o resto da tabela continua fechado.</td></tr>
+<tr><td><code>grant all privileges on produtos to caixa;</code></td><td>Dá todos os privilégios que
+tabela aceita. <code>all</code> sozinho é o mesmo.</td></tr>
+<tr><td><code>grant select on all tables in schema public to caixa;</code></td><td>Dá leitura em todas
+as tabelas que existem hoje no esquema.</td></tr>
+<tr><td><code>grant select on produtos to caixa with grant option;</code></td><td>Dá leitura e o
+direito de repassar a leitura a outros.</td></tr>
+<tr><td><code>revoke insert on produtos from caixa;</code></td><td>Tira o privilégio. O que não foi
+citado continua valendo.</td></tr>
+<tr><td><code>revoke grant option for select on produtos from caixa;</code></td><td>Tira só o direito
+de repassar; a leitura continua.</td></tr>
+<tr><td><code>grant usage on schema public to caixa;</code></td><td>Abre o esquema, pré-requisito para
+enxergar as tabelas dele.</td></tr>
+<tr><td><code>grant usage, select on sequence produtos_id_seq to caixa;</code></td><td>Permite inserir
+em tabela com <code>id serial</code>.</td></tr>
+<tr><td><code>grant caixa to gerente;</code></td><td>Coloca o role <code>caixa</code> dentro de
+<code>gerente</code>: o gerente passa a ter o que o caixa tem.</td></tr>
+<tr><td><code>alter default privileges in schema public grant select on tables to caixa;</code></td>
+<td>Deixa a leitura pronta para as tabelas que ainda serão criadas.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A sessão abaixo mostra o ciclo completo em três comandos. O role <code>caixa</code> já existe; o que
+muda é a permissão. A função <code>has_table_privilege</code> responde <code>t</code> (true) ou
+<code>f</code> (false) e é o jeito mais rápido de conferir sem abrir o catálogo.</p>
+
+<pre class="term">loja=# grant select on produtos to caixa;
+GRANT
+loja=# select has_table_privilege(
+loja(#   'caixa', 'produtos', 'select');
+ has_table_privilege
+---------------------
+ t
+(1 row)
+
+loja=# revoke select on produtos from caixa;
+REVOKE
+loja=# select has_table_privilege(
+loja(#   'caixa', 'produtos', 'select');
+ has_table_privilege
+---------------------
+ f
+(1 row)</pre>
+
+<p>Três detalhes dessa transcrição que valem mais que a sintaxe. Primeiro: o <code>revoke</code> de um
+privilégio que não existia não dá erro — ele apenas não faz nada, e isso é proposital, para o script
+poder ser rodado duas vezes. Segundo: revogar <code>select</code> não revoga
+<code>insert</code>, nem o contrário. Terceiro: a resposta é <code>t</code> ou <code>f</code>, e não
+"sim" ou "não" — <code>true</code> e <code>false</code> são valores booleanos, e o psql os abrevia.</p>
+
+<h2>5. Os detalhes que confundem</h2>
+
+<p>O primeiro confusão é de vocabulário: no PostgreSQL, <strong>role</strong> é qualquer identidade —
+com ou sem senha, com ou sem login. O que a documentação de outros bancos chama de "usuário" aqui é um
+role com a opção <code>login</code>. Criar <code>create role caixa;</code> cria uma identidade que
+<em>não</em> consegue entrar no banco: ela serve para agrupar privilégios. A atendente de verdade é
+<code>create role bia login password '...</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Roles: as opções que aparecem no dia a dia</caption>
+<thead>
+<tr><th>Opção</th><th>O que muda</th></tr>
+</thead>
+<tbody>
+<tr><td><code>login</code></td><td>O role pode se conectar. Sem isso, ele só existe para agrupar
+privilégios e para <code>set role</code>.</td></tr>
+<tr><td><code>password '...'</code></td><td>Define a senha usada na conexão. Só faz sentido junto com
+<code>login</code>.</td></tr>
+<tr><td><code>inherit</code> / <code>noinherit</code></td><td>Se o role herda automaticamente o que
+os roles dos quais participa têm. O padrão é <code>inherit</code>.</td></tr>
+<tr><td><code>superuser</code></td><td>Passa por cima de qualquer privilégio. Reserve para o role de
+administração.</td></tr>
+<tr><td><code>createdb</code> / <code>createrole</code></td><td>Permite criar bancos e criar roles
+sem ser superusuário.</td></tr>
+<tr><td><code>grant caixa to gerente;</code></td><td>Torna <code>gerente</code> membro de
+<code>caixa</code>: herda os privilégios do caixa.</td></tr>
+<tr><td><code>set role caixa;</code> / <code>reset role;</code></td><td>Passa a agir como o role
+dentro da sessão, e volta ao role original.</td></tr>
+<tr><td><code>pg_has_role('gerente', 'caixa', 'member')</code></td><td>Responde <code>t</code> se a
+membership existe. Serve para conferir.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A herança é o que faz o desenho valer a pena. Em vez de conceder dez privilégios a cada pessoa,
+concede-se a um role que representa a função — <code>caixa</code>, <code>gerente</code> — e as pessoas
+entram e saem desse role. Quando a Bia é promovida, um <code>grant caixa to bia;</code> resolve. Quando
+sai da empresa, <code>revoke caixa from bia;</code> e <code>drop role bia;</code>. As permissões do
+cargo ficam intactas, porque elas nunca estiveram na pessoa.</p>
+
+<pre class="term">loja=# grant caixa to gerente;
+GRANT ROLE
+loja=# select pg_has_role('gerente', 'caixa', 'member');
+ pg_has_role
+-------------
+ t
+(1 row)
+
+loja=# revoke caixa from gerente;
+REVOKE ROLE</pre>
+
+<p>Uma ressalva sobre herança que aparece quando alguém cria role com <code>noinherit</code>: nesse
+caso, ser membro não basta, e a pessoa precisa de <code>set role caixa;</code> para agir como o role.
+É um jeito de exigir decisão explícita, e é raro fora de ambientes com exigência de auditoria. Se o
+comando funciona para um colega e não para você, compare o <code>inherit</code> dos dois antes de
+suspeitar do <code>grant</code>.</p>
+
+<h2>6. Erros e mensagens</h2>
+
+<p>A mensagem de privilégio é sempre a mesma família: <code>permission denied</code>, seguida do tipo
+e do nome do objeto. Ela parece seca, mas entrega o diagnóstico inteiro: diz <em>o que</em> foi negado
+e <em>em qual objeto</em>. O conserto é conceder exatamente aquilo, no lugar certo.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Mensagens de privilégio, traduzidas</caption>
+<thead>
+<tr><th>Mensagem</th><th>SQLSTATE</th><th>Causa em uma linha</th><th>Conserto</th></tr>
+</thead>
+<tbody>
+<tr><td><code>permission denied for table produtos</code></td><td>42501</td><td>O role não tem o
+privilégio pedido nessa tabela.</td><td><code>grant select on produtos to caixa;</code></td></tr>
+<tr><td><code>permission denied for schema public</code></td><td>42501</td><td>Falta
+<code>usage</code> no esquema; a tabela pode estar liberada e ainda assim invisível.</td>
+<td><code>grant usage on schema public to caixa;</code></td></tr>
+<tr><td><code>permission denied for sequence produtos_id_seq</code></td><td>42501</td><td>O
+<code>insert</code> precisa do próximo número do <code>id</code>.</td><td><code>grant usage on
+sequence produtos_id_seq to caixa;</code></td></tr>
+<tr><td><code>must be owner of table produtos</code></td><td>42501</td><td>Só o dono concede,
+revoga, altera ou apaga a tabela.</td><td>Peça ao dono, ou transfira a posse com
+<code>alter table produtos owner to ...</code>.</td></tr>
+<tr><td><code>role "caixa" does not exist</code></td><td>42704</td><td>O role ainda não foi criado —
+ou o nome está com maiúscula.</td><td><code>create role caixa;</code> e confira o nome.</td></tr>
+<tr><td><code>cannot be dropped because some objects depend on it</code></td><td>2BP01</td><td>O role
+ainda tem privilégios ou objetos no nome dele.</td><td><code>revoke all on produtos from caixa;</code>
+antes do <code>drop role</code>.</td></tr>
+<tr><td><code>invalid privilege type SELECT for sequence</code></td><td>42601</td><td>Privilégio
+trocado: sequência usa <code>usage</code>, não <code>select</code> para gerar números.</td>
+<td>Use <code>grant usage on sequence ...</code>.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O caminho de diagnóstico é sempre o mesmo, e vale decorar porque economiza tentativa e erro.
+Primeiro: <em>em qual role eu estou?</em> — <code>select current_user;</code>. Segundo: a tabela está
+liberada? — <code>select has_table_privilege('caixa', 'produtos', 'select');</code>. Terceiro: o
+esquema está aberto? — <code>select has_schema_privilege('caixa', 'public', 'usage');</code>. Só depois
+de responder as três é que faz sentido olhar o <code>grant</code> de novo.</p>
+
+<p>Quando o assunto é <code>insert</code> que falha mesmo com a tabela liberada, o culpado quase sempre
+é a sequência do <code>id serial</code>: ela é um objeto separado, com privilégio separado. O mesmo
+vale para função — chamar uma função exige <code>execute</code>, que vem concedido a
+<code>public</code> por padrão, e é por isso que esse caso só aparece quando alguém revoga. E se a
+mensagem não for de privilégio, o catálogo completo está em
+<a href="ref-erros.html">Mensagens de erro</a>.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa é a concessão mínima: criar o role e dar leitura, conferindo com função. A segunda
+é o caso que mais confunde — liberar <em>uma coluna</em> e depois precisar de outra. Repare que a
+segunda caixa não revoga nada: ela acrescenta.</p>
+
+<div class="trypg" data-goal="valor:select has_table_privilege('caixa','produtos','select')=t">
+  <p class="try-task">O role <code>caixa</code> precisa ler a tabela <code>produtos</code>, e só ler.
+  Crie o role (o bloco <code>do</code> só serve para a caixa poder ser rodada duas vezes) e conceda
+  <code>select</code>: a função tem de responder <code>t</code>.</p>
+<pre class="sql">do $$ begin create role caixa;
+exception when duplicate_object
+  then null; end $$;
+select has_table_privilege(
+  'caixa',
+  'produtos',
+  'select'
+);</pre>
+<pre class="out">
+DO
+has_table_privilege
+-------------------
+f
+(1 row)
+</pre>
+<pre class="solucao">do $$ begin create role caixa;
+exception when duplicate_object
+  then null; end $$;
+grant select on produtos
+  to caixa;
+select has_table_privilege(
+  'caixa',
+  'produtos',
+  'select'
+);</pre>
+</div>
+
+<p>O <code>f</code> da primeira versão não é falha do banco: é a resposta correta para "o role existe e
+não pode ler". Depois do <code>grant</code>, o <code>t</code> confirma. Se você concedesse
+<code>all</code>, a resposta também seria <code>t</code> — e o caixa poderia apagar produto, que é
+exatamente o que a Ana não quer.</p>
+
+<div class="trypg" data-goal="valor:select has_column_privilege('conferente','produtos','estoque','select')=t">
+  <p class="try-task">O <code>conferente</code> já lê <code>nome</code> e <code>preco</code>, e agora
+  precisa conferir o <code>estoque</code> — sem ganhar acesso ao resto. Acrescente só essa coluna: a
+  função tem de responder <code>t</code> para <code>estoque</code>.</p>
+<pre class="sql">do $$ begin
+  create role conferente;
+exception when duplicate_object
+  then null; end $$;
+grant select (nome, preco)
+  on produtos to conferente;
+select has_column_privilege(
+  'conferente',
+  'produtos',
+  'estoque',
+  'select'
+);</pre>
+<pre class="out">
+DO
+GRANT
+has_column_privilege
+--------------------
+f
+(1 row)
+</pre>
+<pre class="solucao">do $$ begin
+  create role conferente;
+exception when duplicate_object
+  then null; end $$;
+grant select (nome, preco)
+  on produtos to conferente;
+grant select (estoque)
+  on produtos to conferente;
+select has_column_privilege(
+  'conferente',
+  'produtos',
+  'estoque',
+  'select'
+);</pre>
+</div>
+
+<p>Privilégio de coluna é aditivo: cada <code>grant</code> com parênteses abre mais uma coluna e não
+mexe nas anteriores. O que ele <em>não</em> faz é limitar uma concessão de tabela inteira — se em algum
+momento alguém rodar <code>grant select on produtos</code>, o conferente passa a ler tudo, e o
+<code>grant</code> por coluna vira detalhe histórico. Por isso a regra prática é escolher um dos dois
+estilos por tabela e não misturar.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>O assunto se divide naturalmente em três. Se a dúvida é <em>quem é quem</em> — roles, grupos,
+herança, senha —, a aula <a href="roles-e-privilegios.html">Roles</a> é a próxima leitura. Se é
+<em>como escrever</em> o <code>grant</code> e o <code>revoke</code> em cada tipo de objeto, com mais
+exemplos, está em <a href="grant-e-revoke.html">GRANT e REVOKE</a>. E se a pergunta é
+<em>como saber o que está valendo</em>, sem depender de memória, os catálogos são o caminho:
+<code>information_schema.table_privileges</code> lista privilégio por privilégio, e
+<code>information_schema.role_table_grants</code> mostra só os que foram concedidos a roles
+(escondendo o dono).</p>
+
+<p>Para conferir privilégios padrão, o catálogo é <code>pg_default_acl</code>: cada linha é uma regra
+que será aplicada às tabelas criadas <em>dali para frente</em> por aquele role, naquele esquema. É por
+isso que <code>alter default privileges</code> não muda nada do que já existe: ele escreve no futuro.
+Quem espera ver o efeito numa tabela antiga se decepciona — e a correção é rodar o
+<code>grant</code> normal nela.</p>
+
+<p>Duas notas de operação para fechar. A primeira: privilégio é dado, não configuração de arquivo —
+ele mora no banco, viaja no backup e é reproduzido no restauro. A segunda: ao investigar um
+<em>permission denied</em> em produção, prefira consultar o catálogo a adivinhar; a sessão que
+perguntou pode estar em um role diferente do que você imagina, e <code>select current_user;</code>
+responde isso em um segundo. Se o problema for de transação — a mensagem
+<code>current transaction is aborted</code> aparece no meio —, a página é
+<a href="ref-transacoes.html">Transações</a>; e se for de plano que não usa o índice, é
+<a href="ref-planos.html">Planos de execução</a>.</p>
+
+<h2>Resumo</h2>
+
+<p>Cada objeto tem a sua lista de privilégios, e o dono do objeto sempre pode tudo. Conceder é
+<code>grant privilégio on objeto to role;</code>; tirar é
+<code>revoke privilégio on objeto from role;</code>. Os privilégios mudam de nome conforme o objeto:
+tabela usa <code>select</code>, <code>insert</code>, <code>update</code>, <code>delete</code>,
+<code>truncate</code>; sequência usa <code>usage</code>; esquema usa <code>usage</code> e
+<code>create</code>; função usa <code>execute</code>.</p>
+
+<p>Para ler uma tabela são necessários dois privilégios: <code>usage</code> no esquema e
+<code>select</code> na tabela; para inserir em tabela com <code>serial</code>, some <code>usage</code>
+na sequência. <code>grant select (nome, preco)</code> libera colunas específicas e é aditivo. Role é
+identidade: sem <code>login</code> ele só agrupa permissões, e a herança (padrão) faz quem é membro
+herdar o que o grupo tem. <code>alter default privileges</code> prepara as tabelas futuras, não as
+existentes. E para conferir sem abrir catálogo, use <code>has_table_privilege</code>,
+<code>has_column_privilege</code> e <code>has_schema_privilege</code> — <code>t</code> ou
+<code>f</code>, na hora.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

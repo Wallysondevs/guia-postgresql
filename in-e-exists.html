@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IN e EXISTS | Guia PostgreSQL</title>
+<meta name="description" content="IN e EXISTS no PostgreSQL: a lista de valores, o teste de existência, o que muda quando há NULL no caminho e qual das duas formas costuma ser mais rápida.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">IN</span> e <span class="hl">EXISTS</span></h1>
+<p class="intro">A Ana quer a lista dos produtos que já saíram em algum pedido. O dado está em
+<code>itens_pedido</code>, mas ela não quer os itens: quer os produtos. São duas perguntas parecidas com
+respostas diferentes — “o id está nesta lista?” e “existe alguma linha que prove isso?”. Nesta aula ela usa
+<code>IN</code> e <code>EXISTS</code>, descobre por que o <code>NULL</code> estraga a primeira e aprende a
+escolher entre as duas sem chutar.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Usar <code>IN</code> com uma lista escrita à mão e com uma subconsulta.</li>
+  <li>Por que <code>NOT IN</code> com <code>NULL</code> devolve nada — e como não cair nisso.</li>
+  <li>Usar <code>EXISTS</code> e <code>NOT EXISTS</code> com correlação.</li>
+  <li>O que muda entre as duas formas: <code>NULL</code>, duplicatas e plano.</li>
+  <li>Como ler o <code>explain</code> de cada uma e escolher com critério.</li>
+  <li>Quando a lista literal é a melhor opção (e quando ela é armadilha).</li>
+</ul>
+</div>
+
+<h2>1. A cena: duas perguntas parecidas</h2>
+
+<p>A pergunta da Ana é simples: <em>quais produtos já foram vendidos?</em> A tabela <code>produtos</code> tem o
+catálogo; a tabela <code>itens_pedido</code> tem o que saiu, com <code>produto_id</code>. Para responder, é
+preciso comparar cada produto com o conjunto de ids que aparecem nos itens.</p>
+
+<p>Há dois jeitos de fazer essa comparação, e a diferença entre eles é a diferença entre duas frases do
+português. O primeiro é <strong>conferir a lista</strong>: “o seu nome está na lista de convidados?”. O segundo
+é <strong>mandar alguém verificar</strong>: “existe alguém lá dentro com esse nome?”. O resultado parece o
+mesmo, mas o comportamento muda quando a lista tem um item em branco.</p>
+
+<p>No SQL, a lista é o <code>IN</code> e a verificação é o <code>EXISTS</code>. Os dois aceitam uma
+subconsulta, os dois servem para filtrar, e os dois podem ser negados com <code>NOT</code>. A escolha entre
+eles não é gosto pessoal: depende do que você quer testar e do que pode aparecer no meio do caminho.</p>
+
+<p>Antes de seguir, uma recordação da aula de <code>NULL</code>: ele não é um valor, é a ausência de valor. Ele
+não é igual a nada, nem a si mesmo, e qualquer comparação com ele devolve “não sei” em vez de “sim” ou “não”.
+Guarde essa frase; ela explica a armadilha da seção 3.</p>
+
+<h2>2. IN: a lista de valores</h2>
+
+<p>O <code>IN</code> recebe uma lista entre parênteses e devolve verdadeiro quando o valor da esquerda está nela.
+A lista pode ser escrita à mão — <code>id in (1, 2, 3)</code> — ou vir de uma subconsulta, que é o caso
+interessante. A subconsulta do <code>IN</code> tem de devolver <strong>uma coluna só</strong>, mas pode devolver
+quantas linhas quiser: é o contrário da subconsulta escalar da aula passada.</p>
+
+<div class="trypg" data-goal="texto:(3 rows);;texto:Bolo de fubá">
+  <p class="try-task">A lista está escrita à mão e só pega dois produtos. Troque pelos ids que aparecem em
+  <code>itens_pedido</code> com <code>quantidade &gt;= 2</code>.</p>
+<pre class="sql">select nome
+from produtos
+where id in (1, 2)
+order by nome;</pre>
+<pre class="out">
+nome
+-----------
+Café coado
+Pão francês
+(2 rows)
+</pre>
+  <pre class="solucao">select nome
+from produtos
+where id in (select produto_id
+             from itens_pedido
+             where quantidade &gt;= 2)
+order by nome;</pre>
+</div>
+
+<p>O resultado agora tem três linhas: pão francês (10 unidades), café coado (2) e bolo de fubá (2). Repare que
+“quantidade maior ou igual a dois” é uma condição sobre o <em>item</em>, não sobre o produto — e é por isso que
+ela mora dentro da subconsulta. O <code>IN</code> só aproveita a coluna <code>produto_id</code> que sai de
+lá.</p>
+
+<p>Duas regras práticas do <code>IN</code>. A primeira: a subconsulta precisa devolver uma coluna; duas colunas
+dão erro. A segunda: <code>IN</code> é uma comparação de igualdade repetida — <code>x in (1, 2)</code> equivale
+a <code>x = 1 or x = 2</code>. Isso importa porque igualdade com <code>NULL</code> não é verdadeira, e é aí
+que a coisa complica.</p>
+
+<p>A lista literal tem o seu lugar: quando são poucos valores fixos e conhecidos, ela é mais legível e mais
+rápida do que qualquer subconsulta. O problema é a lista que cresce sem ninguém notar — começa com três ids,
+vira trinta, depois trezentos copiados de uma planilha. Quando a lista passa de um punhado de valores, ela
+provavelmente deveria estar numa tabela.</p>
+
+<h2>3. NOT IN e o NULL: a armadilha</h2>
+
+<p>Aqui está o motivo de tanta consulta “que devia funcionar” devolver zero linhas. O <code>NOT IN</code> é a
+negação do <code>IN</code>, e a negação de “não sei” continua sendo “não sei”. Se a lista contém um
+<code>NULL</code>, nenhuma linha passa no teste — nem as que realmente não estão na lista.</p>
+
+<pre class="term">loja=# select 2 in (1, null) as dentro, 2 not in (1, null) as fora;
+dentro | fora
+-------+-----
+       |
+(1 row)</pre>
+
+<p>As duas colunas vieram vazias, e vazio aqui significa <code>NULL</code>: nem verdadeiro nem falso. O banco
+avaliou <code>2 = 1</code> (falso) e <code>2 = null</code> (“não sei”); o <code>OR</code> entre os dois deu
+“não sei”, e a negação de “não sei” também é “não sei”. Como o <code>WHERE</code> só aceita verdadeiro, a linha
+é descartada.</p>
+
+<div class="trypg" data-goal="texto:Café coado;;texto:(1 row)">
+  <p class="try-task">A subconsulta tem um <code>null</code> no meio e o <code>NOT IN</code> não devolve nada.
+  Escreva a mesma pergunta com <code>NOT EXISTS</code>, que ignora o problema.</p>
+<pre class="sql">select nome
+from produtos
+where id not in (
+  select produto_id
+  from itens_pedido
+  where pedido_id = 1
+  union all select null)
+order by nome;</pre>
+<pre class="out">
+nome
+----
+(0 rows)
+</pre>
+  <pre class="solucao">select p.nome
+from produtos p
+where not exists (
+  select 1
+  from itens_pedido i
+  where i.pedido_id = 1
+    and i.produto_id = p.id)
+order by p.nome;</pre>
+</div>
+
+<p>A pergunta era “quais produtos <em>não</em> estão no pedido 1”, e a resposta certa é o café coado (o pedido
+1 tem pão, bolo e suco). O <code>NOT IN</code> devolveu zero linhas por causa do <code>null</code> plantado na
+lista; o <code>NOT EXISTS</code> devolveu a resposta certa porque ele não compara com a lista inteira: ele
+pergunta, linha por linha, se existe um item do pedido 1 com aquele produto.</p>
+
+<p>Três consertos possíveis, em ordem de preferência. O primeiro é trocar por <code>NOT EXISTS</code>, que é
+imune a <code>NULL</code>. O segundo é filtrar o <code>NULL</code> na subconsulta:
+<code>where produto_id is not null</code>. O terceiro é garantir, no esquema, que a coluna não aceite
+<code>NULL</code> — mas isso é conversa de aula de constraint, e não resolve o problema de consulta que você
+está escrevendo agora.</p>
+
+<p>Uma nota de honestidade sobre o exemplo: o <code>null</code> foi plantado com <code>union all select
+null</code> para mostrar o efeito. Numa base real ele aparece sem aviso, vindo de uma coluna opcional, de um
+<code>left join</code> que não casou ou de uma importação malfeita. É por isso que a regra vale: <strong>com
+<code>NOT IN</code>, pense em <code>NULL</code> antes de confiar no resultado</strong>.</p>
+
+<h2>4. EXISTS: o teste de existência</h2>
+
+<p>O <code>EXISTS</code> recebe uma subconsulta e devolve verdadeiro se ela devolver <em>pelo menos uma
+linha</em>. Não importa o que está nas colunas: por convenção se escreve <code>select 1</code>, porque o
+conteúdo é descartado. O que importa é se existe linha ou não.</p>
+
+<p>A subconsulta do <code>EXISTS</code> é quase sempre <strong>correlacionada</strong>: ela cita uma coluna da
+consulta de fora para perguntar “existe algo ligado a esta linha?”. A forma é sempre parecida:</p>
+
+<pre class="file" data-file="existe.sql">select c.nome
+from clientes c
+where exists (select 1
+              from pedidos p
+              where p.cliente_id = c.id
+                and p.status = 'aberto');</pre>
+
+<p>Leia em voz alta: “me mostre os clientes para os quais existe um pedido com o id desse cliente e status
+aberto”. A resposta, no banco da padaria, é Caio — o único com pedido em aberto. O <code>select 1</code> não
+tem nada a ver com a resposta; ele só precisa devolver alguma coisa.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:Ana">
+  <p class="try-task">A subconsulta não cita a linha de fora e por isso responde “sim” para todo mundo.
+  Corrija para listar só quem comprou bolo (produto de id 3).</p>
+<pre class="sql">select c.nome
+from clientes c
+where exists (select 1
+              from itens_pedido i)
+order by c.id;</pre>
+<pre class="out">
+nome
+----
+Ana
+Bia
+Caio
+(3 rows)
+</pre>
+  <pre class="solucao">select c.nome
+from clientes c
+where exists (select 1
+              from pedidos p
+              join itens_pedido i
+                on i.pedido_id = p.id
+              where p.cliente_id = c.id
+                and i.produto_id = 3)
+order by c.id;</pre>
+</div>
+
+<p>Sem a correlação, o <code>EXISTS</code> pergunta “existe algum item de pedido no banco?” — e como existe, a
+resposta é verdadeira para todas as linhas. Com a correlação, ele pergunta “existe item de pedido deste
+cliente?”. É o mesmo erro de quem esquece o <code>where</code> da subconsulta escalar, com uma diferença: aqui
+o resultado errado não é um número repetido, é a lista inteira.</p>
+
+<p>O <code>NOT EXISTS</code> é a negação e resolve o problema do <code>NULL</code> de graça, porque não compara
+valores: ele só verifica se a subconsulta voltou vazia. Se o item não existe, a condição é verdadeira — mesmo
+que outras linhas tenham <code>NULL</code> na coluna. É por isso que ele é a forma recomendada para
+anti-join.</p>
+
+<dl class="anatomy">
+<dt><code>in (…)</code></dt>
+<dd>A lista de comparação. Pode ser literal (<code>in (1, 2, 3)</code>) ou uma subconsulta; nos dois casos o
+valor da esquerda é comparado com cada item, por igualdade.</dd>
+<dt>a subconsulta do <code>in</code></dt>
+<dd>Tem de devolver <strong>uma coluna</strong> e pode devolver quantas linhas quiser. Duas colunas produzem
+<code>ERROR: subquery has too many columns</code>.</dd>
+<dt><code>exists (…)</code></dt>
+<dd>O teste de existência: verdadeiro se a subconsulta devolver pelo menos uma linha, falso se vier vazia. Não
+compara valores, só olha se há linha.</dd>
+<dt><code>select 1</code></dt>
+<dd>A lista de colunas da subconsulta do <code>exists</code>. O conteúdo é descartado; <code>1</code> é só a
+convenção que diz “não me importa o que vem aqui”.</dd>
+<dt>correlação</dt>
+<dd>A citação de uma coluna da consulta de fora (<code>c.id</code>) dentro da subconsulta. É o que faz o
+<code>exists</code> perguntar por <em>esta</em> linha em vez de pelo banco inteiro.</dd>
+<dt><code>not</code></dt>
+<dd>A negação. Antes do <code>in</code> ela herda o problema do <code>NULL</code>; antes do <code>exists</code>
+ela é segura, porque “não existe linha” é sempre verdadeiro ou falso.</dd>
+</dl>
+
+<h2>5. O que muda entre as duas</h2>
+
+<p>As duas formas respondem “sim ou não” sobre um conjunto, mas com semânticas diferentes. A tabela abaixo é a
+diferença em uma olhada; a prosa depois dela explica cada linha.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>IN e EXISTS lado a lado</caption>
+<thead><tr><th>Aspecto</th><th><code>IN</code></th><th><code>EXISTS</code></th></tr></thead>
+<tbody>
+<tr><td>o que compara</td><td>o valor com cada item da lista</td><td>a existência de linha na subconsulta</td></tr>
+<tr><td>aceita <code>NULL</code></td><td>sim, e o resultado vira “não sei”</td><td>sim, sem efeito: linha existe ou não</td></tr>
+<tr><td>duplicatas na subconsulta</td><td>não mudam o resultado</td><td>não mudam o resultado</td></tr>
+<tr><td>correlação</td><td>opcional</td><td>quase sempre presente</td></tr>
+<tr><td>colunas devolvidas</td><td>exatamente uma</td><td>qualquer uma (o conteúdo é ignorado)</td></tr>
+<tr><td>negação confiável</td><td><code>NOT IN</code> com <code>NULL</code> não é confiável</td><td><code>NOT EXISTS</code> é sempre confiável</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A primeira linha é a que decide a maioria dos casos. O <code>IN</code> pergunta “este valor está na
+lista?”; o <code>EXISTS</code> pergunta “existe uma linha que satisfaz esta condição?”. Quando a condição é
+simples igualdade e não há <code>NULL</code>, as duas são intercambiáveis. Quando há <code>NULL</code> ou
+quando a condição envolve mais de uma coluna (<code>status = 'aberto'</code> e <code>total &gt; 20</code>), o
+<code>EXISTS</code> é o caminho natural.</p>
+
+<p>A última linha merece ênfase. <code>NOT IN</code> é a construção que mais gera relatório errado no mundo
+real, porque o erro é silencioso: não há mensagem, não há aviso, a consulta simplesmente devolve menos linhas do
+que devia. <code>NOT EXISTS</code> não tem esse problema, e a diferença de legibilidade é pequena depois que
+você se acostuma com a forma.</p>
+
+<h2>6. Qual costuma ser mais rápido</h2>
+
+<p>A resposta curta: em PostgreSQL moderno, as duas costumam virar o mesmo plano. O planejador transforma
+<code>IN (subconsulta)</code> e <code>EXISTS</code> em uma junção com a subconsulta, e a escolha entre varredura,
+hash e índice depende das estatísticas, não da palavra que você escreveu.</p>
+
+<pre class="term">loja=# explain select nome from produtos
+loja-# where id in (select produto_id from itens_pedido);
+                             QUERY PLAN
+---------------------------------------------------------------------
+ Hash Join  (cost=33.38..56.29 rows=355 width=32)
+   Hash Cond: (produtos.id = itens_pedido.produto_id)
+   ->  Seq Scan on produtos  (cost=0.00..17.10 rows=710 width=36)
+   ->  Hash  (cost=30.88..30.88 rows=200 width=4)
+         ->  HashAggregate  (cost=28.88..30.88 rows=200 width=4)
+               Group Key: itens_pedido.produto_id
+               ->  Seq Scan on itens_pedido  (cost=0.00..25.10 rows=1510 width=4)</pre>
+
+<p>O mesmo comando escrito com <code>EXISTS</code> produz um plano praticamente igual, com o
+<code>Hash Cond</code> trocado pela condição de correlação. Isso quer dizer que a escolha entre os dois, na
+maioria das consultas, é de legibilidade e de segurança com <code>NULL</code> — não de desempenho.</p>
+
+<p>Há duas exceções que valem conhecer. A primeira é a lista literal muito longa: <code>IN (1, 2, 3, …, 5000)</code>
+faz o planejador trabalhar e pode virar uma sequência de comparações. A segunda é a subconsulta que devolve
+muitas linhas: o <code>HashAggregate</code> do plano acima precisa eliminar duplicatas antes de juntar, e isso
+custa memória. O <code>EXISTS</code> pode parar na primeira linha que encontra, o que ajuda quando a tabela de
+dentro é grande e o filtro é seletivo.</p>
+
+<p>Para decidir de verdade, o caminho é sempre o mesmo: <code>explain analyze</code> com dados parecidos com os
+de produção. Sem isso, “mais rápido” é palpite — e palpite em SQL costuma envelhecer mal quando o volume
+cresce.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório de clientes sumiu</p>
+<p>Uma consulta que listava “clientes sem pedido” passou a devolver vazio depois que a importação trouxe
+pedidos com <code>cliente_id</code> nulo. O <code>NOT IN</code> viu o <code>NULL</code> e desistiu de todas as
+linhas. A troca por <code>NOT EXISTS</code> resolveu sem tocar nos dados — e revelou que havia pedido órfão, o
+que virou uma tarefa de limpeza.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A lista que cresceu demais</p>
+<p>Um filtro começou como <code>where id in (1, 2, 3)</code>, virou trinta ids copiados de uma planilha e
+depois trezentos. Além de feio, o manifesto ficou impossível de revisar. A solução foi criar uma tabela de
+“produtos da promoção” e trocar a lista por uma subconsulta — e a promoção passou a ser editável sem deploy.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O EXISTS que sempre respondia sim</p>
+<p>A consulta de “clientes com pedido em aberto” listava todo mundo. A subconsulta estava correta, mas sem
+correlação: ela perguntava “existe algum pedido em aberto no banco?”. O conserto foi uma linha, citando
+<code>c.id</code>. Vale sempre ler a subconsulta em voz alta: se ela não cita a linha de fora, ela responde
+sobre o banco inteiro.</p>
+</div>
+
+<h2>8. As duas tabelas de referência</h2>
+
+<p>A primeira é das formas; a segunda, das armadilhas. As duas cabem na memória e resolvem a maior parte das
+dúvidas de consulta com pressa.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As quatro formas e o que cada uma pergunta</caption>
+<thead><tr><th>Forma</th><th>Pergunta</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>in (lista)</code></td><td>o valor está entre estes?</td><td><code>where id in (1, 2, 3)</code></td></tr>
+<tr><td><code>in (subconsulta)</code></td><td>o valor está no que a subconsulta devolveu?</td><td><code>where id in (select produto_id from itens_pedido)</code></td></tr>
+<tr><td><code>exists (subconsulta)</code></td><td>existe linha que satisfaça a condição?</td><td><code>where exists (select 1 from pedidos p where p.cliente_id = c.id)</code></td></tr>
+<tr><td><code>not exists (subconsulta)</code></td><td>não existe linha nenhuma?</td><td><code>where not exists (select 1 from pedidos p where p.cliente_id = c.id)</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Armadilhas e o que fazer</caption>
+<thead><tr><th>Situação</th><th>Resultado</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>NOT IN</code> com <code>NULL</code> na lista</td><td>nenhuma linha passa</td><td>usar <code>NOT EXISTS</code> ou filtrar <code>is not null</code></td></tr>
+<tr><td><code>EXISTS</code> sem correlação</td><td>verdadeiro para todas as linhas</td><td>citar a coluna da tabela de fora</td></tr>
+<tr><td>subconsulta do <code>IN</code> com duas colunas</td><td><code>ERROR: subquery has too many columns</code></td><td>deixar uma coluna só</td></tr>
+<tr><td><code>IN</code> com lista longa</td><td>plano ruim e consulta ilegível</td><td>levar a lista para uma tabela</td></tr>
+<tr><td><code>NOT EXISTS</code> com condição incompleta</td><td>devolve linhas demais</td><td>conferir se o <code>where</code> interno tem todas as condições</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas mensagens dessa tabela merecem confirmação. A do <code>IN</code> com duas colunas é
+<code>ERROR: subquery has too many columns</code> — e o caret aponta para a subconsulta. A do
+<code>EXISTS</code> sem correlação não gera erro nenhum: é o caso mais perigoso do capítulo, porque o
+resultado é plausível e errado.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A pergunta da Ana agora é de catálogo: <em>quais produtos nunca foram vendidos?</em> É a pergunta que ela
+faz antes de decidir o que tirar da vitrine. O raciocínio é o mesmo da seção 3, e a forma recomendada é o
+<code>NOT EXISTS</code>: para cada produto, verificar se existe algum item de pedido com aquele
+<code>produto_id</code>.</p>
+
+<p>Se você escrever com <code>NOT IN</code>, o resultado é o mesmo <em>hoje</em>, porque a coluna
+<code>produto_id</code> é <code>not null</code> na tabela de itens. Mas a diferença aparece no dia em que
+alguém relaxar essa restrição. Escrever a forma segura desde o começo custa a mesma digitação.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select p.nome
+from produtos p
+where <input data-answer="not exists"> (
+  select 1 from itens_pedido i
+  where i.produto_id = p.id
+)
+order by p.nome;</div>
+<p class="ex-dica">Dica: são duas palavras, e a primeira nega a segunda. A forma negativa do teste de
+existência é a que não se confunde com <code>NULL</code>.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Nesta aula a Ana viu duas formas de comparar uma linha com um conjunto. O <code>IN</code> é a lista: aceita
+valores escritos à mão ou uma subconsulta de uma coluna só, e compara por igualdade. O <code>EXISTS</code> é a
+verificação: devolve verdadeiro se a subconsulta produzir alguma linha, e é quase sempre correlacionado.</p>
+
+<p>Viu também a armadilha que mais aparece em relatório errado: <code>NOT IN</code> com <code>NULL</code>
+devolve zero linhas sem avisar, porque “não sei” negado continua “não sei”. O <code>NOT EXISTS</code> não tem
+esse problema. E viu que, em PostgreSQL moderno, as duas formas costumam virar o mesmo plano — a escolha é de
+segurança semântica e de legibilidade, não de velocidade.</p>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. O que o <code>EXISTS</code> devolve quando a subconsulta tem
+linhas?</p>
+<label><input type="radio" name="q1"> verdadeiro — e o conteúdo das colunas é ignorado</label>
+<label><input type="radio" name="q1"> o valor da primeira coluna da primeira linha</label>
+<label><input type="radio" name="q1"> a contagem de linhas da subconsulta</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que <code>id not in (1, null)</code> não devolve
+nada?</p>
+<label><input type="radio" name="q2"> porque o <code>NOT IN</code> não aceita <code>NULL</code> na lista e dá
+erro</label>
+<label><input type="radio" name="q2"> porque o <code>NULL</code> é tratado como zero</label>
+<label><input type="radio" name="q2"> porque comparar com <code>NULL</code> dá “não sei”, e a negação continua
+“não sei”</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Qual é a escolha mais segura para um anti-join?</p>
+<label><input type="radio" name="q3"> <code>NOT IN</code> com uma subconsulta</label>
+<label><input type="radio" name="q3"> <code>NOT EXISTS</code></label>
+<label><input type="radio" name="q3"> <code>&lt;&gt; ALL</code> com subconsulta</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>IN</code> compara um valor com uma lista — literal ou vinda de uma subconsulta de uma coluna só.
+<code>EXISTS</code> pergunta se a subconsulta devolve alguma linha, e o conteúdo dela não importa: por isso se
+escreve <code>select 1</code>. <code>NOT EXISTS</code> é a forma segura de anti-join.</p>
+
+<p><code>NOT IN</code> com <code>NULL</code> na lista devolve zero linhas, porque a comparação com
+<code>NULL</code> resulta em “não sei” e o <code>WHERE</code> só aceita verdadeiro. O conserto é
+<code>NOT EXISTS</code> ou filtrar <code>is not null</code>. E <code>EXISTS</code> sem correlação responde sobre
+o banco inteiro — sempre verdadeiro, quase sempre errado.</p>
+
+<p>Desempenho: o planejador costuma transformar as duas em junção, e o <code>explain</code> mostra
+<code>Hash Join</code> com <code>HashAggregate</code> dos dois lados. As exceções são a lista literal muito
+longa e a subconsulta com muitas linhas. Na dúvida, <code>explain analyze</code> com dados reais. Na próxima
+aula, a Ana põe uma subconsulta no <code>from</code> e descobre o que é uma tabela derivada.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

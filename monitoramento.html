@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitoramento | Guia PostgreSQL</title>
+<meta name="description" content="As métricas que importam no PostgreSQL: conexões, cache hit, deadlocks e atraso de replicação — e o alerta que não pode faltar.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Monitora<span class="hl">mento</span></h1>
+<p class="intro">Terça-feira, sete da manhã, o caixa começou a demorar quatro segundos para fechar cada
+venda. A Ana perguntou “o banco está bem?” e ninguém soube responder: não havia número nenhum na tela.
+Nesta aula ela descobre quais poucos números contam, onde eles ficam dentro do PostgreSQL, como ler cada
+um e qual é o alerta que precisa tocar antes do cliente reclamar.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A diferença entre sintoma e causa — e por que o painel olha para as causas.</li>
+  <li>Como contar conexões abertas e descobrir o que cada uma está fazendo.</li>
+  <li>A conta do <em>cache hit</em>, o número que diz se o banco está lendo do disco demais.</li>
+  <li>O que é um deadlock, o que é só uma espera, e por que o contador deveria ficar em zero.</li>
+  <li>Como medir o atraso de replicação e o que ele significa para quem perde dados.</li>
+  <li>Qual alerta não pode faltar: disco e arquivamento de WAL.</li>
+  <li>Limiares de partida para não começar do zero.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o caixa lento e o painel vazio</h2>
+
+<p>O primeiro reflexo foi abrir o gerenciador de tarefas e olhar o processador. Estava em 6%. O segundo
+foi perguntar ao provedor se havia alguma lentidão na rede. Não havia. Enquanto isso, a fila crescia e a
+pergunta continuava sem resposta: o banco estava bem?</p>
+
+<p>Sem número, a resposta vira opinião. Com número, vira investigação. A diferença é enorme quando o
+relógio está correndo, porque já não se discute se há problema, e sim onde ele está. O PostgreSQL expõe
+esse “onde” em tabelas e visões que qualquer pessoa pode consultar com SQL — as mesmas que você já usa
+para ler as suas tabelas.</p>
+
+<p>Há um detalhe de método que vale desde o começo: monitorar não é colecionar números. É escolher
+poucos números, olhar para eles sempre, e ter um limite escrito para cada um. Cinco métricas bem
+escolhidas pegam quase todo problema de padaria; cinquenta métricas sem limite não pegam nenhum, porque
+ninguém sabe qual olhar primeiro.</p>
+
+<h2>2. Sintoma e causa: o que medir</h2>
+
+<p><strong>Sintoma</strong> é o que o cliente sente: a venda demora quatro segundos, o relatório da
+manhã não abre. <strong>Causa</strong> é o que o banco está fazendo para causar isso: uma consulta sem
+índice, um bloqueio, cache frio, uma réplica atrasada, o disco cheio. O painel da padaria mostra os dois,
+mas com pesos diferentes: o sintoma fica num gráfico grande, porque é o que importa para o negócio; as
+causas ficam em números pequenos, porque são o que se olha quando o gráfico grande sobe.</p>
+
+<p>A frequência também importa. Métrica coletada a cada minuto responde “o que aconteceu”; métrica
+coletada a cada cinco minutos serve para gráfico de tendência. E existe a armadilha clássica: a
+<strong>média</strong>. Se o banco passou 59 segundos parado e um segundo a 100% de uso, a média daquele
+minuto é baixa e o gráfico parece calmo. Guarde também o máximo do período, ou o percentil 95 — o número
+que mostra o que a pior venda do minuto sentiu.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As métricas que importam, e onde cada uma mora</caption>
+<thead><tr><th>Métrica</th><th>De onde vem</th><th>Sinal de problema</th></tr></thead>
+<tbody>
+<tr><td>Conexões abertas</td><td><code>pg_stat_activity</code></td><td>perto do máximo permitido</td></tr>
+<tr><td>Cache hit</td><td><code>pg_stat_database</code></td><td>abaixo de 99% com carga normal</td></tr>
+<tr><td>Deadlocks</td><td><code>pg_stat_database</code></td><td>qualquer aumento</td></tr>
+<tr><td>Atraso de réplica</td><td><code>pg_stat_replication</code></td><td>acima de 30 segundos</td></tr>
+<tr><td>Arquivamento de WAL</td><td><code>pg_stat_archiver</code></td><td><code>failed_count</code> maior que zero</td></tr>
+<tr><td>Disco</td><td>fora do banco</td><td>acima de 80% de uso</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que quase tudo mora dentro do próprio banco, em tabelas de sistema que já existem. Não é
+preciso instalar um produto para começar; é preciso saber o que perguntar. As três seções seguintes são
+essas perguntas.</p>
+
+<h2>3. Conexões: quantas estão abertas e o que estão fazendo</h2>
+
+<p>Cada conexão no PostgreSQL é um processo no sistema operacional, com a sua memória, o seu estado e as
+suas travas. Por isso conexão não é de graça: cem conexões ociosas custam memória e troca de contexto
+sem fazer venda nenhuma. Aplicação séria usa um <em>pool</em> — um número pequeno de conexões reais
+atendendo muitas requisições — e o banco tem um teto, o <code>max_connections</code>.</p>
+
+<p>A visão <code>pg_stat_activity</code> tem uma linha por conexão. As colunas que interessam no dia a
+dia são <code>pid</code> (o identificador do processo), <code>state</code> (o que ela está fazendo),
+<code>query_start</code> (quando a consulta atual começou) e <code>query</code> (o texto). O
+<code>state</code> vale <code>active</code> quando a conexão está trabalhando agora e <code>idle</code>
+quando está parada esperando o próximo comando.</p>
+
+<div class="trypg" data-goal="texto:active">
+  <p class="try-task">O painel mostra só o total de conexões, e total não diz nada. Troque a consulta por
+  uma contagem <strong>por estado</strong>, para o painel separar quem está trabalhando de quem está
+  parado.</p>
+<pre class="sql">select count(*) as conexoes
+from pg_stat_activity;</pre>
+<pre class="out">
+conexoes
+--------
+       1
+(1 row)
+</pre>
+<pre class="solucao">select state as estado,
+       count(*) as conexoes
+from pg_stat_activity
+group by state
+order by conexoes desc;</pre>
+</div>
+
+<p>Com essa contagem por estado, o painel ganha três linhas em vez de uma. E existe um estado que merece
+alarme próprio: <code>idle in transaction</code>. É a conexão que abriu transação, fez um
+<code>UPDATE</code> e ficou esperando, sem confirmar nem desfazer. Enquanto ela existe, o banco segura
+travas e o <code>VACUUM</code> não consegue limpar linhas antigas. O remédio é
+<code>idle_in_transaction_session_timeout</code>, que derruba a sessão esquecida depois de alguns
+minutos.</p>
+
+<p>Quando o teto é atingido, o sintoma é direto no cliente:</p>
+
+<pre class="term">ana@notebook:~$ psql -h loja.test -U ana -d loja
+psql: error: connection to server at
+"loja.test" (192.0.2.10), port 5432 failed:
+FATAL:  sorry, too many clients already</pre>
+
+<p>“Desculpe, clientes demais” é o PostgreSQL recusando conexão porque o <code>max_connections</code>
+acabou. A tentação é aumentar o número; quase sempre a resposta certa é o contrário: limitar o pool da
+aplicação, colocar <code>statement_timeout</code> para consulta não durar para sempre, e investigar quem
+está segurando conexão sem usar. Aumentar o teto só adia o problema e aumenta o consumo de memória.</p>
+
+<h2>4. Cache hit: o banco está lendo do disco demais?</h2>
+
+<p>O PostgreSQL guarda páginas de dados em memória, no <code>shared_buffers</code>. Quando a página que
+a consulta precisa já está lá, isso é um <em>hit</em>; quando precisa buscar no disco, é um
+<em>read</em>. O banco conta as duas coisas em <code>pg_stat_database</code>, nas colunas
+<code>blks_hit</code> e <code>blks_read</code>, e a razão entre elas é o <strong>cache hit</strong> — a
+porcentagem de leituras que saíram da memória.</p>
+
+<p>A conta é simples: hits divididos pela soma de hits e reads, vezes cem. Numerador e denominador vêm do
+mesmo contador, que é cumulativo desde o último reinício — então o número é uma média de toda a vida do
+servidor, não do último minuto. Para ver o instante, colete a cada minuto e calcule a diferença entre
+duas coletas.</p>
+
+<div class="trypg" data-goal="texto:cache_hit;;texto:conexoes">
+  <p class="try-task">Os números abaixo são um retrato congelado do que <code>pg_stat_database</code>
+  devolveu na base <code>loja</code> — os contadores de verdade somam a cada consulta, e por isso o
+  exercício trabalha com um retrato parado. Calcule o <code>cache_hit</code> com duas casas decimais e
+  mostre, na mesma linha, as conexões e os deadlocks.</p>
+<pre class="sql">select 1314123 as blks_hit,
+         1214 as blks_read,
+            1 as conexoes,
+            0 as deadlocks;</pre>
+<pre class="out">
+blks_hit | blks_read | conexoes | deadlocks
+---------+-----------+----------+----------
+ 1314123 |      1214 |        1 |         0
+(1 row)
+</pre>
+<pre class="solucao">with s as (
+  select 1314123 as blks_hit,
+           1214 as blks_read,
+              1 as conexoes,
+              0 as deadlocks
+)
+select
+  round(100.0 * blks_hit
+    / (blks_hit + blks_read), 2)
+    as cache_hit,
+  conexoes,
+  deadlocks
+from s;</pre>
+</div>
+
+<p>No servidor de verdade a conta é a mesma, só troca o retrato pela tabela:</p>
+
+<pre class="term">loja=# select round(100.0 * blks_hit
+loja-#   / (blks_hit + blks_read), 2) as cache_hit,
+loja-#   numbackends as conexoes, deadlocks
+loja-# from pg_stat_database
+loja-# where datname = current_database();
+ cache_hit | conexoes | deadlocks
+-----------+----------+-----------
+     99.91 |        1 |         0
+(1 row)</pre>
+
+<p>Leia o resultado com calma. O <code>cache_hit</code> da base de teste fica nos noventa e poucos por
+cento — e isso é normal, porque o banco acabou de subir e o cache está esfriando. Num servidor de
+produção com horas de operação, abaixo de 99% com carga normal é sinal de que o
+<code>shared_buffers</code> está pequeno, de que alguém está varrendo tabela grande sem índice, ou de que
+o conjunto de dados cresceu e não cabe mais. Antes de mexer em configuração, olhe as consultas mais
+pesadas: quase sempre o problema está lá, não no tamanho do cache.</p>
+
+<p>Uma armadilha: o número global, somando todas as bases, mistura o banco da padaria com bases de
+sistema. Ele fica bonito e esconde a sua base. Filtrar por <code>datname = current_database()</code>
+resolve, e é o que o exercício da seção 9 faz.</p>
+
+<h2>5. Deadlocks, bloqueios e transações longas</h2>
+
+<p>Trava (<em>lock</em>) é o banco protegendo um dado enquanto alguém o altera. Duas pessoas atualizando
+o mesmo pedido: a segunda espera. Isso é normal e rápido. <strong>Deadlock</strong> é outra coisa: a
+primeira transação segura a linha A e quer a linha B, enquanto a segunda segura B e quer A. Ninguém
+avança, e o PostgreSQL resolve matando uma das duas.</p>
+
+<pre class="term">loja=# update pedidos set total = 10
+loja-# where id = 1;
+ERROR:  deadlock detected
+DETAIL:  Process 4123 waits for ShareLock on
+transaction 902; blocked by process 4118.
+HINT:  See server log for query details.</pre>
+
+<p>A mensagem é bem explícita: o processo 4123 espera uma trava que o 4118 tem. O banco escolheu uma
+vítima, desfez a transação dela e deixou a outra seguir. O cliente viu um erro e provavelmente vai tentar
+de novo; o <em>seu</em> trabalho é descobrir por que as duas transações pegaram as linhas em ordens
+diferentes. A correção quase sempre é no código: atualize sempre na mesma ordem, e mantenha as transações
+curtas.</p>
+
+<p>O contador fica em <code>deadlocks</code>, na <code>pg_stat_database</code>. Ele deveria ficar em zero
+para sempre. Qualquer aumento é um bug de ordem de acesso, não um número para acompanhar com carinho. E
+não confunda deadlock com <strong>espera</strong>: a espera longa não gera erro, gera lentidão. Para vê-la,
+consulte <code>pg_locks</code> junto com <code>pg_stat_activity</code> e procure conexões
+<code>active</code> há muito tempo com a mesma consulta parada.</p>
+
+<p>Consultas longas são o outro clássico. Uma consulta de relatório que varre a tabela inteira segura
+travas por minutos e faz o caixa esperar. Duas defesas simples: <code>statement_timeout</code> na sessão
+da aplicação, para que nada dure mais que alguns segundos; e um usuário separado para relatórios, que
+roda na réplica, não no primário.</p>
+
+<h2>6. Atraso de replicação: quanto a réplica está atrás</h2>
+
+<p>Na aula de <a href="replicacao.html">Replicação</a> você viu que a réplica recebe o WAL do primário e
+reaplica. O número que importa é o <strong>atraso</strong>: quantos bytes de WAL (e, na prática, quantos
+segundos) separam o primário do que a réplica já aplicou. No primário, isso aparece em
+<code>pg_stat_replication</code>, com <code>sent_lsn</code>, <code>write_lsn</code> e
+<code>replay_lsn</code>; a distância entre o atual e o reaplicado sai de
+<code>pg_wal_lsn_diff</code>.</p>
+
+<pre class="syntax">select client_addr,
+       pg_wal_lsn_diff(
+         pg_current_wal_lsn(),
+         replay_lsn) as atraso_bytes
+from pg_stat_replication;</pre>
+
+<p>Atraso de zero a alguns milissegundos é o normal de uma rede local. Atraso que cresce é sinal de três
+coisas: rede lenta entre os servidores, réplica sem disco ou CPU suficiente, ou uma consulta longa na
+réplica segurando a reaplicação. Atraso de quarenta segundos significa que, se o primário morrer agora e
+a réplica for promovida, os últimos quarenta segundos de vendas não existem — e é exatamente esse o RPO
+que a aula de <a href="alta-disponibilidade.html">Alta disponibilidade</a> discute.</p>
+
+<p>Por isso o atraso tem dois níveis de alarme: um de aviso, em trinta segundos, que manda olhar; e um
+grave, em alguns minutos, que manda parar de fazer failover automático até entender. Promover uma réplica
+muito atrasada troca uma queda de dois minutos por uma perda de dados silenciosa.</p>
+
+<dl class="anatomy">
+<dt>conexão</dt>
+<dd>Um processo no servidor atendendo um cliente. Custa memória, e cem ociosas custam caro.</dd>
+<dt>pool</dt>
+<dd>Peça que mantém poucas conexões reais e as reaproveita entre requisições da aplicação.</dd>
+<dt>cache hit</dt>
+<dd>Porcentagem de leituras servidas pela memória. Abaixo de 99% com carga normal, é sinal de problema.</dd>
+<dt>deadlock</dt>
+<dd>Duas transações esperando travas uma da outra. O banco mata uma delas e devolve erro ao cliente.</dd>
+<dt>atraso de replicação</dt>
+<dd>Distância entre o WAL que o primário já gerou e o que a réplica conseguiu aplicar.</dd>
+<dt>limite</dt>
+<dd>O número que transforma uma métrica em alerta. Sem limite escrito, não existe alerta.</dd>
+</dl>
+
+<h2>7. O alerta que não pode faltar</h2>
+
+<p>Se você só puder configurar um alerta, configure o de <strong>disco</strong>. Banco com disco cheio não
+faz venda, não faz backup e não aceita WAL novo; e o disco enche devagar, com o banco funcionando
+perfeitamente até o último byte. Oitenta por cento de uso é o limite confortável para agir com calma,
+limpando tabelas temporárias, logs antigos e arquivos de WAL já arquivados.</p>
+
+<p>Junto com o disco vem o primo silencioso dele: o <strong>arquivamento de WAL</strong>. Se o arquivador
+está configurado e falhando, os arquivos se acumulam no diretório <code>pg_wal</code> e o disco enche —
+mas o sintoma mais grave só aparece meses depois, quando alguém precisa restaurar um ponto no tempo e
+descobre que os arquivos não estão lá (a aula de <a href="point-in-time.html">Point-in-time</a> mostra
+esse mecanismo). Por isso <code>pg_stat_archiver</code> tem duas colunas que valem alerta:
+<code>failed_count</code> maior que zero e <code>last_archived_time</code> parado há mais de dez
+minutos.</p>
+
+<p>O jeito de juntar tudo é uma tabela de limites e uma visão que devolve só o que passou do limite. O
+painel lê a visão: se ela volta vazia, está tudo bem; se volta com linhas, cada linha é um alerta com
+nome e valor.</p>
+
+<div class="trypg" data-goal="existe:view:alertas;;conta:select * from alertas=3;;texto:cache_hit">
+  <p class="try-task">A tabela <code>metricas</code> já tem os números e o limite de cada um. Crie a
+  visão <code>alertas</code> que devolve <strong>somente</strong> as métricas fora do limite — considerando
+  que, para umas, passar do limite é ruim, e para outras, ficar abaixo é. Devem sobrar três linhas.</p>
+<pre class="sql">create table metricas (
+  metrica text primary key,
+  valor numeric not null,
+  limite numeric not null,
+  maior_e_pior boolean not null
+);
+insert into metricas values
+  ('conexoes', 92, 80, true),
+  ('cache_hit', 87, 99, false),
+  ('deadlocks', 3, 0, true),
+  ('atraso_s', 2, 30, true),
+  ('disco_pct', 61, 80, true);
+select metrica, valor, limite
+from metricas
+order by metrica;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 5
+metrica   | valor | limite
+----------+-------+-------
+atraso_s  |     2 |     30
+cache_hit |    87 |     99
+conexoes  |    92 |     80
+deadlocks |     3 |      0
+disco_pct |    61 |     80
+(5 rows)
+</pre>
+<pre class="solucao">create table metricas (
+  metrica text primary key,
+  valor numeric not null,
+  limite numeric not null,
+  maior_e_pior boolean not null
+);
+insert into metricas values
+  ('conexoes', 92, 80, true),
+  ('cache_hit', 87, 99, false),
+  ('deadlocks', 3, 0, true),
+  ('atraso_s', 2, 30, true),
+  ('disco_pct', 61, 80, true);
+create view alertas as
+select metrica, valor, limite
+from metricas
+where (maior_e_pior
+       and valor &gt; limite)
+   or (not maior_e_pior
+       and valor &lt; limite);
+select * from alertas;</pre>
+</div>
+
+<p>Saíram três linhas: <code>conexoes</code> (92 passou de 80), <code>cache_hit</code> (87 ficou abaixo
+de 99) e <code>deadlocks</code> (3 é maior que zero). <code>atraso_s</code> e <code>disco_pct</code>
+estão dentro do limite e não aparecem — é isso que faz um painel útil: a tela fica vazia quando está
+tudo bem, e a pessoa que olha sabe que vazio é boa notícia. A coluna <code>maior_e_pior</code> existe
+porque nem toda métrica melhora subindo: conexões e disco pioram com números maiores, cache hit piora com
+números menores.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Limiares de partida para uma padaria</caption>
+<thead><tr><th>Número</th><th>Alerta quando</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td>Conexões</td><td>acima de 80% do máximo</td><td>o próximo cliente pode ser recusado</td></tr>
+<tr><td>Cache hit</td><td>abaixo de 99% por 10 min</td><td>está lendo do disco demais</td></tr>
+<tr><td>Deadlocks</td><td>qualquer aumento</td><td>é bug de ordem de acesso</td></tr>
+<tr><td>Atraso de réplica</td><td>acima de 30 s</td><td>failover passa a perder dados</td></tr>
+<tr><td>Arquivamento</td><td><code>failed_count</code> &gt; 0</td><td>o backup contínuo parou</td></tr>
+<tr><td>Disco</td><td>acima de 80%</td><td>banco cheio não faz venda</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Esses números não são sagrados; são um ponto de partida honesto. O que não pode é não ter nenhum. Com
+limite escrito, a conversa na hora do problema é “o disco passou de 80% às 6h40, e o arquivador falhou às
+6h41”, e não “acho que está lento”.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A média dizia 2% e o caixa travava</p>
+<p>O gráfico de uso de CPU mostrava uma linha mansa, sempre abaixo de 10%. O caixa travava uma vez por
+hora, por dois segundos. A coleta era de cinco em cinco minutos, e cada ponto era a média do intervalo:
+dois segundos de 100% desaparecem dentro de cinco minutos. A correção não foi no banco, foi na coleta —
+passar a guardar o máximo do intervalo, e um ponto por minuto. O pico apareceu no primeiro dia.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O alerta tocou e ninguém sabia o que fazer</p>
+<p>Disco em 82%, mensagem no celular do plantão, e a resposta foi “já volto”. Duas horas depois o banco
+estava fora. Faltava a segunda metade do alerta: o que fazer. Um bom alerta vem com três linhas — o que
+aconteceu, qual o primeiro comando para investigar (<code>select * from alertas;</code>), e quem chamar
+se não resolver em quinze minutos. Alerta sem procedimento é só ansiedade distribuída.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O deadlock sumiu do painel e continuou no código</p>
+<p>Depois do reinício do servidor, o contador de deadlocks voltou a zero e o painel ficou verde. O erro
+continuava acontecendo uma vez por dia, sempre na virada do turno. Contadores de
+<code>pg_stat_database</code> são cumulativos desde o último reinício: para não perder a memória, o painel
+precisa guardar cada coleta e comparar com a anterior, em vez de olhar só o valor atual.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A conta do cache hit é a primeira coisa que a Ana quer no painel, porque ela explica em uma linha se o
+banco está trabalhando na memória ou indo ao disco. O numerador é sempre <code>blks_hit</code>; o
+denominador é a soma das leituras, as que vieram da memória e as que vieram do disco.</p>
+
+<p>A pegadinha está no <code>100.0</code>: ele precisa ter casa decimal. Se você escrever
+<code>100</code>, o PostgreSQL faz a divisão entre dois inteiros e o resultado é zero — e o painel mostra
+0% para sempre. Escrever o número como decimal força a conta a ser feita com casas decimais.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a conta do cache hit</p>
+<div class="ex-code">select round(100.0 * blks_hit
+       / (blks_hit + <input data-answer="blks_read">), 2)
+       as cache_hit
+from pg_stat_database
+where datname =
+  current_database();</div>
+<p class="ex-dica">Dica: é a coluna que conta as leituras que <em>não</em> vieram da memória. O nome dela
+aparece na tabela de métricas da seção 2 e na caixa da seção 4.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Monitorar é escolher poucos números, olhar sempre e ter limite escrito. Conexões dizem quem está
+trabalhando e quem está segurando o banco; o cache hit diz se a memória está sendo suficiente; deadlocks
+dizem que existe bug de ordem de acesso; o atraso de replicação diz quanta venda você perde num failover.
+E o alerta que não pode faltar é o de disco, com o arquivamento de WAL logo atrás.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Um <code>cache_hit</code> de 87% num servidor com horas de operação significa que…</p>
+<label><input type="radio" name="q1"> o banco está rápido e o número pode ser ignorado</label>
+<label><input type="radio" name="q1"> o banco está buscando no disco uma parte grande demais das leituras</label>
+<label><input type="radio" name="q1"> há deadlocks acontecendo naquele instante</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que um deadlock detectado quer dizer?</p>
+<label><input type="radio" name="q2"> duas consultas de leitura disputaram a mesma tabela</label>
+<label><input type="radio" name="q2"> o disco ficou cheio e o banco parou de escrever</label>
+<label><input type="radio" name="q2"> duas transações pegaram travas em ordens opostas; uma delas foi desfeita</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual é o alerta que não pode faltar?</p>
+<label><input type="radio" name="q3"> disco, e o arquivamento de WAL parado</label>
+<label><input type="radio" name="q3"> número de tabelas criadas por dia</label>
+<label><input type="radio" name="q3"> tamanho do maior índice do banco</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O PostgreSQL conta o que acontece com ele em tabelas de sistema: <code>pg_stat_activity</code> para as
+conexões, <code>pg_stat_database</code> para cache hit e deadlocks, <code>pg_stat_replication</code> para
+o atraso da réplica, <code>pg_stat_archiver</code> para o arquivamento de WAL. Cache hit é
+<code>blks_hit / (blks_hit + blks_read)</code>; deadlock é sempre bug; <code>idle in transaction</code> é
+conexão esquecida segurando trava.</p>
+
+<p>Painel bom é curto e tem limite: tela vazia quando está tudo bem, linha por alerta quando algo passou
+do combinado. E, se for para ter um único alerta, que seja o de disco — com o arquivamento de WAL junto,
+porque é ele que sustenta o point-in-time recovery no dia em que o problema não for máquina, e sim o
+<code>DROP TABLE</code> que alguém rodou sem querer.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

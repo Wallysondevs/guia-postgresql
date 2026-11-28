@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>O primeiro SELECT | Guia PostgreSQL</title>
+<meta name="description" content="O SELECT lido por partes: a lista de colunas, o FROM, o asterisco, o AS, as expressões e a ordem em que o banco avalia a consulta — do FROM ao LIMIT.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O primeiro <span class="hl">SELECT</span></h1>
+<p class="intro">A Ana já sabe abrir o <code>psql</code> e listar as tabelas do banco da padaria. Falta o passo que
+resolve o problema do balcão: perguntar. Ela quer a lista de produtos com o preço do lado, e aí escreve a primeira
+consulta de leitura da vida dela — <code>select nome, preco from produtos;</code> — e recebe uma tabela de verdade,
+com cabeçalho, linhas e um rodapé dizendo quantas linhas vieram. Nesta aula a Ana aprende a montar essa frase, a ler
+a resposta por partes e, principalmente, a entender uma coisa que confunde todo mundo: o banco <em>lê</em> a consulta
+numa ordem diferente daquela em que você a <em>escreve</em>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>As três peças da frase mínima: <code>select</code>, a lista de colunas e <code>from</code>.</li>
+  <li>O que o <code>from</code> decide e o que ele não decide.</li>
+  <li>Como ler a tabela de resposta: cabeçalho, alinhamento, célula vazia e o rodapé <code>(N rows)</code>.</li>
+  <li>O que o asterisco pede e por que ele é prático no terminal e arriscado em código.</li>
+  <li>Como dar nome a uma coluna com <code>AS</code> e por que o cabeçalho é para quem lê.</li>
+  <li>Que a lista aceita contas, e que o banco calcula linha por linha.</li>
+  <li>A ordem em que o banco avalia a consulta: <code>from</code> → <code>where</code> → <code>group by</code> →
+  <code>having</code> → <code>select</code> → <code>order by</code> → <code>limit</code>.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a lista de produtos</h2>
+
+<p>A padaria vende quatro produtos e a Ana quer a lista deles na tela, com o preço do lado, para conferir o cartaz
+da parede. Ela não quer o banco inteiro, não quer alterar nada: quer olhar. No SQL, olhar é <code>SELECT</code> — a
+palavra que pede dados sem mexer neles. Ela abre o <code>psql</code>, digita uma linha e aperta Enter:</p>
+
+<pre class="file" data-file="loja=#">select nome, preco from produtos;</pre>
+
+<p>O que volta não é um texto solto: é uma <strong>tabela</strong>. Quatro linhas, duas colunas, um cabeçalho com os
+nomes que ela pediu e um rodapé dizendo <code>(4 rows)</code>. É a mesma forma de tabela que ela vê no
+<code>\d produtos</code>, só que agora com os dados dentro. Todo o resto do guia — filtro, ordenação, junção, conta —
+vai devolver tabelas desse mesmo jeito. Aprender a ler essa forma é metade do trabalho.</p>
+
+<p>Repare no que a Ana <em>não</em> precisou fazer: não precisou dizer onde os dados estão guardados, não precisou
+abrir arquivo, não precisou escrever laço. Ela descreveu o resultado que queria e o banco foi buscar. Essa é a ideia
+central do SQL, e é por isso que ele é chamado de linguagem declarativa: você declara o que quer, não o caminho.</p>
+
+<h2>2. A frase mínima: select, lista, from</h2>
+
+<p>Uma consulta de leitura tem, por enquanto, três pedaços. O primeiro é a palavra <code>select</code>, que quer
+dizer “me mostre”. O segundo é a <strong>lista</strong> do que você quer ver — os nomes das colunas, separados por
+vírgula. O terceiro é o <code>from</code> com o nome da tabela, que responde “de onde”. Nessa ordem, e sem improviso:
+o SQL tem gramática, e trocar as peças de lugar produz erro.</p>
+
+<p>O <code>from</code> é o pedaço que define a <em>origem das linhas</em>. Sem ele, o banco não tem tabela nenhuma
+para percorrer e a consulta vira um valor solto, calculado uma vez: <code>select 1;</code> devolve uma linha com o
+número 1. Com ele, o banco percorre os registros da tabela e devolve uma linha de resposta para cada linha de
+origem — quatro produtos, quatro linhas. É a diferença entre pedir um número e pedir uma lista.</p>
+
+<div class="trypg" data-goal="texto:Pão francês;;texto:(4 rows)">
+  <p class="try-task">A consulta começa pedindo um número solto, que não serve para nada na padaria. Troque para pedir
+  a coluna <code>nome</code> da tabela <code>produtos</code> e rode: a resposta tem de trazer os quatro produtos.</p>
+<pre class="sql">select 1;</pre>
+<pre class="out">
+?column?
+--------
+       1
+(1 row)
+</pre>
+<pre class="solucao">select nome
+from produtos;</pre>
+</div>
+
+<p>A resposta muda de cara. O cabeçalho deixa de ser <code>?column?</code> e passa a ser <code>nome</code>, porque
+agora é uma coluna de verdade, com nome de verdade. E o rodapé deixa de ser <code>(1 row)</code> e passa a ser
+<code>(4 rows)</code>: quatro linhas, uma por produto. O número 1 que aparecia antes não era um dado da padaria; era
+só o número 1. O <code>from</code> é o que transforma a consulta em leitura do banco.</p>
+
+<dl class="anatomy">
+<dt>select</dt>
+<dd>A palavra que pede dados. Vem sempre no começo da frase, mesmo sendo o quinto passo da execução.</dd>
+<dt>lista de colunas</dt>
+<dd>O que você quer ver, separado por vírgula. Aceita nomes, o asterisco, apelidos e contas.</dd>
+<dt>from produtos</dt>
+<dd>A tabela de onde as linhas vêm. É ele que transforma a consulta em leitura de registros.</dd>
+<dt>as apelido</dt>
+<dd>O nome que a coluna vai ter no cabeçalho da resposta. Não muda nada no banco.</dd>
+<dt>order by</dt>
+<dd>A ordenação, avaliada depois do <code>select</code> — por isso aceita apelido.</dd>
+<dt>limit</dt>
+<dd>O corte final: quantas linhas devolver, já depois de ordenar.</dd>
+</dl>
+
+<p>Vale dizer o óbvio porque ele engana: o nome da tabela tem de ser o nome exato, no singular ou plural em que ela
+foi criada. É <code>produtos</code>, com “s” e sem acento — não <code>produto</code>, não <code>Produtos</code>, não
+<code>produtos </code> com espaço no fim. Se errar, o banco para e diz
+<code>relation "produto" does not exist</code>, apontando o lugar com o caret, do jeito que você viu na aula do
+<code>psql</code>. Na dúvida, <code>\dt</code> mostra a lista de nomes verdadeiros.</p>
+
+<h2>3. Lendo a tabela de resposta</h2>
+
+<p>A resposta do <code>psql</code> tem cinco partes, e cada uma conta uma coisa. O <strong>cabeçalho</strong> repete
+os nomes que você pediu na lista — se você pediu <code>nome</code>, ele mostra <code>nome</code>; se pediu uma conta
+sem nome, mostra <code>?column?</code>. A <strong>linha de traços</strong> é só régua, não é dado. As
+<strong>linhas</strong> são os registros, uma por linha. O <strong>rodapé</strong> com <code>(4 rows)</code> é a
+contagem, que é a conferência mais barata que existe. E existe a <strong>célula vazia</strong>: quando um valor é
+<code>NULL</code>, o terminal não escreve “NULL” — ele deixa o espaço em branco, e isso confunde muito no começo.</p>
+
+<pre class="term">loja=# select * from produtos;
+ id | nome            | categoria | preco | estoque
+----+-----------------+-----------+-------+---------
+  1 | Pão francês     | padaria   |  0.90 |     200
+  2 | Café coado      | bebidas   |  6.00 |      80
+  3 | Bolo de fubá    | padaria   | 18.50 |      12
+  4 | Suco de laranja | bebidas   |  9.90 |      40
+(4 rows)
+
+loja=# select nome, preco from produtos;
+ nome            | preco
+-----------------+-------
+ Pão francês     |  0.90
+ Café coado      |  6.00
+ Bolo de fubá    | 18.50
+ Suco de laranja |  9.90
+(4 rows)</pre>
+
+<p>A transcrição acima é de um servidor de verdade, com o prompt do <code>psql</code> e a caixa alinhada que o painel
+deste guia mostra sem o prompt (o painel roda o PostgreSQL inteiro, mas não é uma sessão de terminal). Compare as
+duas consultas: as linhas são as mesmas quatro, na mesma ordem; o que muda é a <em>largura</em>. O asterisco trouxe
+cinco colunas; a lista trouxe duas. Escolher coluna não muda quais linhas vêm — isso é assunto do
+<code>WHERE</code>, mais adiante.</p>
+
+<p>Um detalhe que parece frescura e ajuda a diagnosticar: <strong>número alinha à direita, texto alinha à
+esquerda</strong>. O terminal faz isso porque o tipo da coluna é diferente: <code>preco</code> é
+<code>numeric</code>, <code>nome</code> é <code>text</code>. Se uma coluna de dinheiro aparecer alinhada à esquerda,
+desconfie — provavelmente ela virou texto em algum lugar do caminho. E se aparecer um <code>?column?</code> no
+cabeçalho, é o banco avisando que aquilo é uma conta ou um valor sem nome.</p>
+
+<h2>4. O asterisco: o atalho para todas as colunas</h2>
+
+<p>O asterisco é a lista inteira em um caractere. <code>select * from produtos;</code> pede todas as colunas, na
+ordem em que elas existem na tabela: <code>id</code>, <code>nome</code>, <code>categoria</code>,
+<code>preco</code>, <code>estoque</code>. É o que você usa quando está explorando e ainda não sabe o que a tabela
+tem — ou quando quer uma foto completa do registro para conferir um problema.</p>
+
+<div class="trypg" data-goal="texto:estoque;;texto:(4 rows)">
+  <p class="try-task">A consulta traz só o nome. Peça a tabela inteira, com o asterisco, e confira no cabeçalho que
+  apareceram também a categoria, o preço e o estoque.</p>
+<pre class="sql">select nome
+from produtos;</pre>
+<pre class="out">
+nome
+---------------
+Pão francês
+Café coado
+Bolo de fubá
+Suco de laranja
+(4 rows)
+</pre>
+<pre class="solucao">select *
+from produtos;</pre>
+</div>
+
+<p>Depois de rodar, o cabeçalho tem cinco nomes. Repare que eles vêm na ordem em que a tabela foi criada — e não na
+ordem que você escolheria: o <code>id</code> vem primeiro, o <code>estoque</code> por último. É por isso que o
+asterisco é uma escolha de <em>exploração</em>, não de código: a resposta passa a depender do desenho da tabela, e
+quem lê o seu programa não sabe o que vem sem abrir o banco. A aula de
+<a href="select-colunas.html">Escolhendo colunas</a> trata disso a fundo; por hoje, guarde a diferença: asterisco é
+“me mostra tudo”, lista é “me mostra isto”.</p>
+
+<h2>5. AS: dando nome ao que sai</h2>
+
+<p>O cabeçalho é para quem lê. Se a sua consulta vai virar cartaz, planilha ou tela de programa, o nome
+<code>preco</code> pode não servir — você quer “Preço (R$)” ou “valor”. O <code>AS</code> faz isso: dá um nome ao
+item da lista, e é esse nome que aparece no cabeçalho.</p>
+
+<pre class="file" data-file="loja=#">select nome as produto, preco as valor
+from produtos;</pre>
+
+<p>O <code>AS</code> é opcional — <code>select nome produto</code> também funciona —, mas escrever o
+<code>AS</code> deixa claro para quem lê o código que ali começa um apelido, e não outra coluna. Quando o nome tem
+espaço, acento, maiúscula ou símbolo, ele precisa de <strong>aspas duplas</strong>:
+<code>preco as "Preço (R$)"</code>. Aspas simples são para texto, não para nome; trocar uma pela outra é o erro
+clássico da primeira semana, e você vai ver a mensagem exata na aula de
+<a href="select-colunas.html">Escolhendo colunas</a>.</p>
+
+<p>Duas coisas importantes sobre apelido, que voltam na seção 7. A primeira: ele não renomeia a coluna no banco —
+muda só o cabeçalho daquela resposta, e some quando a consulta termina. A segunda: ele existe a partir do momento em
+que a lista de colunas é avaliada, e por isso funciona no <code>order by</code>, mas não no <code>where</code>. Essa
+diferença é a pista de que o banco não lê a consulta da esquerda para a direita.</p>
+
+<h2>6. Expressões: o banco também calcula</h2>
+
+<p>A lista aceita mais do que nomes de coluna: aceita contas. <code>select nome, preco * 0.9 from produtos;</code>
+devolve o nome e o preço com dez por cento de desconto, calculado linha por linha, com o preço daquela linha. A conta
+não vira uma coluna da tabela: ela existe só naquela resposta. O banco não guardou nada — só calculou e devolveu.</p>
+
+<p>Se você não der nome à conta, o cabeçalho sai <code>?column?</code>. Não é erro: é o banco dizendo “isto é uma
+expressão e você não me disse como chamá-la”. Para um cartaz, <code>?column?</code> é feio; para uma conferência
+rápida no terminal, é só ruído. O conserto é o da seção anterior: <code>as com_desconto</code>. E há funções que
+ajudam a deixar o número apresentável, como <code>round(preco * 0.9, 2)</code>, que arredonda em duas casas — a
+multiplicação por 0,9 produz três.</p>
+
+<p>A ordem das contas é a da matemática de sempre: multiplicação e divisão antes de soma e subtração, e parênteses
+quando você quer mandar. <code>select 2 + 3 * 4;</code> dá 14, não 20. A aula de
+<a href="expressoes-e-alias.html">Expressões e AS</a> explora isso com calma, incluindo divisão de inteiros e texto
+concatenado; aqui basta saber que a lista de pedidos é uma lista de <em>expressões</em>, e que uma coluna é só a
+expressão mais simples de todas.</p>
+
+<h2>7. A ordem em que o banco lê a consulta</h2>
+
+<p>Agora o pedaço que muda a forma como você pensa em SQL. Você escreve a consulta em uma ordem, mas o banco a
+avalia em outra. A ordem de escrita é a que você já conhece: <code>select</code>, <code>from</code>,
+<code>where</code>, <code>group by</code>, <code>having</code>, <code>order by</code>, <code>limit</code>. A ordem de
+<em>execução</em> é esta:</p>
+
+<pre class="term">from  →  where  →  group by  →  having  →  select  →  order by  →  limit</pre>
+
+<p>Leia em voz alta e a lógica aparece. Primeiro o banco escolhe a tabela (<code>from</code>) e percorre as linhas.
+Depois joga fora as que não passam no filtro (<code>where</code>). Depois agrupa, se você pediu grupo
+(<code>group by</code>), e filtra os grupos (<code>having</code>). Só então ele monta a lista de colunas
+(<code>select</code>), calcula as expressões e dá os nomes. Depois ordena o resultado (<code>order by</code>) e, por
+último, corta o que sobra (<code>limit</code>). O <code>select</code> não é o primeiro passo da execução; é o quinto,
+apesar de ser a primeira palavra da frase.</p>
+
+<p>Essa ordem explica três coisas que parecem mágica. Primeira: o <code>where</code> não enxerga apelido, porque roda
+antes do <code>select</code> — quando o filtro passa, o apelido ainda não existe. Segunda: o <code>order by</code>
+enxerga o apelido, porque roda depois. Terceira: o <code>limit</code> é o último, então ele corta o resultado
+<em>já ordenado</em> — e se você não ordenou, ele corta o que vier primeiro, sem garantia nenhuma de qual seja. A
+caixa abaixo mostra as três de uma vez.</p>
+
+<div class="trypg" data-goal="texto:37.00;;texto:19.80">
+  <p class="try-task">A consulta calcula o dobro do preço numa coluna chamada <code>dobro</code> e devolve os dois
+  primeiros produtos — mas sem ordenar, então vêm os mais baratos. Ordene pelo apelido <code>dobro</code>, do maior
+  para o menor, e mantenha o <code>limit 2</code>.</p>
+<pre class="sql">select nome, preco * 2 as dobro
+from produtos
+limit 2;</pre>
+<pre class="out">
+nome        | dobro
+------------+------
+Pão francês |  1.80
+Café coado  | 12.00
+(2 rows)
+</pre>
+<pre class="solucao">select nome, preco * 2 as dobro
+from produtos
+order by dobro desc
+limit 2;</pre>
+</div>
+
+<p>O painel da solução mostra o bolo de fubá (37.00) e o suco de laranja (19.80): os dois maiores dobros. O
+<code>order by dobro</code> só funcionou porque o <code>select</code> rodou antes e criou o apelido; o
+<code>limit 2</code> só cortou dois porque rodou depois da ordenação. Se você trocar a ordem das cláusulas na
+consulta — <code>limit</code> antes de <code>order by</code> —, o banco reclama de sintaxe: a frase tem forma fixa,
+mesmo que a execução seja outra.</p>
+
+<pre class="term">loja=# select nome, preco from produtos limit 2;
+ nome        | preco
+-------------+-------
+ Pão francês |  0.90
+ Café coado  |  6.00
+(2 rows)
+
+loja=# select nome, preco from produtos order by preco desc limit 2;
+ nome            | preco
+-----------------+-------
+ Bolo de fubá    | 18.50
+ Suco de laranja |  9.90
+(2 rows)</pre>
+
+<p>As duas consultas têm <code>limit 2</code> e devolvem duas linhas — mas não as mesmas. A primeira pegou as duas
+primeiras linhas que o banco encontrou ao percorrer a tabela; a segunda ordenou antes de cortar, e por isso pegou as
+duas mais caras. Sem <code>order by</code>, “os dois primeiros” não significa nada: pode mudar quando a tabela
+cresce, quando um índice novo aparece ou quando o plano muda. Se você quer os primeiros, diga primeiros
+<em>de quê</em>.</p>
+
+<h2>8. As duas tabelas de referência</h2>
+
+<p>A primeira tabela é o mapa da consulta: cada cláusula, o que faz e em que ponto da execução ela entra. Guarde a
+coluna do meio — é ela que explica os erros de apelido e de <code>limit</code> que você vai encontrar.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As cláusulas, na ordem em que o banco as avalia</caption>
+<thead><tr><th>Cláusula</th><th>O que faz</th><th>Quando entra</th></tr></thead>
+<tbody>
+<tr><td><code>from produtos</code></td><td>escolhe a tabela e percorre as linhas</td><td>1ª</td></tr>
+<tr><td><code>where condição</code></td><td>descarta as linhas que não passam</td><td>2ª</td></tr>
+<tr><td><code>group by coluna</code></td><td>junta linhas em grupos</td><td>3ª</td></tr>
+<tr><td><code>having condição</code></td><td>descarta grupos inteiros</td><td>4ª</td></tr>
+<tr><td><code>select lista</code></td><td>monta as colunas, calcula e nomeia</td><td>5ª</td></tr>
+<tr><td><code>order by coluna</code></td><td>ordena o resultado (aceita apelido)</td><td>6ª</td></tr>
+<tr><td><code>limit n</code></td><td>corta o resultado no fim</td><td>7ª</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A segunda tabela é para ler a resposta sem se perder. Ela vale para qualquer consulta do guia, do primeiro
+<code>select</code> até as janelas do nível 2.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada pedaço da resposta está dizendo</caption>
+<thead><tr><th>Pedaço</th><th>Significado</th><th>O que conferir</th></tr></thead>
+<tbody>
+<tr><td>cabeçalho</td><td>os nomes que você pediu, na ordem da lista</td><td>se veio <code>?column?</code>, falta
+apelido</td></tr>
+<tr><td>linha de traços</td><td>régua da tabela, não é dado</td><td>nada — é só desenho</td></tr>
+<tr><td>linhas</td><td>um registro por linha</td><td>se falta linha, o problema é o filtro ou a junção</td></tr>
+<tr><td>célula vazia</td><td>um valor <code>NULL</code></td><td>vazio não é zero nem texto vazio</td></tr>
+<tr><td><code>(N rows)</code></td><td>quantas linhas vieram</td><td>a conferência mais rápida que existe</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">Os dois primeiros mudaram de lugar</p>
+<p>A Ana fez um cartaz com <code>select nome, preco from produtos limit 2;</code> e imprimiu. Na semana seguinte, depois
+de um <code>update</code> que mexeu em várias linhas, o mesmo comando devolveu outros dois produtos — e o cartaz
+ficou com o preço errado. Não era bug do banco: sem <code>order by</code>, a ordem das linhas não é promessa de nada.
+O conserto foi dizer qual ordem ela queria (<code>order by preco desc</code>) antes de cortar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A coluna existe, mas a consulta não acha</p>
+<p>Alguém digitou <code>select nome;</code> querendo a lista de produtos e recebeu
+<code>column "nome" does not exist</code>. A coluna existe — o que faltou foi o <code>from</code>. Sem tabela, o
+banco não tem onde procurar <code>nome</code>; ele só sabe calcular valores soltos, como <code>select 1</code>. É
+um erro que confunde porque a mensagem fala de coluna, e não de tabela.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O monitoramento pergunta as horas</p>
+<p>O serviço que vigia a padaria testa a conexão de tempos em tempos com <code>select now();</code> — sem
+<code>from</code>, uma linha, a hora do servidor. É a mesma ideia do <code>select 1</code>: uma consulta sem tabela
+que responde “estou aqui e funcionando”. Se ela volta, o problema é de SQL; se não volta, o problema é de conexão. A
+distinção parece pequena e economiza horas de plantão.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>from</code> decide?</p>
+<label><input type="radio" name="q1"> quais colunas aparecem na resposta</label>
+<label><input type="radio" name="q1"> de qual tabela vêm as linhas que o banco vai percorrer</label>
+<label><input type="radio" name="q1"> em que ordem as linhas saem</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Na execução, qual destas etapas o banco faz por último?</p>
+<label><input type="radio" name="q2"> o <code>where</code></label>
+<label><input type="radio" name="q2"> o <code>select</code></label>
+<label><input type="radio" name="q2"> o <code>limit</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Você rodou <code>select nome from produtos limit 2;</code> e vieram
+dois produtos. Por que isso é frágil?</p>
+<label><input type="radio" name="q3"> porque sem <code>order by</code> o banco não promete ordem nenhuma, e os “dois
+primeiros” podem mudar</label>
+<label><input type="radio" name="q3"> porque o <code>limit</code> só funciona com <code>where</code></label>
+<label><input type="radio" name="q3"> porque o <code>limit</code> apaga as linhas que não vieram</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco
+  from produtos
+ order by preco desc
+ <input data-answer="limit"> 2;</div>
+<p class="ex-dica">Dica: é a cláusula que corta a resposta no fim, depois da ordenação — a última da ordem de
+execução. Ela recebe um número: quantas linhas você quer ver.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O <code>SELECT</code> pede dados sem alterá-los, e a frase mínima tem três peças: a palavra <code>select</code>, a
+lista de colunas e o <code>from</code> com a tabela. O <code>from</code> define a origem das linhas — sem ele, a
+consulta devolve um valor solto, como <code>select 1</code>; com ele, uma linha de resposta para cada linha da
+tabela. A lista escolhe o que aparece: nomes de coluna, o asterisco (todas, na ordem da tabela), apelidos com
+<code>AS</code> e contas que o banco calcula linha por linha.</p>
+
+<p>A resposta é uma tabela com cabeçalho, linhas, células vazias para <code>NULL</code> e o rodapé
+<code>(N rows)</code>. E a lição que sustenta o resto do guia: você escreve na ordem <code>select … from … where …
+order by … limit</code>, mas o banco executa <code>from</code> → <code>where</code> → <code>group by</code> →
+<code>having</code> → <code>select</code> → <code>order by</code> → <code>limit</code>. Por isso apelido não vale no
+filtro e vale na ordenação, e por isso <code>limit</code> sem <code>order by</code> é uma promessa que o banco não
+fez.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

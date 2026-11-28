@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EXPLAIN ANALYZE | Guia PostgreSQL</title>
+<meta name="description" content="O que muda no EXPLAIN ANALYZE: a consulta é executada, a linha ganha o tempo e as linhas reais, os loops, os buffers e a diferença entre a estimativa e o que aconteceu de verdade.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>EXPLAIN <span class="hl">ANALYZE</span></h1>
+<p class="intro">A Ana já sabe ler o plano da busca lenta: <code>Seq Scan on contatos</code>, custo alto,
+sete mil linhas estimadas. Falta a resposta que ela realmente quer — “isso leva quanto tempo?”. O custo do
+plano não é segundo nenhum, e a estimativa não é garantia. Nesta aula ela acrescenta uma palavra ao comando,
+<code>ANALYZE</code>, e passa a ver o que <em>aconteceu</em> além do que o banco <em>achava</em> que ia
+acontecer: quantas linhas vieram de verdade, quantas vezes cada nó rodou, quantas páginas foram lidas e
+quanto tempo o processador gastou em cada etapa.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>explain analyze</code> faz de diferente — e por que ele executa a consulta.</li>
+  <li>Como ler a linha com duas metades: a estimativa e o <code>(actual …)</code>.</li>
+  <li>O que é <code>loops</code> e por que <code>rows=1.75 loops=4</code> não é erro de digitação.</li>
+  <li>O que <code>Rows Removed by Filter</code> conta e por que ele importa mais que o tempo.</li>
+  <li>O que <code>Buffers: shared hit</code> e <code>read</code> querem dizer.</li>
+  <li>A diferença entre <code>Planning Time</code> e <code>Execution Time</code>.</li>
+  <li>Como usar o comando em <code>delete</code> e <code>update</code> sem apagar nada.</li>
+  <li>Por que os milissegundos do guia não servem como medida de produção.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o custo não é tempo</h2>
+
+<p>O plano da busca dizia <code>cost=0.00..64.00</code>. A Ana leu 64 e pensou em 64 segundos. Não é nada
+disso: custo é uma unidade inventada, feita para comparar dois planos entre si, não para medir a espera de
+quem está no balcão. Um plano de custo 8 pode ser mais lento que um de custo 6 em um computador cheio de
+outras coisas acontecendo.</p>
+
+<p>Para falar de tempo, é preciso medir. E medir exige executar. É por isso que existe uma segunda forma do
+comando: <code>explain analyze</code>. Ela faz o banco rodar a consulta de verdade, cronometrar cada nó e
+devolver o plano com duas informações por linha — o que ele estimava e o que ele encontrou.</p>
+
+<p>A diferença entre as duas formas é a diferença entre o orçamento e a nota fiscal. O orçamento
+(<code>explain</code>) é rápido, seguro e aproximado. A nota fiscal (<code>explain analyze</code>) é exata,
+mas custa o trabalho — e, no caso de um <code>delete</code>, o trabalho é apagar. Guarde essa frase, porque
+ela volta na seção 9.</p>
+
+<h2>2. A palavra que executa</h2>
+
+<p>A sintaxe é a mesma, com <code>analyze</code> entre parênteses logo depois do <code>explain</code>:
+<code>explain (analyze) select …</code>. A partir daí, cada nó do plano ganha um segundo parêntese com
+<code>actual</code> — e o rodapé ganha o tempo total.</p>
+
+<p>Duas coisas acontecem nesse momento. A primeira é que a consulta roda: as linhas são lidas, as junções
+acontecem, a ordenação é feita. A segunda é que o banco guarda, para cada nó, quantas linhas passaram por
+ali e quanto tempo ele gastou. Você não precisa de nada especial ligado: a medição vem junto.</p>
+
+<p>Há um custo escondido nisso que vale conhecer desde já. A primeira execução de uma consulta costuma ser
+mais lenta que as seguintes, porque o sistema operacional ainda não trouxe as páginas do disco para a
+memória. Rodar o mesmo <code>explain analyze</code> duas vezes seguidas é o hábito que separa uma medição de
+um chute: a segunda mostra o que a consulta custa quando os dados já estão quentes.</p>
+
+<p>Dentro dos parênteses cabem outras opções, e três delas são úteis desde o começo. <code>verbose</code>
+mostra as colunas que cada nó devolve — bom quando você não entende de onde vem uma linha. <code>costs
+off</code> esconde as estimativas e deixa só o desenho do plano. E <code>buffers</code> liga a contagem de
+páginas, que veremos na seção 6. Todas se combinam, separadas por vírgula:
+<code>explain (analyze, verbose, buffers)</code> é um comando válido.</p>
+
+<h2>3. A linha com duas metades</h2>
+
+<p>Com <code>analyze</code>, a linha de um nó fica assim: a estimativa primeiro, a realidade depois. As duas
+metades falam do mesmo nó, mas uma é promessa e a outra é resultado.</p>
+
+<div class="trypg" data-goal="texto:actual rows=3.00 loops=1;;texto:Rows Removed by Filter: 1">
+  <p class="try-task">O plano da busca por preço mostra a estimativa e mais nada. Execute a consulta de
+  verdade — <code>explain (analyze, buffers off, timing off, summary off) select …</code> — e veja aparecer
+  o segundo parêntese com <code>actual rows=3.00 loops=1</code>.</p>
+<pre class="sql">analyze produtos;
+explain select * from produtos where preco &gt; 5;</pre>
+<pre class="out">
+ANALYZE
+QUERY PLAN
+-------------------------------------------------------
+Seq Scan on produtos  (cost=0.00..1.05 rows=3 width=36)
+  Filter: (preco &gt; '5'::numeric)
+(2 rows)
+</pre>
+<pre class="solucao">analyze produtos;
+explain (analyze, buffers off, timing off, summary off) select * from produtos where preco &gt; 5;</pre>
+</div>
+
+<p>Leia a linha devagar: <code>(cost=0.00..1.05 rows=3 width=36)</code> é o que o banco esperava;
+<code>(actual rows=3.00 loops=1)</code> é o que ele contou. Neste caso os dois números batem — três linhas
+estimadas, três linhas devolvidas — e é assim que você sabe que a estatística está em dia. Quando eles
+divergem muito, é sinal de que o planejador tomou a decisão com informação errada.</p>
+
+<p>O <code>rows</code> do <code>actual</code> vem com casas decimais por causa do <code>loops</code>, que é o
+assunto da próxima seção: o valor mostrado é uma média por execução do nó, e média pode ser fracionária
+mesmo quando o total é inteiro. Com <code>loops=1</code>, que é o caso de quase todos os nós de uma consulta
+simples, o número é o total.</p>
+
+<dl class="anatomy">
+<dt>cost</dt>
+<dd>O que o banco estimava antes de rodar: <code>partida..total</code>, em unidades de custo.</dd>
+<dt>actual time</dt>
+<dd>O que ele gastou de verdade, em milissegundos, também em duas pontas: até a primeira linha e até a
+última. Só aparece com <code>analyze</code>.</dd>
+<dt>actual rows</dt>
+<dd>Quantas linhas o nó devolveu, em média por execução do nó.</dd>
+<dt>loops</dt>
+<dd>Quantas vezes o nó foi executado. <code>1</code> na maioria; maior que 1 no lado de dentro de uma
+junção.</dd>
+<dt>Rows Removed</dt>
+<dd>Quantas linhas chegaram ao nó e foram descartadas pelo filtro.</dd>
+<dt>Buffers</dt>
+<dd>Quantas páginas de oito mil bytes o nó pediu — do cache (<code>hit</code>) ou do disco
+(<code>read</code>).</dd>
+</dl>
+
+<h2>4. loops: o multiplicador escondido</h2>
+
+<p>Numa junção do tipo <code>Nested Loop</code>, o lado de dentro é executado uma vez para cada linha do lado
+de fora. Se o lado de fora tem quatro linhas, o de dentro roda quatro vezes — e o plano precisa dizer isso,
+senão você leria o tempo do nó como se ele tivesse rodado uma vez só. O número que conta as repetições é o
+<code>loops</code>.</p>
+
+<div class="trypg" data-goal="texto:Nested Loop;;texto:loops=4">
+  <p class="try-task">O plano da junção escolheu <code>Hash Join</code>, e todos os nós rodam uma vez só.
+  Desligue o hash join e o merge join — <code>set enable_hashjoin = off;</code> e
+  <code>set enable_mergejoin = off;</code> — e rode o <code>explain</code> com <code>analyze</code>: o nó
+  de dentro passa a rodar várias vezes, e o <code>loops</code> aparece.</p>
+<pre class="sql">analyze;
+explain select c.nome, p.id from clientes c join pedidos p on p.cliente_id = c.id;</pre>
+<pre class="out">
+ANALYZE
+QUERY PLAN
+--------------------------------------------------------------------
+Hash Join  (cost=1.07..2.13 rows=4 width=8)
+  Hash Cond: (p.cliente_id = c.id)
+  -&gt;  Seq Scan on pedidos p  (cost=0.00..1.04 rows=4 width=8)
+  -&gt;  Hash  (cost=1.03..1.03 rows=3 width=8)
+        -&gt;  Seq Scan on clientes c  (cost=0.00..1.03 rows=3 width=8)
+(5 rows)
+</pre>
+<pre class="solucao">analyze;
+set enable_hashjoin = off;
+set enable_mergejoin = off;
+explain (analyze, buffers off, timing off, summary off) select c.nome, p.id from clientes c join pedidos p on p.cliente_id = c.id;</pre>
+</div>
+
+<p>O resultado tem um nó <code>Materialize</code> com <code>(actual rows=1.75 loops=4)</code>. Traduzindo:
+aquele nó rodou quatro vezes e devolveu, em média, 1,75 linha por execução. Como não existe 0,75 linha, o
+número é média — o total foi sete linhas em quatro execuções. O <code>Materialize</code> é o responsável:
+ele guarda o resultado do lado de dentro na memória para não reler a tabela quatro vezes, e essa cópia é o
+que permite repetir a leitura sem custo de disco.</p>
+
+<p>Por que o planejador não escolheu esse plano sozinho? Porque, com três clientes e quatro pedidos, o
+<code>Hash Join</code> é mais barato: ele lê cada tabela uma vez e casa tudo em memória. O nested loop só
+compensa quando o lado de dentro é indexado e o de fora é pequeno — e é justamente o que o
+<code>set enable_hashjoin = off</code> força, para você ver o desenho. Em produção, ninguém desliga junções
+para “otimizar”: essa opção existe para experimentar, não para deixar ligada.</p>
+
+<h2>5. Rows Removed: o trabalho que não virou resultado</h2>
+
+<p>O nó de uma varredura lê linhas e testa o filtro. As que passam seguem para cima; as que não passam são
+jogadas fora. O plano sem <code>analyze</code> só conta as que passam (o <code>rows</code>). Com
+<code>analyze</code>, aparece uma linha nova que conta o desperdício: <code>Rows Removed by Filter</code>.</p>
+
+<div class="trypg" data-goal="texto:Rows Removed by Filter: 2">
+  <p class="try-task">A busca pelos produtos da padaria não mostra quantas linhas foram descartadas. Rode
+  com <code>analyze</code> e leia a linha <code>Rows Removed by Filter</code>: a tabela tem quatro produtos
+  e só dois são da padaria.</p>
+<pre class="sql">analyze produtos;
+explain select * from produtos where categoria = 'padaria';</pre>
+<pre class="out">
+ANALYZE
+QUERY PLAN
+-------------------------------------------------------
+Seq Scan on produtos  (cost=0.00..1.05 rows=2 width=36)
+  Filter: (categoria = 'padaria'::text)
+(2 rows)
+</pre>
+<pre class="solucao">analyze produtos;
+explain (analyze, buffers off, timing off, summary off) select * from produtos where categoria = 'padaria';</pre>
+</div>
+
+<p>Quatro linhas lidas, duas aprovadas, duas removidas. Numa tabela de quatro linhas isso é irrelevante.
+Numa tabela de três milhões, “removidas” é o número que explica a lentidão: o banco leu tudo para devolver
+pouco. E é exatamente esse número que um índice faz cair — com o índice certo, as linhas descartadas somem,
+porque o banco nem chega a lê-las.</p>
+
+<p>Repare que o tempo economizado não aparece no plano como economia: você compara duas execuções, uma com
+índice e outra sem. O que o plano dá é a <em>evidência</em>: “este nó leu 3.000 linhas e devolveu 1”. A
+partir daí, a decisão de criar o índice é sua — e a aula de índices mostra como.</p>
+
+<h2>6. Buffers: páginas, não linhas</h2>
+
+<p>O plano conta linhas, mas o disco trabalha com páginas de oito mil bytes. A linha <code>Buffers:</code>
+mostra quantas dessas páginas o nó pediu, separando o que veio do cache do PostgreSQL
+(<code>shared hit</code>) do que precisou ser lido do disco (<code>shared read</code>).</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os contadores de <code>Buffers</code> e o que cada um indica</caption>
+<thead><tr><th>Você vê</th><th>Quer dizer</th><th>Por que importa</th></tr></thead>
+<tbody>
+<tr><td><code>shared hit=37</code></td><td>37 páginas já estavam na memória do banco</td><td>É o caso rápido: leitura barata</td></tr>
+<tr><td><code>shared read=3</code></td><td>3 páginas vieram do disco</td><td>Leitura cara; é aqui que o tempo aparece</td></tr>
+<tr><td><code>dirtied=1</code></td><td>O nó alterou uma página</td><td>Só em escrita: insert, update, delete</td></tr>
+<tr><td><code>written=1</code></td><td>O banco gravou uma página no disco</td><td>Custo de escrita, ligado a checkpoint</td></tr>
+<tr><td><code>Buffers</code> também em <code>Planning:</code></td><td>Páginas lidas para planejar</td><td>Mostra o custo escondido de planejar consultas enormes</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Ler do cache é centenas de vezes mais rápido que ler do disco, e é por isso que a mesma consulta roda em
+milissegundos na segunda vez e em centenas de milissegundos na primeira. Em um servidor de produção, a
+pergunta “quantos <code>hit</code> e quantos <code>read</code>?” vale mais que “quantos milissegundos?”: o
+tempo muda com o humor da máquina, a proporção de leituras de disco não.</p>
+
+<h2>7. O tempo: três lugares onde ele aparece</h2>
+
+<p>Com <code>analyze</code>, o tempo aparece em três lugares diferentes, e confundi-los leva a conclusões
+erradas. A transcrição abaixo é de uma rodada real no servidor deste guia, com a consulta dos produtos da
+padaria:</p>
+
+<pre class="term">Seq Scan on produtos  (cost=0.00..1.05 rows=2 width=36) (actual time=0.023..0.063 rows=2.00 loops=1)
+  Filter: (categoria = 'padaria'::text)
+  Rows Removed by Filter: 2
+  Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=26
+Planning Time: 0.117 ms
+Execution Time: 0.140 ms
+(8 rows)</pre>
+
+<p>O <code>actual time=0.023..0.063</code> é o tempo do nó: 0,023 ms até a primeira linha e 0,063 ms até a
+última. O <code>Planning Time</code> é o tempo que o banco gastou para <em>decidir</em> o plano — antes de
+executar qualquer coisa. O <code>Execution Time</code> é o tempo de execução propriamente dito. Em uma
+consulta simples, planejar e executar custam quase o mesmo; em uma consulta com dez junções, o planejamento
+pode ser o gargalo.</p>
+
+<p>Quando o tempo de um nó é <code>0.023..0.063</code>, você lê “rápido”. Quando é
+<code>6.8..17.8</code>, leia “lento” — e vá ver quantas linhas ele leu. O tempo sozinho não diz o que fazer;
+o par tempo + linhas diz. Um nó que gastou 17 ms lendo 3.000 linhas para devolver uma é um nó que precisa de
+índice, não de servidor mais rápido.</p>
+
+<p>Uma ressalva importante: no servidor deste guia, os tempos vêm de um PostgreSQL compilado para WebAssembly
+rodando dentro do seu navegador. Eles são reais — medem o que aconteceu ali — mas não valem como referência
+de produção: o wasm é mais lento que um servidor de verdade, e a máquina de quem lê não é a sua. Compare
+planos entre si, nunca números absolutos com o servidor da padaria.</p>
+
+<p>É por isso que as caixas desta aula pedem <code>explain (analyze, buffers off, timing off, summary off)</code>.
+Repare no que essas opções <em>desligam</em>: o tempo por nó (<code>timing</code>), o rodapé com
+<code>Planning Time</code> e <code>Execution Time</code> (<code>summary</code>) e a linha de
+<code>Buffers</code>. O que sobra é o que não muda de uma execução para outra — o desenho do plano, as linhas
+reais e os <code>loops</code>. É uma lição em si: quando você está aprendendo a ler um plano, esconder o
+relógio ajuda, porque o relógio pisca e distrai. Quando você está investigando lentidão, ele é o primeiro
+número que você quer ver.</p>
+
+<h2>8. Quando a estimativa erra de verdade</h2>
+
+<p>Numa tabela de quatro linhas, estimativa e realidade quase sempre batem. O problema aparece em tabelas
+grandes, e um jeito de provocá-lo é usar uma função na coluna, porque o planejador não sabe nada sobre o
+resultado dela. A consulta abaixo usa a tabela de três mil contatos e um índice em <code>nome</code>:</p>
+
+<pre class="term">Seq Scan on contatos  (cost=0.00..64.00 rows=15 width=16) (actual time=6.822..17.820 rows=1.00 loops=1)
+  Filter: (upper(nome) = 'CLIENTE 777'::text)
+  Rows Removed by Filter: 2999
+(3 rows)</pre>
+
+<p>O plano apostou em 15 linhas e veio 1. O erro tem duas consequências visíveis. A primeira é o
+<code>Rows Removed by Filter: 2999</code>: o banco leu três mil linhas para devolver uma. A segunda é o
+próprio plano: ele escolheu <code>Seq Scan</code> justamente porque achou que a função devolveria poucas
+linhas — e, com essa crença, a varredura parecia barata. Se a estimativa estivesse certa (uma linha), ele
+teria considerado o índice.</p>
+
+<p>É a diferença entre “o plano é ruim” e “o plano tem informação ruim”. Quando a estimativa é o problema, o
+conserto é estatística: <code>analyze contatos</code>. Quando o problema é a função — o índice em
+<code>nome</code> não serve para <code>upper(nome)</code>, por mais correta que a estatística esteja —, o
+conserto é outro: ou a consulta passa a usar a coluna crua, ou o índice é criado sobre a expressão, assunto
+da aula de <a href="indice-de-expressao.html">índice de expressão</a>. O <code>explain analyze</code> não
+conserta nada; ele só mostra qual dos dois casos é o seu.</p>
+
+<p>Há um terceiro motivo de estimativa errada, mais sutil e muito comum: a correlação entre colunas. O
+planejador guarda a distribuição de cada coluna isolada, mas não sabe que, na padaria, “categoria = padaria”
+e “preço menor que 5” quase sempre andam juntos. Ele multiplica as duas frações como se fossem
+independentes, chega a um número pequeno e escolhe um plano adequado a esse número. O filtro real devolve
+muito mais linhas, e o plano inteiro fica torto. Nesse caso o <code>analyze</code> não ajuda, porque a
+estatística está certa uma coluna por vez — o que falta é informação sobre a combinação, e o caminho é a
+estatística estendida, assunto para depois dos índices.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O tempo mudou entre duas rodadas</p>
+<p>É o normal: cache, disco e o resto da máquina mudam entre uma execução e outra. Duas rodadas seguidas já
+ajudam (a segunda tem os dados quentes), e cinco rodadas dão uma ideia melhor. Se você precisa comparar dois
+planos, compare em sequência, na mesma sessão, e olhe principalmente para as linhas lidas e para os buffers
+— eles são muito mais estáveis que os milissegundos.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“Rodei explain analyze delete e apaguei os pedidos”</p>
+<p>O <code>analyze</code> executa, e um <code>delete</code> executado apaga. O jeito seguro de medir uma
+escrita é abrir uma transação, rodar o <code>explain analyze</code> e desfazer tudo:
+<code>begin;</code>, <code>explain analyze delete from itens_pedido where pedido_id = 4;</code>,
+<code>rollback;</code>. O plano mostra o nó <code>Delete</code> e o trabalho que ele faria, e o
+<code>rollback</code> devolve o banco ao estado anterior. Sem <code>analyze</code>, o
+<code>explain delete …</code> é seguro por si só: ele só descreve.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O plano diz 1 linha e chegam 3.000</p>
+<p>Estimativa errada. Antes de sair criando índices, rode <code>analyze</code> na tabela e repita. Se o
+número continuar longe, o problema pode ser correlação entre colunas (duas condições que, juntas, filtram
+muito mais que a conta separada sugere) ou uma função no <code>where</code>. O plano é a pista; o
+<code>analyze</code> e a reescrita da consulta são o tratamento.</p>
+</div>
+
+<h2>10. Referência, exercício e quiz</h2>
+
+<p>Antes de fechar, a lista do que fazer com cada linha que aparecer — ela é curta de propósito, porque na
+hora do aperto ninguém lê manual.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que o <code>explain analyze</code> mostra e o que fazer com isso</caption>
+<thead><tr><th>Você vê</th><th>Quer dizer</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>actual rows</code> muito acima de <code>rows</code></td><td>Estatística velha ou função no filtro</td><td><code>analyze</code> na tabela; se persistir, revisar a condição</td></tr>
+<tr><td><code>Rows Removed by Filter</code> alto</td><td>Leu muito para devolver pouco</td><td>Índice na coluna do filtro</td></tr>
+<tr><td><code>loops</code> alto com <code>actual time</code> alto</td><td>O nó de dentro repete e é caro</td><td>Índice no lado de dentro da junção</td></tr>
+<tr><td><code>read</code> maior que <code>hit</code></td><td>Os dados não estão no cache</td><td>Investigar memória do servidor ou repetir a medição</td></tr>
+<tr><td><code>Planning Time</code> próximo de <code>Execution Time</code></td><td>O planejamento é o gargalo</td><td>Consulta com muitas junções: simplificar ou preparar</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Peça o tempo de verdade</p>
+<p>Complete o comando para que a consulta seja <em>executada</em> e o tempo real apareça no plano.</p>
+<div class="ex-code">explain (<input data-answer="analyze">, buffers off, timing off, summary off)
+select * from produtos where categoria = 'padaria';</div>
+<p class="ex-dica">Dica: é a palavra que dá nome a esta aula. Sem ela, o comando só descreve o plano; com
+ela, executa e mede. Em um <code>delete</code>, isso apaga de verdade — por isso o hábito de envolver em
+<code>begin … rollback</code>.</p>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que o <code>explain analyze</code> faz que o
+<code>explain</code> sozinho não faz?</p>
+<label><input type="radio" name="q1"> mostra o custo em milissegundos</label>
+<label><input type="radio" name="q1"> troca o plano por um mais rápido automaticamente</label>
+<label><input type="radio" name="q1"> executa a consulta e mostra as linhas e o tempo reais de cada nó</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. O que <code>(actual rows=1.75 loops=4)</code> quer
+dizer?</p>
+<label><input type="radio" name="q2"> o nó rodou quatro vezes e devolveu 1,75 linha por execução, em
+média</label>
+<label><input type="radio" name="q2"> o nó devolveu uma linha e três quartos de outra</label>
+<label><input type="radio" name="q2"> o nó falhou em quatro das sete linhas</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Um nó mostra <code>Rows Removed by Filter: 2999</code> e
+<code>actual rows=1.00</code>. Qual é a leitura?</p>
+<label><input type="radio" name="q3"> o filtro devolveu 2.999 linhas e o plano está errado</label>
+<label><input type="radio" name="q3"> o banco leu 3.000 linhas para devolver uma — trabalho desperdiçado</label>
+<label><input type="radio" name="q3"> o banco apagou 2.999 linhas da tabela</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>explain analyze</code> executa a consulta e devolve o plano com duas metades em cada nó: a
+estimativa (<code>cost</code>, <code>rows</code>, <code>width</code>) e o que aconteceu de verdade
+(<code>actual time</code>, <code>actual rows</code>, <code>loops</code>). É a ferramenta certa para responder
+“quanto tempo isso leva?” — e a errada para rodar em um <code>delete</code> sem pensar, porque o comando
+executa de fato; envolva em <code>begin … rollback</code> quando a consulta escreve.</p>
+
+<p>Três números merecem atenção especial. O <code>loops</code> diz quantas vezes o nó rodou, e
+<code>actual rows</code> é uma média por execução — daí os decimais como <code>1.75</code>.
+<code>Rows Removed by Filter</code> conta o que foi lido e descartado, a medida mais direta de desperdício. E
+<code>Buffers</code> separa o que veio do cache (<code>hit</code>) do que veio do disco (<code>read</code>),
+uma medida mais estável que os milissegundos. No fim do plano vêm <code>Planning Time</code> e
+<code>Execution Time</code>: planejar e executar são trabalhos diferentes, e em consultas grandes o
+planejamento pode pesar mais que a execução.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NULL | Guia PostgreSQL</title>
+<meta name="description" content="O que é NULL no PostgreSQL: ausência de valor, os três valores lógicos, por que = null nunca é verdade e como modelar coluna obrigatória com not null e default.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">NULL</span></h1>
+<p class="intro">A ficha da Dora chegou com o campo “e-mail” em branco. A Ana olha aquilo e pensa em três
+coisas ao mesmo tempo: que a cliente não tem e-mail, que o campo está vazio e que talvez falte preencher.
+O banco tem um único jeito de representar essa terceira ideia — <code>NULL</code> — e ele não é o texto
+vazio nem o número zero: é a marca de que a informação não existe. Nesta aula a Ana descobre por que
+<code>NULL</code> não é igual a nada, nem a si mesmo, o que a lógica de três valores muda nas consultas e
+como a modelagem da tabela decide, de antemão, se aquele campo pode ou não ficar em branco.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que <code>NULL</code> é — e o que ele não é (zero, texto vazio, falso).</li>
+  <li>Por que <code>= null</code> nunca devolve linha nenhuma e <code>is null</code> devolve.</li>
+  <li>Como o desconhecido se propaga pelo <code>AND</code>, pelo <code>OR</code> e pelo <code>NOT</code>.</li>
+  <li>Como decidir na modelagem: <code>not null</code>, <code>default</code> e as consequências de deixar
+  em branco.</li>
+  <li>O que <code>unique</code>, <code>check</code> e chave estrangeira fazem com nulos.</li>
+  <li><code>COALESCE</code> e <code>NULLIF</code> para apresentar e para transformar valores.</li>
+</ul>
+</div>
+
+<h2>1. O buraco no fichário</h2>
+
+<p>Imagine o fichário de clientes da padaria. Cada ficha tem um campo “cidade”. Na ficha da Ana está
+escrito “São Paulo”; na do Caio, também. Na ficha da Dora, o campo está em branco — e esse branco pode
+significar duas coisas muito diferentes: “a Dora não tem cidade” (impossível) ou “ninguém perguntou a
+cidade da Dora” (provável). O banco não sabe qual das duas é; ele só sabe que não tem o dado. É isso que o
+<code>NULL</code> representa: a ausência de informação, não uma informação sobre ausência.</p>
+
+<p>É por isso que <code>NULL</code> não é zero. Zero é uma quantidade — “o estoque é zero” quer dizer que
+acabou, e isso é uma informação. Também não é texto vazio: <code>''</code> é uma string de comprimento zero,
+um valor como qualquer outro, que compara, concatena e conta. E não é <code>false</code>: falso é uma
+resposta, desconhecido é a falta de resposta. No painel, a prova é rápida: <code>select '' is null</code>
+devolve <code>f</code>, <code>select null is null</code> devolve <code>t</code>, e <code>select 0 =
+null</code> devolve uma célula vazia.</p>
+
+<p>Essa distinção não é filosofia de banco de dados: é o que separa um relatório confiável de uma planilha
+com buracos. Quando o campo aceita <code>NULL</code>, toda conta que passar por ele tem de decidir o que
+fazer com o buraco — ignorar, tratar como zero, mostrar um texto. Quando o campo não aceita, o banco
+garante que o buraco não existe. A escolha é sua, na hora de criar a tabela, e ela aparece meses depois em
+forma de relatório torto.</p>
+
+<h2>2. Os três valores lógicos</h2>
+
+<p>A maioria das linguagens trabalha com dois valores: verdadeiro e falso. O SQL trabalha com três:
+verdadeiro, falso e <em>desconhecido</em>. O <code>NULL</code> é o terceiro. Qualquer comparação que
+envolva um nulo devolve desconhecido, e o <code>WHERE</code> só deixa passar a linha cuja condição é
+verdadeira — desconhecido conta como “não passa”. É por isso que um filtro pode esconder linhas sem que
+ninguém tenha pedido.</p>
+
+<p>A parte que confunde é o comportamento nos conectivos. O <code>OR</code> é otimista: basta um lado
+verdadeiro para o resultado ser verdadeiro, mesmo que o outro seja desconhecido. O <code>AND</code> é
+pessimista: basta um lado falso para dar falso; se nenhum lado for falso e pelo menos um for desconhecido,
+o resultado é desconhecido. E o <code>NOT</code> de desconhecido continua desconhecido, porque não se nega
+o que não se sabe. Guardando as duas frases — “<code>OR</code> otimista, <code>AND</code> pessimista” — você
+acerta a tabela inteira sem decorar.</p>
+
+<p>Um exemplo da padaria mostra por que isso importa. A consulta
+<code>where email is null or email = 'ana@loja.test'</code> funciona: para a Dora, o primeiro lado é
+verdadeiro e o <code>OR</code> resolve; para a Ana, o segundo é verdadeiro; para a Bia, o primeiro é falso e
+o segundo é desconhecido — falso <code>OR</code> desconhecido é desconhecido, e a Bia fica de fora, que é o
+desejado. Se você tivesse escrito <code>where email = 'ana@loja.test' or email is null</code> o resultado
+seria o mesmo; a ordem não muda a lógica, só a leitura.</p>
+
+<p>O erro clássico é achar que <code>NULL</code> é “falso”. Em <code>where ativo</code>, uma coluna
+booleana nula não passa; em <code>where not ativo</code>, ela também não passa. Se a coluna pode ser nula,
+trate os três casos com <code>is null</code> — ou, melhor ainda, decida na modelagem que ela não pode ser
+nula, como a seção 4 mostra.</p>
+
+<h2>3. IS NULL e IS NOT NULL</h2>
+
+<p>A pergunta “esta coluna está sem valor?” tem um operador próprio, e ele não é o sinal de igual. É
+<code>is null</code>, com <code>is not null</code> para o contrário. Os dois respondem sempre verdadeiro ou
+falso, nunca desconhecido, porque não comparam valores: perguntam pela natureza da coisa. É a diferença
+entre “o conteúdo desta caixa é igual ao conteúdo daquela?” e “esta caixa está vazia?”.</p>
+
+<div class="trypg" data-goal="texto:Caio;;texto:(3 rows)">
+  <p class="try-task">Liste os clientes que têm e-mail cadastrado — três nomes, em ordem alfabética. O
+  primeiro comando, do jeito que está, não devolve ninguém.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Dora', null, null);
+
+select nome
+from clientes
+where email &lt;&gt; null
+order by nome;</pre>
+<pre class="out">
+INSERT 0 1
+nome
+----
+(0 rows)
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Dora', null, null);
+
+select nome
+from clientes
+where email is not null
+order by nome;</pre>
+</div>
+
+<p>O <code>&lt;&gt; null</code> devolve zero linhas, e o <code>is not null</code> devolve três. Nenhum dos
+dois deu erro: o primeiro simplesmente respondeu “não sei” para todas as linhas, e “não sei” não passa no
+filtro. É o mesmo motivo pelo qual <code>= null</code> não acha as linhas nulas que você queria achar. Quem
+está começando costuma interpretar o resultado vazio como “não existe nenhum” — e aí toma a decisão errada
+sobre o cadastro.</p>
+
+<p>Uma dica de leitura de código alheio: quando você vir <code>where coluna = null</code> ou
+<code>where coluna &lt;&gt; null</code>, é quase certo que a intenção era <code>is null</code> ou
+<code>is not null</code>. O banco aceita a escrita, não reclama, e devolve uma resposta errada com cara de
+certa. É um dos poucos erros de SQL que não produzem mensagem nenhuma — e por isso um dos mais caros.</p>
+
+<h2>4. A decisão de modelagem: pode ficar em branco?</h2>
+
+<p>Quem cria a tabela decide, coluna por coluna, se o nulo é permitido. O padrão do SQL é permitir: se você
+não disser nada, a coluna aceita <code>NULL</code>. Dizer <code>not null</code> é afirmar que aquele dado é
+obrigatório, e a partir daí o banco recusa qualquer linha que tente entrar sem ele. É a diferença entre um
+cadastro em que o e-mail é opcional e um em que ele é a chave de contato.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;conta:select * from clientes where nome = 'Dora'=1">
+  <p class="try-task">Cadastre a Dora com o nome preenchido e o e-mail em branco de verdade (nulo). O
+  primeiro comando trocou os campos de lugar.</p>
+<pre class="sql">insert into clientes
+  (nome, email, criado_em)
+values (null, 'dora@loja.test',
+        '2026-11-28 12:23:05.034-03');</pre>
+<pre class="out">
+ERROR:  null value in column "nome" of relation "clientes" violates not-null constraint
+DETAIL:  Failing row contains (4, null, dora@loja.test, null, 2026-11-28 12:23:05.034-03).
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email)
+values ('Dora', null);</pre>
+</div>
+
+<p>A mensagem é <code>ERROR: null value in column "nome" of relation "clientes" violates not-null
+constraint</code>, seguida de um <code>DETAIL</code> que mostra a linha que seria gravada, com o
+<code>null</code> no lugar do nome. Repare que o banco não tentou adivinhar nem preencher: ele recusou. E
+repare também que o e-mail nulo passou sem reclamação, porque aquela coluna foi criada sem
+<code>not null</code>. As duas colunas estão na mesma tabela e têm regras diferentes — e é assim que deve
+ser.</p>
+
+<p>Junto com o <code>not null</code> vem o <code>default</code>: o valor que o banco usa quando você não
+cita a coluna. <code>estoque int not null default 0</code> quer dizer “obrigatório, mas se você não falar
+nada eu ponho zero”. É uma combinação comum e saudável: o campo nunca fica em branco e o comando de
+inserção não precisa carregar o valor. Cuidado com o <code>default</code> sozinho, sem
+<code>not null</code>: aí a coluna continua aceitando nulo explícito, e o padrão só vale quando a coluna é
+omitida.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Como cada peça da tabela trata o NULL</caption>
+<thead><tr><th>Peça</th><th>Aceita nulo?</th><th>Consequência</th></tr></thead>
+<tbody>
+<tr><td>Coluna comum</td><td>Sim, por padrão</td><td>O relatório precisa decidir o que mostrar no branco</td></tr>
+<tr><td><code>not null</code></td><td>Não</td><td>O banco recusa a linha; o dado é obrigatório de verdade</td></tr>
+<tr><td><code>default 0</code></td><td>Depende do <code>not null</code></td><td>Vale só quando a coluna é omitida no comando</td></tr>
+<tr><td>Chave primária</td><td>Não</td><td>É <code>not null</code> por definição; não existe id em branco</td></tr>
+<tr><td><code>unique</code></td><td>Sim, e vários</td><td>Vários nulos convivem: nulo não é igual a nulo</td></tr>
+<tr><td><code>check (preco &gt; 0)</code></td><td>Sim</td><td>A regra só barra o que é falso; desconhecido passa</td></tr>
+<tr><td>Chave estrangeira</td><td>Sim</td><td>Relação opcional: o pedido pode não ter cliente cadastrado</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A linha do <code>check</code> merece um segundo olhar, porque é contraintuitiva. A regra
+<code>preco &gt; 0</code> numa coluna que aceita nulo <em>não</em> impede o nulo: com o valor nulo, a
+comparação dá desconhecido, e a constraint só recusa quando o resultado é falso. No painel, uma tabela com
+<code>check (x &gt; 0)</code> aceita <code>insert into teste values (null)</code> e recusa
+<code>insert into teste values (-1)</code>. Se você quer proibir o nulo e a faixa, precisa das duas coisas:
+<code>not null</code> e <code>check</code>.</p>
+
+<pre class="term">loja=# \set VERBOSITY verbose
+loja=# insert into clientes (nome, email) values (null, 'dora@loja.test');
+ERROR:  23502: null value in column "nome" of relation "clientes" violates not-null constraint
+DETAIL:  Failing row contains (4, null, dora@loja.test, null, 2026-11-28 09:14:02-03).
+</pre>
+
+<p>Essa transcrição é de um servidor real, com <code>\set VERBOSITY verbose</code> ligado — outro
+metacomando do <code>psql</code> que o painel não reproduz. Ele acrescenta o <em>SQLSTATE</em>,
+<code>23502</code>, que é o código padronizado da violação de <code>not null</code>. Em código de aplicação,
+é esse número que você compara para tratar o erro, em vez de comparar o texto da mensagem, que muda de
+idioma e de versão.</p>
+
+<h2>5. COALESCE: dando um valor ao vazio</h2>
+
+<p><code>COALESCE</code> recebe uma lista e devolve o primeiro valor que não for nulo. É a ferramenta de
+apresentação: o dado guardado não muda, só o que aparece na consulta. No relatório de contatos,
+<code>coalesce(email, '(sem e-mail)')</code> devolve os e-mails de verdade e o texto entre parênteses no
+lugar dos brancos. Com mais argumentos, ele funciona como uma fila de reserva:
+<code>coalesce(email, telefone, '(sem contato)')</code> tenta o e-mail, depois o telefone, depois o
+texto.</p>
+
+<div class="trypg" data-goal="texto:(sem e-mail);;texto:(4 rows)">
+  <p class="try-task">No relatório de contatos, mostre <code>(sem e-mail)</code> no lugar da célula vazia,
+  sem alterar o dado guardado na tabela.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Dora', null, null);
+
+select nome,
+       email
+from clientes
+order by nome;</pre>
+<pre class="out">
+INSERT 0 1
+nome | email
+-----+---------------
+Ana  | ana@loja.test
+Bia  | bia@loja.test
+Caio | caio@loja.test
+Dora |
+(4 rows)
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Dora', null, null);
+
+select nome,
+       coalesce(email,
+         '(sem e-mail)')
+         as contato
+from clientes
+order by nome;</pre>
+</div>
+
+
+
+<dl class="anatomy">
+<dt>coalesce</dt>
+<dd>A função que devolve o primeiro argumento não nulo. Aceita quantos argumentos você quiser.</dd>
+<dt>email</dt>
+<dd>O valor testado primeiro. Se estiver preenchido, é ele que sai no relatório.</dd>
+<dt>'(sem e-mail)'</dt>
+<dd>O valor de reserva. Texto entre aspas simples; poderia ser um número, desde que o tipo combine.</dd>
+<dt>as contato</dt>
+<dd>O nome da coluna de saída. Sem ele, o cabeçalho seria <code>coalesce</code>, que não ajuda ninguém.</dd>
+<dt>nullif(a, b)</dt>
+<dd>O contrário: devolve nulo quando <code>a</code> é igual a <code>b</code>. Ótimo para evitar divisão
+por zero.</dd>
+<dt>is null</dt>
+<dd>O teste de ausência, que vale no <code>WHERE</code> e não pode ser trocado por <code>= null</code>.</dd>
+</dl>
+
+<h2>6. NULLIF e a divisão segura</h2>
+
+<p>O nome ajuda a lembrar: <code>NULLIF</code> é “nulo se for igual”. Ele recebe dois valores e devolve
+<code>NULL</code> quando os dois são iguais; quando são diferentes, devolve o primeiro. Serve para apagar um
+valor que não faz sentido no contexto — transformar zero em ausência antes de dividir, transformar texto
+vazio em ausência antes de contar. Repare que ele não apaga nada da tabela: só decide o valor daquela
+expressão, naquela consulta.</p>
+
+<p>O uso clássico é proteger uma divisão. <code>select 10 / 0</code> responde
+<code>ERROR: division by zero</code> e derruba a consulta inteira; <code>select 10 / nullif(0, 0)</code>
+devolve uma célula vazia, porque o denominador virou nulo e qualquer conta com nulo é nula. Se o relatório
+precisa mostrar zero em vez de vazio, encadeie os dois: <code>coalesce(10 / nullif(0, 0), 0)</code>.</p>
+
+<p>A combinação mais útil no dia a dia é <code>coalesce(nullif(coluna, ''), '(sem valor)')</code>: o
+<code>nullif</code> transforma a string vazia em nulo, e o <code>coalesce</code> dá um texto ao nulo. Com
+isso, os dois jeitos de “em branco” — o nulo de verdade e o texto vazio deixado por um formulário antigo —
+caem no mesmo lugar. Vale usar sempre que você importar dados de fora e não puder garantir que quem digitou
+deixou o campo nulo em vez de vazio.</p>
+
+<h2>7. Onde mais o nulo aparece</h2>
+
+<p>Além da coluna comum, o nulo tem efeitos específicos em cada peça da tabela, e vale conhecê-los antes de
+desenhar o esquema. Na chave primária, ele é proibido: a chave primária é <code>not null</code> por
+definição, porque um identificador em branco não identifica nada. Na chave estrangeira, ele é permitido e
+útil: um pedido pode não ter cliente cadastrado, e o banco aceita o <code>null</code> como “sem
+referência”, desde que você não tenha posto <code>not null</code>.</p>
+
+<p>Na restrição de unicidade, o comportamento surpreende: vários nulos convivem na mesma coluna, porque
+nulo não é igual a nulo e a restrição só barra valores repetidos de verdade. Isso é útil — vários clientes
+podem ficar sem e-mail — e é uma armadilha quando alguém espera que <code>unique</code> implique
+“exatamente um por valor”. Se a regra é “no máximo um em branco”, o banco não vai garantir isso
+sozinho.</p>
+
+<p>Na ordenação, o nulo tem lugar definido: por padrão, o <code>order by</code> coloca os nulos por último
+na ordem crescente e primeiro na decrescente. Você pode escolher com <code>nulls first</code> ou
+<code>nulls last</code>, e vale usar quando o relatório não deve começar com uma linha em branco. E, em
+índice, consulta com <code>is null</code> pode usar índice normalmente — o que não funciona é
+<code>= null</code>, que nem chega a ser uma comparação útil.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os quatro “vazios” e como cada um se comporta</caption>
+<thead><tr><th>Valor</th><th>O que é</th><th>Em conta e comparação</th></tr></thead>
+<tbody>
+<tr><td><code>null</code></td><td>Ausência de informação</td><td>Comparação dá desconhecido; <code>count</code> ignora</td></tr>
+<tr><td><code>0</code></td><td>Quantidade zero</td><td>Soma, compara e conta normalmente</td></tr>
+<tr><td><code>''</code></td><td>Texto de comprimento zero</td><td>Compara com <code>''</code>; <code>'' is null</code> é falso</td></tr>
+<tr><td><code>false</code></td><td>Resposta negativa</td><td>É um valor lógico; <code>not false</code> é verdadeiro</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um caso prático que junta tudo: importar um CSV. No formato CSV, um campo vazio sem aspas vira
+<code>NULL</code>; um campo com duas aspas (<code>""</code>) vira string vazia. São coisas diferentes, e a
+diferença aparece no relatório. A transcrição abaixo é de um servidor real, com um arquivo de duas linhas
+carregado por <code>\copy</code> — metacomando que o painel não reproduz, porque não tem acesso ao disco.</p>
+
+<pre class="term">loja=# \copy clientes (nome, email, cidade) from 'clientes.csv' with (format csv, header true);
+COPY 2
+loja=# select nome, email is null as sem_email, cidade is null as sem_cidade
+loja-#   from clientes order by id desc limit 2;
+ nome | sem_email | sem_cidade
+------+-----------+------------
+ Dora | t         | t
+ Bia  | f         | f
+(2 rows)
+</pre>
+
+<p>O arquivo tinha uma linha com os campos vazios (a Dora) e outra com os campos preenchidos (a Bia). O
+<code>t</code> na coluna <code>sem_email</code> confirma que o campo vazio virou nulo de verdade, e não
+string vazia. Se a sua importação trata os dois casos como iguais, o filtro <code>is null</code> vai
+devolver menos linhas do que você espera — e o conserto é no arquivo ou no comando de carga, não na
+consulta.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A lista de “sem e-mail” voltou vazia</p>
+<p>É o <code>= null</code> do começo da página. Troque por <code>is null</code>. Se continuar vazia,
+confira se a coluna é <code>not null</code> — nesse caso a lista vazia está certa, e o problema é de
+cadastro, não de consulta. O <code>\d tabela</code> mostra a coluna <code>Nullable</code> em dois
+segundos.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório soma menos do que deveria</p>
+<p>Alguma coluna do cálculo tem nulos, e as funções de agregação os ignoram. <code>sum</code> de uma coluna
+com nulos soma só o que existe; <code>avg</code> divide pela quantidade de valores existentes;
+<code>count(coluna)</code> conta só os preenchidos. Se a regra do negócio é tratar ausência como zero,
+escreva isso explicitamente com <code>coalesce</code> — e diga no relatório que tratou.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A constraint não impede o cadastro em branco</p>
+<p>Provavelmente é um <code>check</code> numa coluna que aceita nulo: com o valor nulo, a comparação dá
+desconhecido e a regra passa. Acrescente <code>not null</code> à coluna. E cuidado ao ligar
+<code>not null</code> numa tabela que já tem linhas: se existir nulo, o <code>alter table</code> falha com
+<code>contains null values</code>, e você precisa preencher antes.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana vai criar uma tabela de contatos de fornecedor. O nome é obrigatório — não existe fornecedor sem
+nome —, e o e-mail pode ficar em branco, porque nem todo mundo tem. Falta a palavra que torna o nome
+obrigatório na definição da coluna.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a definição</p>
+<div class="ex-code">create table fornecedores (
+  id serial primary key,
+  nome text <input data-answer="not null">,
+  email text
+);</div>
+<p class="ex-dica">Dica: são duas palavras, e a primeira é a negação. Sem elas, a coluna aceita nulo, e o
+banco deixa passar fornecedor sem nome.</p>
+</div>
+
+<p>Depois de completar, teste as duas colunas no painel: <code>insert into fornecedores (nome) values
+(null)</code> tem de falhar com <code>violates not-null constraint</code>, e
+<code>insert into fornecedores (nome) values ('Moagem São Jorge')</code> tem de entrar com o e-mail em
+branco. É a mesma tabela, duas regras diferentes — e agora você escolheu uma delas de propósito.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p><code>NULL</code> é ausência de informação: não é zero, não é texto vazio e não é falso. A lógica do SQL
+tem três valores, e o desconhecido se espalha pelo <code>AND</code> e pelo <code>OR</code> com as regras da
+seção 2 — o <code>WHERE</code> só aceita o que é verdadeiro. Pergunte pela ausência com
+<code>is null</code> e <code>is not null</code>; <code>= null</code> e <code>&lt;&gt; null</code> devolvem
+zero linhas sem dar erro. Na modelagem, <code>not null</code> é o que garante que o buraco não existe, e
+<code>default</code> só age quando a coluna é omitida. Chave primária não aceita nulo, chave estrangeira
+aceita, <code>unique</code> aceita vários, e <code>check</code> deixa passar o desconhecido. Na
+apresentação, <code>COALESCE</code> dá um valor ao vazio e <code>NULLIF</code> transforma igualdade em
+ausência. A próxima aula é sobre intervalos: somar dias a uma data, medir a diferença entre dois instantes
+e cuidar do fuso que muda a conta.</p>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. O que <code>select '' is null</code> devolve?</p>
+<label><input type="radio" name="q1"> <code>f</code>, porque string vazia é um valor, não ausência</label>
+<label><input type="radio" name="q1"> <code>t</code>, porque não tem conteúdo</label>
+<label><input type="radio" name="q1"> uma célula vazia, porque a comparação é desconhecida</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Uma coluna tem <code>check (preco &gt; 0)</code> e
+aceita nulo. O que acontece ao inserir <code>null</code> no preço?</p>
+<label><input type="radio" name="q2"> a linha é recusada, porque a regra exige preço maior que zero</label>
+<label><input type="radio" name="q2"> o banco grava zero no lugar do nulo</label>
+<label><input type="radio" name="q2"> a linha entra: com nulo a comparação é desconhecida, e o check só barra o falso</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. O que <code>coalesce(null, 'sem e-mail')</code>
+devolve?</p>
+<label><input type="radio" name="q3"> nulo, porque o primeiro argumento é nulo</label>
+<label><input type="radio" name="q3"> o texto <code>sem e-mail</code>, que é o primeiro valor não nulo</label>
+<label><input type="radio" name="q3"> um erro, porque mistura tipos diferentes</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>NULL</code> é a ausência de valor, e o SQL a trata com uma lógica de três valores: verdadeiro,
+falso e desconhecido. Comparar qualquer coisa com nulo dá desconhecido, então <code>= null</code> e
+<code>&lt;&gt; null</code> nunca devolvem linha; o teste correto é <code>is null</code> e
+<code>is not null</code>. O <code>OR</code> é otimista e o <code>AND</code> é pessimista: um lado
+verdadeiro resolve o <code>OR</code>, um lado falso derruba o <code>AND</code>. Na modelagem,
+<code>not null</code> garante que o campo é obrigatório e <code>default</code> só vale quando a coluna é
+omitida; chave primária não aceita nulo, chave estrangeira e <code>unique</code> aceitam, e
+<code>check</code> deixa passar o desconhecido. Na saída, <code>COALESCE</code> devolve o primeiro valor
+não nulo e <code>NULLIF</code> transforma igualdade em ausência. A próxima aula é sobre intervalos e contas
+com datas.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

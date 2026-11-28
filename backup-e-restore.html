@@ -1,0 +1,484 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backup | Guia PostgreSQL</title>
+<meta name="description" content="O backup lógico da padaria: o que o pg_dump salva e o que ele não salva, os formatos plain e custom, por que o sucesso é silencioso e como ensaiar a restauração antes do desastre.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Backup</span></h1>
+<p class="intro">A Ana derrubou café no notebook da padaria, e o disco não voltou. O banco estava lá
+dentro, com dois anos de pedidos. Ela tinha “backup”: uma pasta copiada à mão no mês passado, com um
+carimbo no nome. Quando abriu, descobriu duas coisas ruins de uma vez — faltava o mês inteiro de novembro,
+e duas tabelas da cópia estavam em desacordo entre si, porque a cópia tinha sido feita no meio de uma
+venda. Nesta aula a Ana aprende o que é um backup de verdade: um retrato tirado de um instante só, gerado
+por um programa que entende o banco por dentro, e guardado com uma etiqueta que permite conferir depois se
+o retrato está completo.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que backup não é cópia de pasta, e o que é um backup <em>lógico</em>.</li>
+  <li>Como o <code>pg_dump</code> tira um retrato consistente sem parar a loja.</li>
+  <li>O que os formatos <code>plain</code>, <code>custom</code>, <code>directory</code> e <code>tar</code> mudam.</li>
+  <li>As opções que salvam um esquema só, uma tabela só, ou só os dados.</li>
+  <li>O que o dump leva junto — e o que ele nunca leva.</li>
+  <li>Por que o arquivo traz linhas de <code>setval</code>, e o que acontece quando elas faltam.</li>
+  <li>Como etiquetar e ensaiar um backup antes de precisar dele.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a pasta que não era um backup</h2>
+
+<p>O que a Ana tinha era o que quase todo mundo tem quando começa: uma pasta chamada
+<code>loja-backup</code>, copiada de vez em quando, com os arquivos do sistema. Ela sabia que aquilo não era
+bonito, mas dava sono pensar no assunto — até o café. No dia em que o notebook morreu, a pasta era de 12
+de outubro, e a padaria tinha trabalhado todos os dias desde então.</p>
+
+<p>Pior que a falta foi o desacordo. A cópia tinha quatro tabelas, mas uma delas fora copiada alguns
+segundos antes da outra. O resultado: um pedido aparecia na tabela de pedidos e não aparecia na de itens;
+um produto estava com o estoque de antes da venda. Ninguém tinha mexido em nada errado — só copiou
+enquanto o banco trabalhava.</p>
+
+<p>É exatamente esse buraco que um backup profissional tapa. Ele não copia arquivos: ele pede ao banco que
+conte <em>a receita</em> de tudo o que existe — as tabelas, as regras, os índices, as linhas — e escreve
+essa receita num arquivo. Como o pedido é feito por dentro, o banco consegue responder sobre um instante
+só, mesmo com a loja vendendo. É esse retrato de um instante que a Ana vai aprender a tirar, guardar e
+conferir.</p>
+
+<p>Uma imagem para levar: o backup lógico é uma <strong>receita de bolo</strong>, não uma foto do forno.
+Ele diz “crie esta tabela, ponha estas linhas, crie este índice”, na ordem certa. Restaurar é cozinhar a
+receita num banco novo. E, como toda receita, ele não leva junto a cozinha: os usuários, as senhas e as
+configurações do servidor ficam de fora, e é por isso que um restauro às vezes volta com os dados e sem os
+acessos.</p>
+
+<h2>2. O que é backup lógico</h2>
+
+<p>O programa que faz esse trabalho no PostgreSQL chama-se <code>pg_dump</code>. Ele não faz parte do
+<code>psql</code>: é um programa separado, que roda no terminal, conecta no servidor como se fosse um
+cliente e escreve um arquivo. Você pode abrir o arquivo num editor de texto: são comandos SQL, um atrás do
+outro, com um pouco de configuração de sessão no começo.</p>
+
+<p>A palavra “lógico” quer dizer que o conteúdo é descrito em termos do banco — tabelas, colunas, linhas —,
+e não em termos de arquivos do disco. Existe o backup físico, que copia os arquivos do servidor e o diário
+de transações; ele é a base do point-in-time, que tem aula própria. Os dois resolvem problemas diferentes:
+o lógico é portátil, legível e seletivo (dá para salvar uma tabela só); o físico é rápido e permite voltar
+a um segundo específico.</p>
+
+<p>A consistência vem de graça e merece uma frase precisa: o <code>pg_dump</code> faz todas as leituras
+dentro de uma única transação, com o nível de isolamento que garante um retrato parado. Tudo o que ele lê
+enxerga o mesmo instante do banco, mesmo que a loja esteja vendendo durante o dump. É por isso que o
+arquivo nunca sai com um pedido sem itens. O preço é que o dump não enxerga nada do que for gravado depois
+de começar — e essa é a janela da qual a gente fala na seção 6.</p>
+
+<dl class="anatomy">
+<dt>pg_dump</dt>
+<dd>O programa que lê o banco e escreve a receita num arquivo. Não é o <code>psql</code>; roda no
+terminal, fora da sessão.</dd>
+<dt>-h localhost</dt>
+<dd>Onde está o servidor. Na mesma máquina, <code>localhost</code> ou nada.</dd>
+<dt>-U ana</dt>
+<dd>Com qual usuário entrar. Precisa de permissão de leitura em todas as tabelas do banco.</dd>
+<dt>-d loja</dt>
+<dd>Qual banco salvar. Um dump é sempre de um banco; vários bancos, vários dumps.</dd>
+<dt>-f arquivo</dt>
+<dd>Onde escrever. Sem <code>-f</code>, a receita sai na tela — e some quando o terminal fecha.</dd>
+<dt>-Fc</dt>
+<dd>O formato: <code>c</code> é custom, comprimido e restaurável por partes. Sem ele, texto puro.</dd>
+</dl>
+
+<h2>3. O comando e o silêncio que confirma</h2>
+
+<p>O comando do dia a dia é curto. A Ana escolheu guardar um arquivo por dia, com a data no nome, num
+diretório fora do notebook — um pendrive e uma pasta na nuvem da loja.</p>
+
+<pre class="file" data-file="backup.sh">pg_dump -h localhost -U ana -d loja \
+  -f /home/ana/backups/loja-2026-11-27.sql</pre>
+
+<p>A primeira coisa que confunde é a resposta: <strong>nada</strong>. Se o dump der certo, o programa não
+imprime nenhuma linha de confirmação. Muita gente conclui que o comando “não rodou” e tenta de novo. Não:
+o silêncio é o sucesso. Um dump só fala quando algo deu errado, e aí a mensagem é específica, do tipo
+<code>pg_dump: error: connection to server … failed</code> ou
+<code>pg_dump: error: query failed: ERROR: permission denied for table clientes</code>.</p>
+
+<p>Para ter certeza, olhe o arquivo: ele existe, tem tamanho e começa com um cabeçalho. O bloco abaixo é
+transcrição de um servidor real — o painel deste guia não tem servidor de rede nem o programa
+<code>pg_dump</code>, então a única forma honesta de mostrar a saída é transcrever:</p>
+
+<pre class="term">ana@notebook:~$ pg_dump -h localhost -U ana -d loja -f loja.sql
+Password for user ana:
+ana@notebook:~$ ls -lh loja.sql
+-rw-rw-r-- 1 ana ana 8,9K nov 27 09:12 loja.sql
+ana@notebook:~$ echo $?
+0</pre>
+
+<p>Três conferências em três linhas. O <code>ls</code> mostra que o arquivo tem quase nove kilobytes e
+acabou de ser escrito. O <code>echo $?</code> mostra o código de saída do último comando: zero é sucesso, e
+qualquer outro número é problema. E o <code>Password for user ana:</code> lembra que o programa pede senha
+como qualquer cliente — se você automatizar isso num script, o caminho é o arquivo de senhas do
+<code>~/.pgpass</code>, nunca a senha escrita no comando.</p>
+
+<p>O espelho desse caso também é instrutivo. Quando algo dá errado, a mensagem diz <em>o quê</em> e o
+código de saída diz <em>que</em> deu errado. Este é o erro mais comum de todos, o diretório de destino que
+não existe (a Ana digitou <code>/backup</code> em vez de <code>/home/ana/backups</code>):</p>
+
+<pre class="term">ana@notebook:~$ pg_dump -h localhost -U ana -d loja -f /backup/loja.sql
+pg_dump: error: could not open output file "/backup/loja.sql": No such file or directory
+ana@notebook:~$ echo $?
+1</pre>
+
+<p>Repare que o programa não criou o diretório por conta própria e não reclamou da senha: ele falhou antes,
+ao abrir o arquivo. Nesse caso nem existe arquivo para conferir — e é por isso que a rotina de backup
+precisa olhar o código de saída, e não a ausência de mensagens na tela do terminal.</p>
+
+<h2>4. Os formatos e as opções que mudam o resultado</h2>
+
+<p>O <code>pg_dump</code> tem quatro formatos, e a escolha muda o que você pode fazer depois. Texto puro é o
+padrão: um arquivo SQL que qualquer pessoa lê e que se restaura com <code>psql -f</code>. O formato custom
+é comprimido e guarda um índice interno, o que permite restaurar uma tabela só; é o favorito para guardar
+no dia a dia. O formato directory cria uma pasta com um arquivo por tabela, o único que aceita
+<code>-j</code> (vários processos ao mesmo tempo). E o tar é o antigo pacote único, hoje pouco usado.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Formatos e opções do pg_dump</caption>
+<thead><tr><th>Opção</th><th>O que muda</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>-Fp</code> (padrão)</td><td>texto SQL puro, legível</td><td>guardar para inspeção; restaurar com <code>psql</code></td></tr>
+<tr><td><code>-Fc</code></td><td>custom: comprimido e seletivo</td><td>backup do dia a dia; restaurar por tabela</td></tr>
+<tr><td><code>-Fd</code></td><td>uma pasta, com um arquivo por objeto</td><td>bancos grandes, com <code>-j</code></td></tr>
+<tr><td><code>-Z9</code></td><td>compressão máxima</td><td>guardar por muito tempo; ocupa menos</td></tr>
+<tr><td><code>-j4</code></td><td>quatro processos em paralelo</td><td>só com <code>-Fd</code>; dump mais rápido</td></tr>
+<tr><td><code>-s</code></td><td>só o esquema, sem dados</td><td>guardar a estrutura para comparar versões</td></tr>
+<tr><td><code>-a</code></td><td>só os dados, sem criar objetos</td><td>recarregar dados num esquema que já existe</td></tr>
+<tr><td><code>-t pedidos</code></td><td>só uma tabela</td><td>consertar uma tabela sem mexer no resto</td></tr>
+<tr><td><code>-n public</code></td><td>só um schema</td><td>bancos com vários assuntos separados</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas opções de texto merecem aviso. <code>--inserts</code> troca as linhas de <code>COPY</code> por
+<code>INSERT</code> um a um: o arquivo fica maior e bem mais lento de restaurar, mas é a única forma de
+levar o dump para um banco que não aceite <code>COPY</code> de arquivo. E <code>--clean --if-exists</code>
+faz o dump começar com <code>DROP</code> dos objetos: útil para recarregar o mesmo banco, perigoso se usado
+sem pensar — a combinação é o que transforma um restauro em substituição.</p>
+
+<p>Não existe uma escolha universal, mas existe uma escolha comum e defensável: <code>-Fc</code> com
+<code>-Z6</code> para o backup diário, guardado fora da máquina, e um <code>-Fp</code> ocasional quando
+alguém precisa ler o conteúdo. O formato custom também é o que permite o expediente mais útil de todos:
+restaurar <em>uma tabela</em> de dentro do arquivo, sem tocar no resto do banco.</p>
+
+<h2>5. O que o dump salva e o que ele não salva</h2>
+
+<p>Este é o parágrafo que evita a maioria dos sustos. O dump leva o conteúdo do banco: as tabelas, os
+dados, as chaves, os índices, as visões, as funções, os gatilhos e as permissões dadas sobre cada objeto.
+Ele não leva o que é do servidor, e não leva o que está fora do banco.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que viaja no dump e o que fica de fora</caption>
+<thead><tr><th>Está no dump</th><th>Não está no dump</th></tr></thead>
+<tbody>
+<tr><td>tabelas, colunas e tipos</td><td>as roles (usuários) e as senhas</td></tr>
+<tr><td>as linhas, via <code>COPY</code></td><td>os outros bancos do servidor</td></tr>
+<tr><td>chaves, <code>CHECK</code> e índices</td><td>as configurações do <code>postgresql.conf</code></td></tr>
+<tr><td>sequências, com o valor atual</td><td>o histórico do WAL (isso é point-in-time)</td></tr>
+<tr><td>visões, funções, gatilhos</td><td>arquivos de fora: fotos, notas fiscais, o <code>.env</code></td></tr>
+<tr><td>permissões dadas a cada objeto</td><td>os tablespaces como diretórios do disco</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>As duas primeiras linhas da coluna da direita são as que mais machucam. As roles ficam de fora porque são
+objetos do servidor, não do banco: o dump até escreve <code>ALTER TABLE … OWNER TO ana</code>, mas não cria
+a usuária <code>ana</code>. Num servidor novo, sem essa usuária, o restauro reclama e termina pela metade —
+é o assunto da <a href="backup-restore.html">próxima aula</a>. Para levar as roles junto existe o
+<code>pg_dumpall --globals-only</code>, que gera só a parte de usuários e permissões globais.</p>
+
+<p>A segunda linha é mais sutil: um banco é só uma parte do sistema. As fotos dos produtos no disco, o
+arquivo com a senha do gateway de pagamento, os PDFs de nota fiscal — nada disso está no banco, e nada
+disso entra no dump. Um backup completo é uma decisão sobre o <em>sistema</em>, e costuma ser uma pasta com
+o dump dentro e os arquivos ao lado.</p>
+
+<h2>6. O retrato tem uma hora</h2>
+
+<p>Volte ao café derramado. O dump de 24 de novembro às 23h continha tudo o que existia até aquele
+segundo, e nada do que veio depois. A venda das 23h05 não estava lá. Isso não é defeito: é a natureza de um
+retrato. O que se faz com essa informação é decidir de quanto em quanto tempo tirar retratos, e aceitar que
+a perda máxima é o intervalo entre dois.</p>
+
+<p>Dá para enxergar isso dentro do banco. A caixa abaixo cria uma tabela com os pedidos que estavam no
+retrato de uma data — o mesmo filtro que o dump aplicou, só que escrito à mão — e conta as linhas.</p>
+
+<div class="trypg" data-goal="existe:tabela:retrato_pedidos;;valor:select count(*) from retrato_pedidos=3">
+  <p class="try-task">O retrato que a Ana guardou é de <strong>24 de novembro, 23h</strong>. A tabela
+  <code>retrato_pedidos</code> está com o corte de 20 de novembro e só pegou um pedido. Ajuste a data para
+  24 de novembro e rode de novo.</p>
+<pre class="sql">drop table if exists
+  retrato_pedidos;
+
+create table retrato_pedidos as
+select * from pedidos
+where feito_em &lt;=
+      '2026-11-20 23:00-03';
+
+select count(*)
+from retrato_pedidos;</pre>
+<pre class="out">
+DROP
+SELECT 0
+count
+-----
+    1
+(1 row)
+</pre>
+<pre class="solucao">drop table if exists
+  retrato_pedidos;
+
+create table retrato_pedidos as
+select * from pedidos
+where feito_em &lt;=
+      '2026-11-24 23:00-03';
+
+select count(*)
+from retrato_pedidos;</pre>
+</div>
+
+<p>Com a data certa, a tabela tem três pedidos: os de 20, 22 e 23 de novembro. O pedido de 25 de novembro
+fica de fora — e ficaria de fora do dump também, se o dump fosse daquele instante. Repare no rótulo
+<code>SELECT 0</code> que o painel mostra para o <code>create table … as select</code>: é um rótulo do
+painel, não do PostgreSQL; o comando criou a tabela normalmente.</p>
+
+<p>Duas consequências práticas. A primeira: o horário do backup importa, e vale escrevê-lo no nome do
+arquivo — <code>loja-2026-11-27-0300.sql</code> diz mais do que <code>loja.sql</code>. A segunda: se o
+sistema não pode perder os últimos minutos de jeito nenhum, o retrato diário não basta, e o caminho é o
+arquivamento contínuo do WAL, que a aula de <a href="point-in-time.html">point-in-time</a> explica. Um não
+substitui o outro; eles se completam.</p>
+
+<h2>7. O contador que fica para trás</h2>
+
+<p>Dentro do dump existe um bloco que quase ninguém nota e que já salvou muita gente: as linhas de
+<code>setval</code>. Elas ajustam o contador das colunas <code>serial</code> ao maior número que veio nos
+dados. Sem esse ajuste, o banco acha que o último cliente é o 3 e tenta criar o próximo com o número 4 —
+que já veio no dump. O resultado é o erro mais confuso de todo restauro:
+<code>duplicate key value violates unique constraint "clientes_pkey"</code>.</p>
+
+<p>É o que acontece na caixa abaixo. Ela simula a chegada de dois clientes com número fixo, como acontece
+quando os dados vêm de um arquivo, e depois tenta cadastrar um cliente novo do jeito normal.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from clientes=6;;texto:setval">
+  <p class="try-task">Os clientes 4 e 5 entraram com número fixo e o contador ficou em 3, então o cadastro
+  novo falha com chave duplicada. Ajuste o contador com <code>setval</code>, a partir do maior
+  <code>id</code> da tabela, e cadastre o cliente de novo.</p>
+<pre class="sql">insert into clientes (id, nome)
+values (4, 'Dora');
+insert into clientes (id, nome)
+values (5, 'Eva');
+
+select last_value
+from clientes_id_seq;
+
+insert into clientes (nome)
+values ('Fábio');
+
+insert into clientes (nome)
+values ('Fábio');
+
+select count(*) from clientes;</pre>
+<pre class="out">
+INSERT 0 1
+INSERT 0 1
+last_value
+----------
+         3
+(1 row)
+ERROR:  duplicate key value violates unique constraint "clientes_pkey"
+DETAIL:  Key (id)=(4) already exists.
+ERROR:  duplicate key value violates unique constraint "clientes_pkey"
+DETAIL:  Key (id)=(5) already exists.
+count
+-----
+    5
+(1 row)
+</pre>
+<pre class="solucao">insert into clientes (id, nome)
+values (4, 'Dora');
+insert into clientes (id, nome)
+values (5, 'Eva');
+
+select last_value
+from clientes_id_seq;
+
+insert into clientes (nome)
+values ('Fábio');
+
+select setval('clientes_id_seq',
+  (select max(id) from clientes));
+
+insert into clientes (nome)
+values ('Fábio');
+
+select count(*) from clientes;</pre>
+</div>
+
+<p>Sem o ajuste, o primeiro cadastro depois da carga explode e o segundo também: o contador continua em 3,
+o banco tenta o 4, bate na chave primária. Com o <code>setval</code>, o contador vai para 5 e o próximo
+cadastro usa o 6 — a contagem termina em seis clientes, que é o que a meta confere. A linha
+<code>select setval(…)</code> devolve uma tabela de uma coluna, e é essa resposta que você procura na saída
+quando quer ter certeza de que o contador foi ajustado.</p>
+
+<p>Guarde a lição para quando for ler um dump: as linhas de <code>setval</code> no fim do arquivo não são
+lixo. São exatamente esse ajuste, escritas pelo programa para que o banco restaurado continue numerando a
+partir de onde parou. Se você mesmo carregar dados com <code>id</code> na mão — como fizemos aqui —, precisa
+fazer o mesmo ajuste à mão.</p>
+
+<h2>8. A etiqueta e o ensaio</h2>
+
+<p>Um backup sem conferência é uma esperança. A rotina que transforma esperança em certeza tem três passos,
+e nenhum deles é caro. Primeiro, <strong>etiquetar</strong>: um papel (ou um arquivo de texto) ao lado do
+dump, com a hora, as contagens de linhas de cada tabela e o tamanho do arquivo. Segundo,
+<strong>guardar</strong> cópias em dois lugares diferentes, de preferência um fora da máquina. Terceiro,
+<strong>ensaiar</strong>: restaurar num banco de teste e comparar as contagens com a etiqueta.</p>
+
+<p>O primeiro passo é o que a caixa abaixo treina. A ideia é simples: se a padaria tem 3 clientes, 4
+produtos, 4 pedidos e 6 itens, a etiqueta registra esses quatro números. Depois de qualquer restauro, a
+mesma consulta tem de devolver a mesma lista. Quatro linhas iguais às da etiqueta — ou tem algo errado.</p>
+
+<div class="trypg" data-goal="texto:itens_pedido;;valor:select count(*) from itens_pedido=6">
+  <p class="try-task">A etiqueta do backup está incompleta: falta a tabela <code>itens_pedido</code> na
+  lista de contagens. Acrescente o último trecho do <code>union all</code> e rode.</p>
+<pre class="sql">select 'clientes' as tabela,
+       count(*) as linhas
+from clientes
+union all
+select 'produtos', count(*)
+from produtos
+union all
+select 'pedidos', count(*)
+from pedidos;</pre>
+<pre class="out">
+tabela   | linhas
+---------+-------
+clientes |      3
+produtos |      4
+pedidos  |      4
+(3 rows)
+</pre>
+<pre class="solucao">select 'clientes' as tabela,
+       count(*) as linhas
+from clientes
+union all
+select 'produtos', count(*)
+from produtos
+union all
+select 'pedidos', count(*)
+from pedidos
+union all
+select 'itens_pedido', count(*)
+from itens_pedido;</pre>
+</div>
+
+<p>A lista completa tem quatro linhas, e o último número — 6 — é o que mais engana. Uma padaria pode
+restaurar clientes e produtos sem perceber que os itens de pedido ficaram de fora, porque a tela de
+cadastro continua funcionando; o buraco aparece só quando alguém abre o histórico de uma venda. Por isso a
+etiqueta lista <em>todas</em> as tabelas, e não só as grandes.</p>
+
+<p>Sobre o ensaio, uma regra que a Ana adotou: <strong>um backup só existe depois de restaurado uma
+vez</strong>. Um arquivo que nunca foi aberto pode estar truncado, pode ter sido gerado com a senha errada,
+pode estar no formato errado — e você só vai descobrir no pior dia. O ensaio é barato: crie um banco de
+teste, restaure nele, compare as quatro linhas da etiqueta, apague o banco. Faça isso uma vez por mês, e
+durma melhor nas outras noites.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">“O dump rodou e o arquivo está vazio”</p>
+<p>Quase sempre é redirecionamento: alguém rodou <code>pg_dump … &gt; arquivo.sql</code> e a mensagem de
+erro foi para o mesmo arquivo, ou o <code>-f</code> apontou para um caminho sem permissão. Confira o
+tamanho com <code>ls -l</code> e o começo com <code>head -5</code>: um dump de verdade começa com um
+comentário e um <code>SET</code>. Arquivo vazio com código de saída zero é sinal de que o comando não era o
+que você pensava.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“Restauramos e o sistema não entra”</p>
+<p>Os dados voltaram, as telas abrem, mas o login falha. Faltam as roles: o dump leva os <code>GRANT</code>
+e os donos dos objetos, não as usuárias. Num servidor novo, é preciso criar as roles antes — com
+<code>pg_dumpall --globals-only</code> ou com um <code>CREATE ROLE</code> escrito à mão — ou restaurar com
+<code>--no-owner --no-acl</code> e refazer as permissões depois.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“O backup é de ontem e o problema foi hoje”</p>
+<p>A loja apagou uma tabela às 10h, e o dump é das 3h. Restaurar o dump devolve tudo até as 3h, o que
+significa perder sete horas de vendas. É a hora de lembrar que existem dois tipos de proteção: o retrato
+diário, que é simples e portátil, e o arquivamento do WAL, que permite voltar a um instante específico. A
+aula de point-in-time mostra o segundo; este aqui é o primeiro.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>pg_dump</code> produz?</p>
+<label><input type="radio" name="q1"> uma cópia dos arquivos do disco do servidor</label>
+<label><input type="radio" name="q1"> um arquivo com os comandos que recriam o banco</label>
+<label><input type="radio" name="q1"> uma lista de usuários e permissões</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. O <code>pg_dump</code> terminou sem imprimir nada. Isso
+quer dizer que…</p>
+<label><input type="radio" name="q2"> deu certo: o silêncio é o sucesso</label>
+<label><input type="radio" name="q2"> o comando não rodou</label>
+<label><input type="radio" name="q2"> o arquivo ficou vazio</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">3. As linhas de <code>setval</code> no fim do arquivo
+servem para…</p>
+<label><input type="radio" name="q3"> apagar os dados antigos antes do restauro</label>
+<label><input type="radio" name="q3"> compactar o arquivo no final do dump</label>
+<label><input type="radio" name="q3"> ajustar o contador das colunas <code>serial</code> ao maior id</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<p>A Ana quer o backup diário no formato comprimido, que permite restaurar uma tabela só. Complete a opção
+que escolhe esse formato:</p>
+<div class="ex-code">pg_dump -h localhost -U ana -d loja \
+  <input data-answer="-Fc" placeholder="..."> \
+  -f /home/ana/backups/loja-2026-11-27.dump</div>
+<p class="ex-dica">Dica: são duas letras, começando com hífen, e a segunda é a inicial de “custom”. Sem
+ela, o arquivo sai como texto SQL puro.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Backup lógico é uma receita, não uma foto do disco: o <code>pg_dump</code> lê o catálogo e escreve os
+comandos que recriam tabelas, dados, regras, índices e sequências. Ele faz isso dentro de uma transação, o
+que garante um retrato de um instante só, mesmo com a loja vendendo — e é por isso que um arquivo assim
+nunca tem um pedido sem itens. O sucesso é silencioso: confira o tamanho do arquivo, o código de saída e o
+começo do conteúdo.</p>
+
+<p>O formato <code>-Fc</code> é o do dia a dia: comprimido e restaurável por partes; <code>-Fp</code> serve
+para ler; e as opções <code>-s</code>, <code>-a</code>, <code>-t</code> e <code>-n</code> recortam o dump
+por esquema, dados, tabela ou schema. O que fica de fora é tão importante quanto o que entra: roles, outros
+bancos, configurações e arquivos do sistema não viajam no dump. O contador das colunas
+<code>serial</code> é ajustado pelas linhas de <code>setval</code>, e esse ajuste é o que impede o erro de
+chave duplicada depois de carregar dados com <code>id</code> fixo. Por último: etiqueta com as quatro
+contagens e ensaio de restauração — um backup só existe depois de restaurado uma vez.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

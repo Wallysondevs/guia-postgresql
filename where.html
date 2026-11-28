@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WHERE | Guia PostgreSQL</title>
+<meta name="description" content="O WHERE é a peneira da consulta: comparação de texto e de número, aspas simples, tipos, ordem de avaliação e o que o filtro nunca pega — NULL.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">WHERE</span></h1>
+<p class="intro">Um freguês pergunta à Ana quanto custa o pão e ela devolve a lista inteira: quatro produtos, duas
+categorias, o estoque junto. Falta a peneira. Nesta aula ela conhece o <code>WHERE</code>, o pedaço da consulta que
+decide <em>quais linhas continuam</em> — e descobre que maiúscula e minúscula não são a mesma coisa, que número não
+se compara com texto e que o banco avalia o filtro antes de escolher as colunas. No fim, encara o caso que engana
+todo mundo: o valor <code>NULL</code>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Onde o <code>WHERE</code> fica na frase e o que ele faz linha por linha.</li>
+  <li>Os operadores de comparação: <code>=</code>, <code>&lt;&gt;</code>, <code>&lt;</code>, <code>&gt;</code>,
+  <code>&lt;=</code>, <code>&gt;=</code>.</li>
+  <li>Por que texto vai entre aspas simples e número não.</li>
+  <li>Por que <code>'Padaria'</code> não encontra <code>'padaria'</code>, e o que fazer.</li>
+  <li>A diferença entre escolher coluna e filtrar linha.</li>
+  <li>A ordem em que o banco avalia a consulta — e por que apelido não funciona no filtro.</li>
+  <li>Por que <code>= null</code> nunca devolve nada.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a peneira que falta</h2>
+
+<p>A Ana quer responder três perguntas simples no balcão: <em>quais produtos são da padaria?</em>, <em>quais custam
+menos de dez reais?</em> e <em>quais estão acabando?</em>. Hoje ela responde do jeito caro: roda
+<code>select nome, preco, estoque from produtos;</code> e lê a tabela inteira com o dedo na tela, procurando as
+linhas que interessam. Com quatro produtos, funciona. Com quatro mil, não.</p>
+
+<p>O <code>WHERE</code> é a peneira que faz esse trabalho dentro do banco. Você diz a condição, ele testa linha por
+linha e devolve só as que passam. A peneira não muda as colunas — isso é a lista de pedidos da aula anterior —, não
+muda a ordem e não muda os valores: ela decide <strong>quais linhas existem na resposta</strong>.</p>
+
+<p>A imagem que vale guardar é a do balcão com a bandeja de pães. A bandeja inteira é o <code>FROM</code>. A peneira
+é o <code>WHERE</code>: você não joga fora o pão que não passou, ele simplesmente não vai para o saco. E o saco é a
+resposta.</p>
+
+<h2>2. O WHERE, linha por linha</h2>
+
+<p>Toda consulta de leitura que você escreveu até agora tinha <code>select</code>, lista de colunas e
+<code>from</code>. O <code>WHERE</code> entra depois do <code>FROM</code> e traz uma <strong>condição</strong> — uma
+frase que pode ser verdadeira ou falsa para cada linha. Se for verdadeira, a linha continua; se for falsa, a linha
+sai. Não existe “mais ou menos”: em SQL não há dúvida, há verdadeiro, falso e <code>NULL</code>, que é o assunto da
+seção 7.</p>
+
+<p>A condição tem sempre a mesma forma: um lado, um operador de comparação, o outro lado. Do lado esquerdo quase
+sempre vem uma coluna; do direito, um valor que você escreve — ou outra coluna, quando quiser comparar duas. Os
+operadores são os da matemática, com duas letras gregas a menos: <code>=</code> (igual), <code>&lt;&gt;</code>
+(diferente), <code>&lt;</code> (menor), <code>&gt;</code> (maior), <code>&lt;=</code> e <code>&gt;=</code> (com
+igual). O “diferente” também aparece como <code>!=</code>, que funciona, mas o guia usa <code>&lt;&gt;</code>
+porque é o padrão do SQL.</p>
+
+<p>Uma consulta pode ter mais de uma condição, ligadas por <code>AND</code> e <code>OR</code> — e essa parte tem
+aula própria, porque a ordem em que elas se ligam muda o resultado. Por hoje, uma condição por consulta basta para
+entender o mecanismo.</p>
+
+<p>Sem <code>WHERE</code>, a consulta devolve todas as linhas da tabela — foi o que você fez até agora. Com
+<code>WHERE</code>, devolve o subconjunto que passa no teste. E o filtro não altera nada: ele não apaga, não marca,
+não esconde. Se você rodar a mesma consulta sem o <code>WHERE</code> em seguida, as quatro linhas continuam lá. Quem
+apaga é o <code>DELETE</code>, que tem aula própria; o <code>WHERE</code> só escolhe o que mostrar.</p>
+
+<p>Um detalhe de formato que ajuda a ler consulta dos outros: o <code>WHERE</code> pode ser quebrado em várias
+linhas, e o costume é uma condição por linha, com o <code>AND</code> no começo ou no fim. O banco ignora a quebra de
+linha — quem lê o código, não.</p>
+
+<dl class="anatomy">
+<dt>where</dt>
+<dd>A palavra que abre o filtro. Vem depois do <code>FROM</code> e antes do <code>ORDER BY</code>.</dd>
+<dt>condição</dt>
+<dd>A frase testada em cada linha: <code>preco &lt; 10</code>, <code>categoria = 'padaria'</code>. Verdadeira
+mantém a linha; falsa descarta.</dd>
+<dt>operador</dt>
+<dd>A comparação entre os dois lados: <code>=</code>, <code>&lt;&gt;</code>, <code>&lt;</code>, <code>&gt;</code>,
+<code>&lt;=</code>, <code>&gt;=</code>.</dd>
+<dt>literal</dt>
+<dd>O valor escrito por você: <code>'padaria'</code> (texto, entre aspas simples) ou <code>10</code> (número, sem
+aspas).</dd>
+<dt>NULL</dt>
+<dd>O “sem valor”. Não é zero nem texto vazio, e nenhuma comparação com ele dá verdadeiro — nem
+<code>=</code>.</dd>
+</dl>
+
+<h2>3. A caixa: maiúscula não é minúscula</h2>
+
+<p>A primeira surpresa de quem começa é que o banco não é tolerante com texto. Ele compara caractere por caractere:
+<code>P</code> e <code>p</code> são letras diferentes. O editor começa com a categoria escrita do jeito que aparece
+no cartaz — <code>'Padaria'</code>, com maiúscula — e a resposta vem vazia. Não é erro: é uma resposta honesta
+dizendo “nenhuma linha casou”. Rode e veja.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:Pão francês">
+  <p class="try-task">A consulta procura <code>'Padaria'</code>, com maiúscula, e a tabela guarda
+  <code>'padaria'</code>. Corrija o valor para a lista dos dois produtos de padaria aparecer.</p>
+<pre class="sql">select nome, preco from produtos
+where categoria = 'Padaria';</pre>
+<pre class="out">
+nome | preco
+-----+------
+(0 rows)
+</pre>
+<pre class="solucao">select nome, preco from produtos
+where categoria = 'padaria';</pre>
+</div>
+
+<p>A saída errada tem cabeçalho, tem a linha de traços e tem <code>(0 rows)</code> no rodapé. Esse rodapé é a
+informação mais importante da tela: zero linhas não é falha, é resultado. Quando uma consulta “não traz nada”, a
+primeira pergunta é sempre essa — a condição casou com alguma linha? Se a resposta é zero, o problema está no valor
+comparado, não na tabela.</p>
+
+<p>E como descobrir o valor exato que está guardado? Pedindo a coluna sem filtro e olhando as linhas, ou conferindo
+com quem cadastrou. O <code>\d produtos</code> mostra o tipo e as constraints, não o conteúdo — ele responde “a
+coluna é texto e não aceita nulo”, não “a coluna guarda <code>padaria</code> em minúsculas”. Essa diferença entre
+estrutura e dado é a razão de tanta investigação começar no lugar errado.</p>
+
+<h2>4. Comparando texto e número</h2>
+
+<p>Texto vai entre <strong>aspas simples</strong>: <code>'padaria'</code>, <code>'São Paulo'</code>,
+<code>'aberto'</code>. Não é a mesma aspa do apelido da aula passada — aquela era dupla, e marcava nome de objeto.
+Aqui a aspa simples marca um valor. Se você esquecer as aspas, o banco tenta ler <code>padaria</code> como nome de
+coluna e responde <code>column "padaria" does not exist</code>.</p>
+
+<p>Comparar texto com texto exige o valor exato, espaços incluídos. <code>where nome = 'Pão francês'</code> acha;
+<code>where nome = 'Pão  francês'</code>, com dois espaços no meio, não acha nada. E <code>where categoria =
+'padaria '</code>, com um espaço sobrando antes da aspa de fechar, também não: o espaço faz parte do valor. É por
+isso que, em código de verdade, o valor de texto nunca é digitado à mão no meio da consulta — ele vem de um
+parâmetro.</p>
+
+<p>Número vai <strong>sem aspas</strong>: <code>10</code>, <code>0.90</code>, <code>18.50</code>. O ponto é o
+separador decimal, não a vírgula — o banco fala inglês nos números. Escrever <code>where preco &lt; '10,00'</code>
+produz <code>ERROR: invalid input syntax for type numeric: "10,00"</code>, porque a vírgula não é separador decimal
+em SQL. E o tipo importa: a coluna <code>preco</code> é <code>numeric</code>, o <code>estoque</code> é inteiro, a
+<code>categoria</code> é texto. Comparar número com texto não é proibido, mas é uma péssima ideia: o banco tenta
+converter um dos lados e, quando não consegue, para com um erro de tipo — o da próxima caixa.</p>
+
+<p>Um último par: <code>&lt;&gt;</code> e <code>!=</code> fazem a mesma coisa. Escolha um e mantenha no projeto; o
+guia usa <code>&lt;&gt;</code> porque é a forma que o SQL define e a que você vai encontrar na documentação e nos
+livros.</p>
+
+<p>Se você precisa comparar texto ignorando maiúsculas, existem dois caminhos. O primeiro é baixar os dois lados para
+minúsculas com <code>lower()</code>: <code>where lower(categoria) = 'padaria'</code>. O segundo é usar
+<code>ILIKE</code>, que é o “igual” de texto sem diferenciar caixa — e que também aceita curinga, por isso tem aula
+própria mais adiante. A transcrição abaixo é de um servidor de verdade:</p>
+
+<pre class="term">loja=# select nome from produtos where categoria = 'Padaria';
+ nome
+------
+(0 rows)
+
+loja=# select nome from produtos where categoria ilike 'Padaria';
+    nome
+------------
+ Pão francês
+ Bolo de fubá
+(2 rows)</pre>
+
+<p>Repare no formato da primeira resposta: o cabeçalho aparece, a linha de traços aparece e nada entre eles. É assim
+que o <code>psql</code> diz “consultei, não achei”. Muita gente confunde isso com erro e sai mexendo na tabela — que
+é o pior lugar para mexer quando o problema é a condição.</p>
+
+<h2>5. A caixa: o número entre aspas</h2>
+
+<p>Agora o outro lado da moeda. A Ana quer os produtos que custam menos de dez reais e escreveu o número entre aspas,
+como se fosse texto. O banco tenta converter <code>'dez'</code> em número para comparar com a coluna
+<code>preco</code> e não consegue: a palavra “dez” não é um número. Rode para ver a mensagem — ela é específica e
+aponta o lugar.</p>
+
+<div class="trypg" data-goal="texto:(3 rows);;texto:Suco de laranja">
+  <p class="try-task">A comparação está com um texto onde deveria haver número. Conserte o valor e rode: a lista dos
+  produtos abaixo de dez reais tem de aparecer com três linhas.</p>
+<pre class="sql">select nome, preco from produtos
+where preco &lt; 'dez';</pre>
+<pre class="out">
+ERROR:  invalid input syntax for type numeric: "dez"
+LINE 2: where preco &lt; 'dez'
+                      ^
+</pre>
+<pre class="solucao">select nome, preco from produtos
+where preco &lt; 10;</pre>
+</div>
+
+<p>A mensagem é <code>ERROR: invalid input syntax for type numeric: "dez"</code> — “entrada inválida para o tipo
+numeric”. O tipo do lado esquerdo manda: a coluna é <code>numeric</code>, então o valor da direita tem de ser um
+número válido. <code>'10'</code> entre aspas funcionaria, porque o texto “10” pode ser convertido em número; mas
+<code>'dez'</code> não. A regra prática é não depender dessa conversão: número sem aspas, texto com aspas. Assim
+você nunca fica na dúvida de quem está convertendo o quê.</p>
+
+<p>Vale notar o que a lista mostra: três linhas — pão, café e suco —, e o bolo de fubá, que custa 18.50, fica de
+fora. O filtro é <code>preco &lt; 10</code>, estrito: um produto de exatamente 10.00 <em>não</em> entraria. Para
+incluir o limite, <code>preco &lt;= 10</code>. Essa diferença de um caractere já causou muita discussão de
+fechamento de mês.</p>
+
+<h2>6. Filtrar linha não é escolher coluna</h2>
+
+<p>As duas coisas parecem iguais no começo e são bem diferentes. A <strong>lista de colunas</strong> decide o que
+aparece em cada linha — o formato da tabela. O <strong>WHERE</strong> decide quais linhas aparecem. Uma consulta que
+pede só <code>nome</code> continua trazendo quatro linhas; uma consulta com <code>where categoria = 'padaria'</code>
+traz duas linhas, mesmo que peça todas as colunas. Quem quer as duas coisas usa as duas:</p>
+
+<p><code>select nome, preco from produtos where categoria = 'padaria';</code> — duas colunas, duas linhas. É a
+consulta mais comum do mundo, e ela mostra a ordem em que o banco trabalha. Primeiro ele escolhe a tabela
+(<code>FROM</code>), depois peneira as linhas (<code>WHERE</code>), depois monta as colunas da resposta
+(<code>SELECT</code>) e só então ordena, se você pediu ordem. Essa ordem explica um erro que confunde muita
+gente.</p>
+
+<p>Um jeito de ver a fronteira na prática: rode <code>select nome from produtos;</code> e depois
+<code>select nome from produtos where categoria = 'bebidas';</code>. São duas linhas em vez de quatro, com a mesma
+coluna. A lista de colunas não mudou; o número de linhas mudou. Quem filtra quer menos linhas; quem escolhe coluna
+quer menos colunas. Confundir os dois é escrever <code>where</code> achando que está economizando tráfego de
+rede.</p>
+
+<p>O apelido que você cria na lista de colunas <em>não existe</em> para o <code>WHERE</code>, porque o filtro roda
+antes. A caixa mostra a mensagem exata. Leia com calma: o banco não está dizendo que o apelido está errado, está
+dizendo que ele ainda não foi criado.</p>
+
+<div class="trypg" data-goal="texto:(1 row);;texto:Bolo de fubá">
+  <p class="try-task">O filtro usa o apelido <code>preco_com_desconto</code>, que só é criado depois. Troque o
+  filtro pela coluna de verdade e rode: a resposta tem de trazer uma linha, o bolo.</p>
+<pre class="sql">select nome,
+       preco as preco_com_desconto
+from produtos
+where preco_com_desconto &gt; 10;</pre>
+<pre class="out">
+ERROR:  column "preco_com_desconto" does not exist
+LINE 4: where preco_com_desconto &gt; 10
+              ^
+</pre>
+<pre class="solucao">select nome,
+       preco as preco_com_desconto
+from produtos
+where preco &gt; 10;</pre>
+</div>
+
+<p>A mensagem é <code>ERROR: column "preco_com_desconto" does not exist</code>. A tentação é achar que o banco está
+errado, já que o nome está ali na linha de cima. Mas a ordem de avaliação é <code>FROM</code> → <code>WHERE</code>
+→ <code>SELECT</code>: quando o filtro roda, o apelido ainda não existe. Se você precisa mesmo filtrar por uma
+conta, repita a conta no filtro (<code>where preco * 0.9 &gt; 10</code>) ou use uma subconsulta, que é assunto de
+outro nível.</p>
+
+<h2>7. O que o filtro nunca pega: NULL</h2>
+
+<p><code>NULL</code> é o “sem valor” do banco: não é zero, não é texto vazio, é a ausência de informação — a cidade
+de um cliente que não quis informar, a data de entrega de um pedido que ainda não saiu. E ele tem uma regra que
+pega todo mundo: <strong>comparar qualquer coisa com <code>NULL</code> não dá verdadeiro nem falso, dá
+<code>NULL</code></strong>. Como o <code>WHERE</code> só deixa passar o que é verdadeiro, a linha com
+<code>NULL</code> fica de fora. Sempre.</p>
+
+<p>É por isso que <code>where cidade = null</code> devolve zero linhas, e <code>where cidade &lt;&gt; 'São Paulo'</code>
+também deixa de fora o cliente sem cidade. Para achar o vazio existe um operador próprio: <code>is null</code> — e
+o contrário, <code>is not null</code>. A aula de <code>NULL</code> volta nisso com calma; por hoje, guarde a frase:
+com <code>NULL</code>, igualdade não funciona.</p>
+
+<p>E não adianta tentar pela negativa: <code>where not (cidade = 'São Paulo')</code> também deixa o cliente sem
+cidade de fora, porque <code>not NULL</code> continua sendo <code>NULL</code>. O filtro não é teimoso, é literal —
+ele só aceita <code>true</code>, e <code>NULL</code> não é <code>true</code>. Você pode ver isso em duas linhas no
+painel: <code>select null = null;</code> devolve uma linha com a célula vazia (o resultado é <code>NULL</code>), e
+<code>select null is null;</code> devolve <code>t</code>. É o único operador que “vê” o vazio.</p>
+
+<p>Falta uma pergunta prática: filtrar custa caro? Depende de quantas linhas o banco precisa olhar. O
+<code>EXPLAIN ANALYZE</code> mostra exatamente isso, inclusive quantas linhas foram descartadas pelo filtro. A
+transcrição abaixo é de um servidor real, com uma tabela de duzentas mil linhas:</p>
+
+<pre class="term">loja=# explain analyze select n from numeros where n % 2 = 0;
+                                                   QUERY PLAN
+----------------------------------------------------------------------------------------------------------------
+ Seq Scan on numeros  (cost=0.00..3462.00 rows=100000 width=4) (actual time=0.014..198.441 rows=100000.00 loops=1)
+   Filter: ((n % 2) = 0)
+   Rows Removed by Filter: 100000
+ Planning Time: 0.315 ms
+ Execution Time: 212.876 ms</pre>
+
+<p><code>Seq Scan</code> quer dizer “varreu a tabela inteira, linha por linha”, e é o que acontece quando não há
+índice que ajude. <code>Rows Removed by Filter</code> é o número de linhas que o filtro descartou: aqui, cem mil.
+Ou seja, o banco leu duzentas mil para devolver cem mil. Em tabela pequena isso é instantâneo; em tabela grande, é
+a diferença entre uma consulta rápida e um relatório que ninguém espera. Índice é assunto do Nível 2 — por hoje
+basta saber que o filtro sempre olha as linhas, uma a uma, e que o custo cresce com o tamanho da tabela.</p>
+
+<h2>8. As duas tabelas de referência</h2>
+
+<p>A primeira tabela lista os operadores com um exemplo de cada. A segunda reúne os erros e surpresas que aparecem
+na primeira semana de <code>WHERE</code>, com a mensagem e o conserto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Operadores de comparação no WHERE</caption>
+<thead><tr><th>Operador</th><th>Lê-se</th><th>Exemplo</th><th>Devolve</th></tr></thead>
+<tbody>
+<tr><td><code>=</code></td><td>igual a</td><td><code>categoria = 'padaria'</code></td><td>2 linhas</td></tr>
+<tr><td><code>&lt;&gt;</code></td><td>diferente de</td><td><code>categoria &lt;&gt; 'padaria'</code></td><td>2
+linhas</td></tr>
+<tr><td><code>&lt;</code></td><td>menor que</td><td><code>preco &lt; 10</code></td><td>3 linhas</td></tr>
+<tr><td><code>&lt;=</code></td><td>menor ou igual</td><td><code>preco &lt;= 9.90</code></td><td>3 linhas</td></tr>
+<tr><td><code>&gt;</code></td><td>maior que</td><td><code>preco &gt; 10</code></td><td>1 linha</td></tr>
+<tr><td><code>&gt;=</code></td><td>maior ou igual</td><td><code>estoque &gt;= 80</code></td><td>2 linhas</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros e surpresas com o WHERE</caption>
+<thead><tr><th>O que aconteceu</th><th>Por quê</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td>a resposta veio com <code>(0 rows)</code></td><td>nenhuma linha casou com a condição</td><td>confira
+maiúsculas, acentos e o valor comparado</td></tr>
+<tr><td><code>column "padaria" does not exist</code></td><td>texto sem aspas simples</td><td>escreva
+<code>'padaria'</code></td></tr>
+<tr><td><code>invalid input syntax for type numeric</code></td><td>texto onde o tipo pede número</td><td>tire as
+aspas do número</td></tr>
+<tr><td><code>column "preco_com_desconto" does not exist</code></td><td>apelido usado no filtro, que roda
+antes</td><td>use a coluna de verdade no <code>WHERE</code></td></tr>
+<tr><td>o cliente sem cidade não aparece em <code>&lt;&gt; 'São Paulo'</code></td><td>comparação com
+<code>NULL</code> não é verdadeira</td><td>use <code>is null</code> / <code>is not null</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que veio vazio</p>
+<p>A Ana pediu “os pedidos de novembro” e a consulta devolveu zero linhas, mesmo com quatro pedidos no banco. O
+filtro era <code>where feito_em = '2026-11'</code>: uma data não é igual a um mês. Comparar data com mês exige
+intervalo (<code>&gt;=</code> e <code>&lt;</code>) ou a função de data certa — assunto de outra aula. O zero não era
+banco vazio: era condição impossível.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O acento que ninguém viu</p>
+<p>Uma consulta procurava <code>where cidade = 'Sao Paulo'</code>, sem til, e voltava vazia. O banco guardava
+<code>'São Paulo'</code>. Texto em SQL é comparado caractere por caractere, acento incluído — não há “quase igual”.
+O conserto é escrever o valor como ele está no banco, ou usar funções de normalização, que ficam para o nível de
+funções de texto.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O filtro que rodava antes do apelido</p>
+<p>Um relatório tentava <code>where total_com_desconto &gt; 100</code> usando um apelido criado no
+<code>SELECT</code> e recebia <code>column ... does not exist</code>. A equipe perdeu uma tarde achando que era
+permissão. Era ordem de avaliação: o <code>WHERE</code> roda antes de a lista de colunas existir. Repetir a conta no
+filtro resolveu.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que o <code>WHERE</code> decide?</p>
+<label><input type="radio" name="q1"> quais colunas aparecem na resposta</label>
+<label><input type="radio" name="q1"> em que ordem as linhas saem</label>
+<label><input type="radio" name="q1"> quais linhas continuam na resposta</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Por que <code>where categoria = 'Padaria'</code> devolve zero
+linhas?</p>
+<label><input type="radio" name="q2"> porque o banco compara caractere por caractere e <code>P</code> não é
+<code>p</code></label>
+<label><input type="radio" name="q2"> porque a coluna categoria está vazia</label>
+<label><input type="radio" name="q2"> porque texto sempre precisa de <code>LIKE</code></label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Como achar as linhas em que a coluna <code>cidade</code> está sem
+valor?</p>
+<label><input type="radio" name="q3"> <code>where cidade = null</code></label>
+<label><input type="radio" name="q3"> <code>where cidade is null</code></label>
+<label><input type="radio" name="q3"> <code>where cidade = ''</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco from produtos
+ where categoria = <input data-answer="'padaria'"> and preco &lt; <input data-answer="10">
+ order by preco;</div>
+<p class="ex-dica">Dica: o texto vai entre aspas simples; o número vai sem aspas. As duas condições são ligadas por
+<code>AND</code> — as duas precisam ser verdadeiras.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O <code>WHERE</code> é a peneira: testa uma condição em cada linha e deixa passar só as verdadeiras. Ele vem
+depois do <code>FROM</code> e antes do <code>ORDER BY</code>, e a condição tem sempre a forma “um lado, um operador,
+o outro lado”. Texto entre aspas simples, número sem aspas, e o tipo da coluna manda na comparação — foi o que a
+mensagem <code>invalid input syntax for type numeric</code> mostrou.</p>
+
+<p>Filtrar linha não é escolher coluna: a lista de pedidos decide o formato, o filtro decide o conteúdo. E a ordem de
+avaliação é <code>FROM</code> → <code>WHERE</code> → <code>SELECT</code>, motivo pelo qual apelido não funciona no
+filtro. Zero linhas é resposta, não falha — e a primeira coisa a conferir é o valor comparado: maiúscula, acento,
+aspas, tipo.</p>
+
+<p>Por último, <code>NULL</code>: nenhuma comparação com ele dá verdadeiro, então <code>= null</code> nunca acha
+nada; o caminho é <code>is null</code>. Na próxima aula a Ana combina condições com <code>AND</code>,
+<code>OR</code> e <code>NOT</code> — e descobre por que a falta de um parêntese muda a resposta.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

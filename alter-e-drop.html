@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ALTER e DROP | Guia PostgreSQL</title>
+<meta name="description" content="ALTER e DROP no PostgreSQL: acrescentar e remover colunas, trocar tipo, renomear, criar constraints sem travar a tabela e apagar sem perder o que não devia.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>ALTER e <span class="hl">DROP</span></h1>
+<p class="intro">Três meses depois de criar as tabelas da padaria, a Ana descobriu que esquema não é
+estátua. O cliente agora precisa de um campo “ativo”; o preço tem de caber acima de um milhão; a tabela de
+testes que ninguém usava mais continua lá, ocupando espaço e confundindo quem abre o banco. Nenhuma dessas
+necessidades se resolve com <code>insert</code> ou <code>update</code>: elas mexem na forma. E mexer na forma
+de uma tabela que já tem dados é a operação mais delicada do dia a dia — é onde se ganha tempo e onde se perde
+um backup inteiro por uma palavra a mais no comando.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>As operações do <code>alter table</code>: acrescentar, remover, renomear e trocar tipo.</li>
+  <li>Por que acrescentar uma coluna <code>not null</code> numa tabela com linhas é recusado.</li>
+  <li>O que a troca de tipo faz com os dados e quando o banco reclama de estouro.</li>
+  <li>O que muda e o que <em>não</em> muda quando você renomeia tabela e coluna.</li>
+  <li>Como acrescentar uma regra pesada sem deixar a tabela travada para todo mundo.</li>
+  <li>A diferença entre <code>delete</code>, <code>truncate</code>, <code>drop table</code> e o famoso <code>cascade</code>.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a tabela que mudou de ideia</h2>
+
+<p>Na aula passada a tabela nasceu pronta. Na vida real ela nasce quase pronta e muda de ideia — e quem paga
+a conta é <code>alter table</code>. O comando tem uma gramática própria, que assusta na primeira leitura
+porque a palavra “alter” aparece duas vezes seguidas: <code>alter table produtos alter column preco type
+numeric(10,2)</code>. A primeira dupla diz em qual tabela você está mexendo; a segunda diz o que fazer com uma
+coluna específica.</p>
+
+<p>Existem três famílias de operação. As <em>estruturais</em> acrescentam e removem colunas
+(<code>add column</code>, <code>drop column</code>). As de <em>atributo</em> mudam o que já existe: tipo,
+valor padrão, obrigatoriedade (<code>alter column ... type</code>, <code>set default</code>,
+<code>set not null</code>). E as de <em>nome</em> trocam nomes de tabela e de coluna
+(<code>rename to</code>). Há ainda as de <em>regra</em>, que criam e removem constraints
+(<code>add constraint</code>, <code>drop constraint</code>). Todas cabem numa frase: você está reescrevendo
+o molde, com os dados já dentro dele.</p>
+
+<p>É essa última parte que exige cuidado. Uma mudança de molde pode ser instantânea (renomear), pode varrer a
+tabela inteira (trocar tipo, acrescentar <code>not null</code>) e pode ser recusada justamente porque os dados
+existentes não obedecem à regra nova. E o <code>drop</code>, parente perigoso do <code>alter</code>, não muda
+nada: apaga. A regra de ouro desta aula é simples e vale mais que qualquer sintaxe: <em>antes de um comando
+que reescreve ou apaga, olhe o que existe dentro da tabela</em>.</p>
+
+<h2>2. A anatomia do ALTER TABLE</h2>
+
+<p>O esqueleto é sempre o mesmo: <code>alter table nome_da_tabela</code> seguido de <em>uma</em> ação. Se
+quiser três mudanças, três comandos — ou várias ações separadas por vírgula dentro de um único
+<code>alter table</code>, o que é uma única transação e um único acesso à tabela. Entender cada pedaço é o que
+separa quem conserta de quem derruba.</p>
+
+<dl class="anatomy">
+<dt>alter table nome</dt>
+<dd>Abre o comando e escolhe a tabela. Se o nome não existir, a resposta é <code>relation "..." does not exist</code>.</dd>
+<dt>add column</dt>
+<dd>Acrescenta uma coluna. Nas linhas que já existiam, o valor será o <code>default</code> ou <code>NULL</code>.</dd>
+<dt>drop column</dt>
+<dd>Remove a coluna e os dados dela. O espaço em disco não volta na hora; a tabela continua do mesmo tamanho por um tempo.</dd>
+<dt>alter column ... type</dt>
+<dd>Troca o tipo, convertendo cada valor existente. Pode reescrever a tabela inteira e falhar no meio se algum valor não couber.</dd>
+<dt>set default / drop default</dt>
+<dd>Define ou remove o valor padrão da coluna, sem tocar nas linhas já gravadas.</dd>
+<dt>set not null / drop not null</dt>
+<dd>Liga ou desliga a obrigatoriedade. Ligar exige que nenhuma linha atual tenha nulo.</dd>
+<dt>rename to</dt>
+<dd>Renomeia a tabela. É mudança só de catálogo: instantânea, mesmo com milhões de linhas.</dd>
+<dt>rename column ... to</dt>
+<dd>Renomeia a coluna. Instantânea também, mas quebra aplicação, view e relatório que usem o nome antigo.</dd>
+<dt>add constraint</dt>
+<dd>Cria uma regra nova numa tabela que já tem dados. Pode ser recusada se as linhas atuais não obedecerem.</dd>
+<dt>drop constraint</dt>
+<dd>Remove a regra pelo nome. É a razão de valer a pena nomear constraints ao criá-las.</dd>
+<dt>using</dt>
+<dd>Expressão de conversão usada na troca de tipo quando a automática não serve: <code>using preco::numeric(10,2)</code>.</dd>
+</dl>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As operações do ALTER TABLE e o custo de cada uma</caption>
+<thead><tr><th>Operação</th><th>O que faz</th><th>Custo ou risco</th></tr></thead>
+<tbody>
+<tr><td><code>add column ... text</code></td><td>acrescenta coluna opcional</td><td>instantâneo: só mexe no
+catálogo</td></tr>
+<tr><td><code>add column ... default 0</code></td><td>acrescenta coluna com padrão constante</td><td>instantâneo
+no PostgreSQL moderno; o padrão fica guardado, não reescrito</td></tr>
+<tr><td><code>add column ... default now()</code></td><td>acrescenta coluna com padrão calculado</td><td>reescreve a
+tabela: cada linha recebe um valor</td></tr>
+<tr><td><code>alter column ... type</code></td><td>converte os valores para o tipo novo</td><td>reescreve e trava a
+tabela durante a conversão</td></tr>
+<tr><td><code>set not null</code></td><td>passa a exigir valor na coluna</td><td>varre a tabela para conferir; falha
+se houver nulo</td></tr>
+<tr><td><code>add constraint ... not valid</code></td><td>cria a regra sem conferir as linhas antigas</td><td>rápido;
+as linhas novas já são checadas</td></tr>
+<tr><td><code>validate constraint</code></td><td>confere as linhas antigas depois</td><td>lê a tabela, mas com
+trava mais leve</td></tr>
+<tr><td><code>rename to</code></td><td>troca o nome da tabela ou da coluna</td><td>instantâneo; quebra quem usa o
+nome antigo</td></tr>
+<tr><td><code>drop column</code></td><td>remove a coluna</td><td>irreversível; não devolve espaço na hora</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>3. Acrescentar coluna numa tabela que já tem linhas</h2>
+
+<p>O primeiro pedido da Ana foi o mais banal e o mais instrutivo: acrescentar <code>disponivel boolean not
+null</code> à tabela de produtos. O comando parece razoável — ela quer que todo produto tenha um “sim” ou
+“não”. O banco recusou com <code>column "disponivel" of relation "produtos" contains null values</code>. A
+tradução: as quatro linhas que já existem não têm valor para a coluna nova, e a coluna que ela pediu não aceita
+ausência. O PostgreSQL não inventa um valor para você — ele para.</p>
+
+<p>Há dois caminhos, e a escolha entre eles é a diferença entre um segundo e um minuto de trava. O caminho
+curto é declarar o <code>default</code> junto: <code>add column disponivel boolean not null default true</code>.
+As linhas antigas recebem <code>true</code> e o comando passa. Com um padrão constante, o PostgreSQL moderno
+nem reescreve a tabela: ele guarda o padrão no catálogo e devolve o valor na leitura. O caminho longo é em três
+passos — acrescentar a coluna opcional, <code>update</code> para preencher o que faz sentido linha por linha, e
+<code>set not null</code> no fim. É o que se faz quando não existe um valor único que sirva para todo mundo.</p>
+
+<div class="trypg" data-goal="existe:coluna:produtos.disponivel;;valor:select count(*) from produtos where disponivel is null=0">
+  <p class="try-task">O comando falha porque os quatro produtos já cadastrados ficariam sem valor. Dê um padrão
+  à coluna nova — todos os produtos entram como disponíveis — e rode de novo. O Verificar cobra a coluna e
+  nenhum valor nulo nela.</p>
+<pre class="sql">alter table produtos
+  add column disponivel boolean
+  not null;</pre>
+<pre class="out">
+ERROR:  column "disponivel" of relation "produtos" contains null values
+</pre>
+<pre class="solucao">alter table produtos
+  add column disponivel boolean
+  not null default true;
+
+select count(*) as ativos
+from produtos
+where disponivel;</pre>
+</div>
+
+<p>Depois da correção, a coluna existe, tem <code>default true</code> e nenhuma linha ficou nula. Repare que o
+<code>select</code> no fim não é enfeite: toda mudança de esquema merece uma conferência logo depois. Um
+<code>select count(*)</code>, um <code>select * limit 3</code>, e você sabe se o molde novo ficou como
+imaginou — antes que a aplicação descubra por você.</p>
+
+<h2>4. Trocar o tipo: o estouro e o USING</h2>
+
+<p>O segundo pedido veio do contador: o preço estava em <code>numeric(8,2)</code>, que aguenta até
+<code>999999.99</code>, e a padaria começou a vender para empresas com pedidos acima disso. Trocar para
+<code>numeric(10,2)</code> é a correção certa. Mas a Ana tentou primeiro <code>numeric(3,2)</code> — três
+dígitos no total, dois depois da vírgula, ou seja, até <code>9.99</code> — e o banco respondeu
+<code>numeric field overflow</code> com um <code>DETAIL</code> explicando a conta: o campo precisa caber num
+valor menor que <code>10^1</code>.</p>
+
+<p>Esse erro é a prova de que <code>alter column ... type</code> não é uma etiqueta nova colada em cima da
+antiga: o banco converte cada valor existente e recusa se algum não couber. E a recusa é total — a tabela fica
+como estava, com o tipo antigo, porque o comando é uma transação. É um alívio saber disso no meio do susto.
+Quando a conversão automática não existe ou não serve, você escreve a conversão à mão com
+<code>using</code>: <code>alter table produtos alter column preco type numeric(10,2) using preco::numeric(10,2)</code>.</p>
+
+<div class="trypg" data-goal="valor:select numeric_precision from information_schema.columns where table_name = 'produtos' and column_name = 'preco'=10">
+  <p class="try-task">A precisão pedida é pequena demais e o preço de <code>18.50</code> não cabe. Aumente para
+  <code>numeric(10,2)</code> e rode de novo: o Verificar consulta a precisão da coluna no catálogo do
+  banco.</p>
+<pre class="sql">alter table produtos
+  alter column preco
+  type numeric(3,2);</pre>
+<pre class="out">
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 3, scale 2 must round to an absolute value less than 10^1.
+</pre>
+<pre class="solucao">alter table produtos
+  alter column preco
+  type numeric(10,2);</pre>
+</div>
+
+<p>Uma ressalva de operação: essa troca de tipo reescreve a tabela inteira e mantém uma trava exclusiva
+enquanto isso. Com quatro linhas, ninguém percebe; com quatro milhões, o sistema para. Em produção, o caminho
+costuma ser acrescentar uma coluna nova com o tipo certo, copiar os valores em lotes, apontar a aplicação para
+ela e só então remover a antiga. É mais trabalhoso e é o que evita manutenção de madrugada.</p>
+
+<h2>5. Renomear: o que muda e o que fica para trás</h2>
+
+<p>Renomear é a operação mais barata do PostgreSQL e a que mais quebra aplicação. <code>alter table produtos
+rename to produto</code> muda o nome no catálogo em milissegundos, com qualquer volume de dados. O que
+<em>não</em> muda são os nomes que nasceram junto com a tabela: o índice e a constraint de chave primária
+continuam se chamando <code>produtos_pkey</code>, a verificação de preço continua
+<code>produtos_preco_check</code>. Nome de constraint não acompanha renomeação — e isso confunde muita gente
+que procura por <code>produto_pkey</code> e não acha.</p>
+
+<p>Renomear coluna tem a mesma natureza instantânea e o mesmo efeito colateral. <code>alter table produto
+rename column preco to preco_venda</code> funciona na hora, e o PostgreSQL é gentil o suficiente para reescrever
+a expressão das constraints que citavam a coluna antiga: a checagem passa a valer para
+<code>preco_venda</code>, mas continua com o nome velho. Já aplicação, view, relatório e script de integração
+que escreviam <code>preco</code> param de funcionar no instante seguinte, com
+<code>column "preco" does not exist</code>.</p>
+
+<pre class="term">loja=# \d produto
+                                        Table "public.produto"
+   Column    |     Type      | Collation | Nullable |           Default
+-------------+---------------+-----------+----------+------------------------------
+ id          | integer       |           | not null | nextval('produtos_id_seq'::regclass)
+ nome        | text          |           | not null |
+ categoria   | text          |           | not null |
+ preco_venda | numeric(10,2) |           | not null |
+ estoque     | integer       |           | not null | 0
+ disponivel  | boolean       |           | not null | true
+Indexes:
+    "produtos_pkey" PRIMARY KEY, btree (id)
+Check constraints:
+    "produtos_preco_check" CHECK (preco_venda > 0::numeric)</pre>
+
+<p>Transcrição de um <code>psql</code> real depois das três mudanças. Note as três provas na mesma tela: o
+nome da tabela é <code>produto</code>, a coluna virou <code>preco_venda</code>, a precisão agora é
+<code>numeric(10,2)</code> — e, no rodapé, os nomes antigos <code>produtos_pkey</code> e
+<code>produtos_preco_check</code> continuam lá, com a expressão já atualizada. Se você quiser que os nomes
+acompanhem, é preciso renomear cada um com <code>alter table ... rename constraint</code> e
+<code>alter index ... rename to</code>, um por um.</p>
+
+<h2>6. DROP TABLE: o que ele leva junto</h2>
+
+<p><code>drop table</code> não é um “apagar as linhas mais rápido”. Ele remove a tabela do catálogo, leva os
+dados, os índices, as constraints da própria tabela e as constraints de <em>outras</em> tabelas que apontavam
+para ela. Por isso a primeira tentativa costuma ser recusada. Apagar a tabela de produtos dá
+<code>cannot drop table produtos because other objects depend on it</code>, com o
+<code>DETAIL</code> dizendo qual objeto depende: a chave estrangeira
+<code>itens_pedido_produto_id_fkey</code>, na tabela de itens de pedido.</p>
+
+<p>A saída rápida é <code>cascade</code>, e é aqui que mora o acidente. <code>drop table produtos
+cascade</code> não apaga a tabela de itens: apaga a <em>constraint</em> que ligava os itens aos produtos, e
+depois apaga a tabela de produtos. O resultado é uma tabela de itens sem nenhuma ligação com o produto que
+vendeu — dados que parecem completos e não são. <code>cascade</code> é uma palavra que se usa com o
+<code>DETAIL</code> da recusa na frente dos olhos, nunca por reflexo.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from information_schema.tables where table_name = 'produtos'=0;;valor:select count(*) from information_schema.tables where table_name = 'itens_pedido'=1">
+  <p class="try-task">A tabela de produtos é usada pelos itens de pedido, então o comando é recusado. Resolva a
+  dependência com <code>cascade</code> e rode de novo — e repare que a tabela de itens continua existindo. O
+  Verificar cobra as duas coisas.</p>
+<pre class="sql">drop table produtos;</pre>
+<pre class="out">
+ERROR:  cannot drop table produtos because other objects depend on it
+DETAIL:  constraint itens_pedido_produto_id_fkey on table itens_pedido depends on table produtos
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+</pre>
+<pre class="solucao">drop table produtos cascade;</pre>
+</div>
+
+<p>Antes de apagar, três perguntas resolvem quase todos os casos. A tabela tem dados que alguém pode querer?
+Então <code>delete</code> (apaga linhas escolhidas, mantém a tabela) ou <code>truncate</code> (esvazia tudo,
+mantém a estrutura, bem mais rápido que <code>delete</code> sem <code>where</code>). É estrutura de teste que
+ninguém usa? Então <code>drop table</code>. E se o nome pode não existir — script repetido, ambiente diferente
+—, use <code>drop table if exists</code>: sem a tabela, o comando não falha. Num <code>psql</code> real isso
+imprime <code>NOTICE: table "..." does not exist, skipping</code> antes do <code>DROP TABLE</code>; o painel
+deste guia mostra só o <code>DROP</code>.</p>
+
+<pre class="term">loja=# drop table produtos;
+ERROR:  cannot drop table produtos because other objects depend on it
+DETAIL:  constraint itens_pedido_produto_id_fkey on table itens_pedido depends on table produtos
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+loja=# drop table produtos cascade;
+NOTICE:  drop cascades to constraint itens_pedido_produto_id_fkey on table itens_pedido
+DROP TABLE</pre>
+
+<p>A transcrição mostra o diálogo completo de um <code>psql</code> real: a recusa, a dica e a execução com
+<code>cascade</code>, com o <code>NOTICE</code> nomeando exatamente o que foi levado junto. Vale ler esse
+<code>NOTICE</code> como se fosse um recibo: se o objeto citado não era o que você esperava, é hora de parar.
+Um <code>drop table</code> no ambiente errado, com a conexão apontando para o banco de produção, é o clássico
+que ninguém esquece depois de acontecer.</p>
+
+<h2>7. Constraints em tabela cheia: NOT VALID e VALIDATE</h2>
+
+<p>Criar uma constraint numa tabela grande é o caso em que o <code>alter table</code> mais dói. Um
+<code>add constraint ... check (...)</code> normal confere todas as linhas existentes com a tabela travada para
+escrita — em milhões de linhas, isso é minutos de sistema parado. O PostgreSQL oferece um caminho em dois
+tempos: <code>add constraint preco_positivo check (preco &gt; 0) not valid</code> cria a regra na hora, sem
+olhar o passado, e já passa a checá-la nas linhas novas; depois, com calma,
+<code>validate constraint preco_positivo</code> confere o histórico com uma trava bem mais leve, que não
+impede leitura nem escrita.</p>
+
+<p>O mesmo raciocínio vale para <code>not null</code>, que também varre a tabela inteira ao ser ligado. Em
+bases grandes, o atalho é criar um <code>check</code> do tipo <code>check (coluna is not null) not valid</code>,
+validar e só então rodar <code>set not null</code> — o banco reaproveita a validação e pula a varredura. São
+detalhes de quem já passou aperto, e todos eles têm a mesma lógica: este banco prefere conferir uma vez, de
+forma controlada, a travar o sistema inteiro no meio do expediente.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A coluna renomeada que quebrou o caixa</p>
+<p>Trocar <code>preco</code> por <code>preco_venda</code> levou um segundo no banco e derrubou o sistema de
+caixa, que consultava o nome antigo. O conserto não foi desfazer o rename: foi criar uma view com o nome
+antigo (<code>create view caixa_precos as select preco_venda as preco ...</code>) para dar tempo de atualizar
+o código. Renomear exige combinar com quem lê a tabela.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O ALTER que travou o almoço</p>
+<p>Uma troca de tipo em uma tabela de quatro milhões de linhas manteve a trava exclusiva por seis minutos. Os
+pedidos do site ficaram na fila e o relatório atrasou. A correção veio depois: coluna nova, cópia em lotes,
+aplicação apontando para a nova, coluna antiga removida no dia seguinte.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O DROP com cascade que levou junto</p>
+<p>Durante uma limpeza, alguém rodou <code>drop table produtos cascade</code> no banco de testes para
+“resolver rápido”. A tabela de itens continuou lá, mas sem a chave estrangeira — e os testes passaram a aceitar
+item apontando para produto inexistente. O esquema voltou de um dump. O <code>NOTICE</code> tinha avisado.</p>
+</div>
+
+<h2>9. As mensagens de ALTER e DROP, traduzidas</h2>
+
+<p>Quase todo erro desta aula diz exatamente o que fazer, desde que você leia a parte depois dos dois pontos.
+A tabela reúne as mensagens que aparecem com mais frequência quando o esquema já tem dados — as que só
+acontecem nesse momento, e não na criação da tabela.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Mensagens de ALTER TABLE e DROP TABLE</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>Como resolver</th></tr></thead>
+<tbody>
+<tr><td><code>contains null values</code></td><td>as linhas atuais ficariam sem valor na coluna nova ou
+obrigatória</td><td>declarar <code>default</code> ou preencher antes com <code>update</code></td></tr>
+<tr><td><code>numeric field overflow</code></td><td>algum valor não cabe na precisão pedida</td><td>aumentar a
+precisão, como <code>numeric(10,2)</code></td></tr>
+<tr><td><code>column ... cannot be cast automatically</code></td><td>não existe conversão direta entre os dois
+tipos</td><td>escrever a conversão com <code>using</code></td></tr>
+<tr><td><code>cannot drop table ... because other objects depend on it</code></td><td>outra tabela ou view usa
+esta</td><td>ver o <code>DETAIL</code>; apagar a dependência ou usar <code>cascade</code> com
+consciência</td></tr>
+<tr><td><code>relation "..." does not exist</code></td><td>nome errado, renomeado ou de outro
+esquema</td><td>conferir com <code>\dt</code>; em script, usar <code>if exists</code></td></tr>
+<tr><td><code>column "..." does not exist</code></td><td>código ou constraint citando coluna que não
+existe</td><td>conferir o nome novo com <code>\d</code></td></tr>
+<tr><td><code>constraint "..." of relation "..." does not exist</code></td><td>o nome da constraint está
+errado</td><td>listar os nomes reais antes de remover</td></tr>
+<tr><td><code>cannot drop ... because other objects require it</code></td><td>uma view ou constraint depende
+da coluna</td><td>remover a dependência primeiro, ou <code>cascade</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. Um exercício e três perguntas</h2>
+
+<p>A tradução, de novo, é o melhor começo. “O nome do produto passa a ser obrigatório” é
+<code>alter column nome set not null</code>. “Se a pessoa não informar o desconto, é zero” é
+<code>set default 0</code>. “Essa tabela não devia existir mais” é <code>drop table</code>, com
+<code>if exists</code> se o script roda em mais de um ambiente. O exercício pede a cláusula que liga a
+obrigatoriedade.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o ALTER que torna o nome obrigatório</p>
+<div class="ex-code">alter table produtos
+  alter column nome
+  set <input data-answer="not null">;</div>
+<p class="ex-dica">Dica: é a mesma cláusula do <code>create table</code>, com <code>set</code> na frente. Se
+alguma linha estiver nula, o banco recusa com <code>contains null values</code> — e aí é preencher primeiro,
+com <code>update</code>, e tentar de novo.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Você acrescenta numa tabela de quatro linhas a coluna
+<code>disponivel boolean not null</code>, sem padrão. O que acontece?</p>
+<label><input type="radio" name="q1"> as quatro linhas recebem <code>false</code> e a coluna é criada</label>
+<label><input type="radio" name="q1"> o comando é recusado com <code>contains null values</code> e nada muda</label>
+<label><input type="radio" name="q1"> a coluna é criada e as linhas antigas ficam nulas</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>drop table produtos cascade</code> faz com a
+chave estrangeira que outra tabela usava?</p>
+<label><input type="radio" name="q2"> nada: constraints de outras tabelas são preservadas</label>
+<label><input type="radio" name="q2"> apaga também a outra tabela, junto com os dados dela</label>
+<label><input type="radio" name="q2"> apaga a constraint e mantém a outra tabela, agora sem a ligação</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Depois de <code>alter table produtos rename to produto</code>,
+como se chamam o índice e a constraint de chave primária?</p>
+<label><input type="radio" name="q3"> <code>produtos_pkey</code>: nomes de constraint não acompanham o rename</label>
+<label><input type="radio" name="q3"> <code>produto_pkey</code>, porque o banco renomeia tudo junto</label>
+<label><input type="radio" name="q3"> o banco recusa o rename enquanto houver constraints</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>alter table</code> muda o molde com os dados dentro. Acrescentar coluna é instantâneo quando é uma
+coluna opcional; com <code>not null</code> é preciso <code>default</code> (ou preencher antes com
+<code>update</code>), porque as linhas antigas não têm valor para a coluna nova. Trocar tipo converte cada
+valor e reescreve a tabela: se algum valor não couber, o comando falha inteiro com
+<code>numeric field overflow</code>, e conversões não automáticas pedem <code>using</code>.</p>
+
+<p>Renomear tabela e coluna é só catálogo — instantâneo, mesmo com milhões de linhas —, mas quebra quem usa o
+nome antigo, e os nomes de índices e constraints <em>não</em> acompanham. Constraints novas em tabela cheia
+podem ser criadas com <code>not valid</code> e validadas depois com <code>validate constraint</code>, o que
+troca uma trava longa por duas curtas.</p>
+
+<p><code>drop table</code> apaga estrutura e dados, e é recusado quando algo depende dela; <code>cascade</code>
+resolve a dependência apagando também as constraints de outras tabelas — o <code>DETAIL</code> e o
+<code>NOTICE</code> dizem exatamente o que vai junto, e é ali que se evita o acidente. Para esvaziar sem
+apagar a estrutura, <code>truncate</code>; para apagar linhas escolhidas, <code>delete</code>; para script
+repetível, <code>if exists</code>.</p>
+
+<p>Com isso o molde está completo: tabelas criadas, tipos escolhidos e esquema capaz de mudar de ideia sem
+susto. Na próxima parte do guia começa a leitura a sério — escolher colunas no <code>select</code>, filtrar
+com <code>where</code> e ordenar o resultado.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

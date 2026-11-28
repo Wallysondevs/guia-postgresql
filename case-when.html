@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CASE WHEN | Guia PostgreSQL</title>
+<meta name="description" content="O if do SQL: CASE buscado e CASE simples, sem ELSE o nulo aparece, CASE em ORDER BY e com agregação, e por que os ramos precisam ter o mesmo tipo.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>CASE <span class="hl">WHEN</span></h1>
+<p class="intro">A Ana quer uma etiqueta de gôndola que diga “barato”, “justo” ou “caro” ao lado de cada preço —
+sem criar uma coluna nova no banco e sem exportar para o Excel. Ela precisa que a consulta <em>decida</em>:
+“se o preço for menor que 5, escreva barato; se for menor que 15, escreva justo; senão, caro”. Em SQL essa
+decisão tem nome: <code>CASE</code>. É o <em>if</em> da linguagem, e a partir desta aula suas consultas deixam
+de só buscar dados e passam a classificá-los.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>As duas formas do <code>CASE</code>: o buscado (<code>when condição</code>) e o simples (<code>when valor</code>).</li>
+  <li>Que o primeiro <code>when</code> verdadeiro vence e os outros nem são olhados.</li>
+  <li>O que acontece quando falta o <code>else</code>.</li>
+  <li><code>CASE</code> dentro de <code>ORDER BY</code>, para ordenar por prioridade e não por alfabeto.</li>
+  <li><code>CASE</code> dentro de <code>sum</code> e <code>count</code>, para virar coluna de relatório.</li>
+  <li>Por que os ramos precisam devolver o mesmo tipo — e o erro que aparece quando não devolvem.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a palavra que não está no banco</h2>
+
+<p>A tabela <code>produtos</code> guarda nome, preço, categoria e estoque. Não guarda “barato”, “justo” ou
+“caro” — e não deveria guardar. Faixa de preço é uma opinião que muda com o tempo: o que hoje é caro, no mês
+que vem é justo. Guardar essa classificação numa coluna seria congelar uma decisão que depende do dia da
+consulta.</p>
+
+<p>O <code>CASE</code> resolve isso calculando a classificação na hora da leitura. Ele é uma expressão, não um
+comando: aparece no meio do <code>SELECT</code>, do <code>WHERE</code>, do <code>ORDER BY</code> e até dentro
+de <code>sum</code>. Onde couber um valor, cabe um <code>CASE</code> — e o valor que ele devolve depende das
+condições que você escreveu.</p>
+
+<p>A analogia mais próxima é a triagem de um formulário em papel. Alguém lê a linha, confere a primeira regra,
+depois a segunda, e para na primeira que der certo. Se nenhuma der, usa a resposta padrão. O banco faz
+exatamente isso, linha por linha, na ordem em que as regras foram escritas.</p>
+
+<h2>2. O if do SQL</h2>
+
+<p>A forma mais comum é o <strong>CASE buscado</strong>: a palavra <code>case</code> abre, cada
+<code>when</code> traz uma condição e cada <code>then</code> traz o valor daquele caso, e <code>end</code>
+fecha. Entre um <code>when</code> e o seu <code>then</code> vai uma condição de verdadeiro ou falso — a mesma
+que você usaria num <code>where</code>.</p>
+
+<dl class="anatomy">
+<dt>case</dt>
+<dd>Abre a expressão. Sempre precisa de um <code>end</code> para fechar.</dd>
+<dt>when</dt>
+<dd>Uma condição testada em ordem. Pode repetir quantas vezes quiser.</dd>
+<dt>then</dt>
+<dd>O valor devolvido quando a condição daquele <code>when</code> for verdadeira.</dd>
+<dt>else</dt>
+<dd>O valor para quando nenhuma condição deu certo. Se você omitir, o resultado é nulo.</dd>
+<dt>end</dt>
+<dd>Fecha o <code>CASE</code>. Esquecer o <code>end</code> é o erro de digitação mais comum.</dd>
+<dt>as etiqueta</dt>
+<dd>O nome da coluna calculada, como em qualquer expressão do <code>SELECT</code>.</dd>
+</dl>
+
+<p>Dois detalhes de escrita economizam muita dor. Primeiro: o <code>CASE</code> é uma expressão só, mesmo
+ocupando várias linhas, então o <code>as</code> vem depois do <code>end</code>. Segundo: a ordem dos
+<code>when</code> é parte da lógica, não estilo — o banco para no primeiro que casar, então “menor que 5”
+precisa vir antes de “menor que 15”, ou o segundo engole o primeiro.</p>
+
+<h2>3. CASE buscado: <code>when condição</code></h2>
+
+<p>Na prática, o buscado é o que você vai usar 90% das vezes, porque aceita condições de qualquer tipo:
+comparação, <code>like</code>, <code>is null</code>, <code>between</code>, combinação com <code>and</code> e
+<code>or</code>. Cada <code>when</code> é uma pergunta independente.</p>
+
+<p>Monte a etiqueta de gôndola da padaria: preço abaixo de 5 é “barato”, abaixo de 15 é “justo”, o resto é
+“caro”. Note que a segunda condição não precisa repetir “e maior ou igual a 5” — se a primeira falhou, o
+próprio banco já sabe que o preço não é menor que 5. Isso deixa a expressão mais curta e menos sujeita a
+buraco.</p>
+
+<div class="trypg" data-goal="texto:barato;;texto:justo;;texto:caro">
+  <p class="try-task">Classifique cada produto em barato (menos de 5), justo (menos de 15) ou caro. O painel
+  tem de mostrar as três palavras na coluna de etiqueta.</p>
+<pre class="sql">select nome, preco
+from produtos order by id;</pre>
+<pre class="out">
+nome            | preco
+----------------+------
+Pão francês     |  0.90
+Café coado      |  6.00
+Bolo de fubá    | 18.50
+Suco de laranja |  9.90
+(4 rows)
+</pre>
+<pre class="solucao">select nome, preco,
+  case
+    when preco &lt; 5 then 'barato'
+    when preco &lt; 15 then 'justo'
+    else 'caro'
+  end as etiqueta
+from produtos order by id;</pre>
+</div>
+
+<p>O painel mostra a coluna <code>etiqueta</code> ao lado do preço: pão francês sai “barato”, café e suco saem
+“justo”, bolo de fubá sai “caro” — cada um na faixa que você definiu. Repare que nada foi gravado: se amanhã o bolo
+custar 12 reais, ele passa a sair “justo” sozinho, sem <code>update</code> nenhum.</p>
+
+<p>Essa é a diferença mental entre dado e cálculo. Preço é dado; faixa é cálculo. Sempre que a classificação
+depende de um limite que pode mudar, ela pertence à consulta — ou a uma tabela de parâmetros, que é o assunto
+do fim desta aula.</p>
+
+<p>Sobre custo, vale tirar uma preocupação do caminho: o <code>CASE</code> do <code>SELECT</code> é avaliado
+linha por linha e é barato, porque o banco só faz comparação de números já lidos da tabela. Onde ele pesa é
+quando aparece dentro do <code>WHERE</code>: aí a condição muda a cada linha e o índice da coluna deixa de
+servir, como na concatenação da aula passada. Para relatório e etiqueta, sem problema; para consulta que roda
+mil vezes por minuto, prefira filtrar pela coluna crua e classificar depois.</p>
+
+<h2>4. CASE simples: <code>when valor</code></h2>
+
+<p>A segunda forma troca a condição por um valor a comparar com a coluna do <code>case</code>. Escreve-se
+<code>case status when 'aberto' then …</code>, e cada <code>when</code> seguinte compara o mesmo
+<code>status</code> com outro texto. É mais curto quando todas as comparações são de igualdade contra a mesma
+coluna — e só nesse caso.</p>
+
+<p>O exemplo natural é traduzir código para rótulo. O banco guarda <code>'aberto'</code>, <code>'pago'</code>
+e <code>'entregue'</code>; a tela precisa mostrar “Aguardando”, “Pago” e “Entregue”. O <code>CASE</code>
+simples faz o de-para em uma linha por caso.</p>
+
+<div class="trypg" data-goal="texto:Aguardando;;texto:Pago;;texto:Entregue">
+  <p class="try-task">Traduza o status do pedido: aberto vira Aguardando, pago vira Pago e o resto vira
+  Entregue. O painel tem de mostrar os três rótulos.</p>
+<pre class="sql">select id, status, total
+from pedidos order by id;</pre>
+<pre class="out">
+id | status   | total
+---+----------+------
+ 1 | entregue | 24.90
+ 2 | pago     | 12.00
+ 3 | entregue | 37.00
+ 4 | aberto   |  9.90
+(4 rows)
+</pre>
+<pre class="solucao">select id,
+  case status
+    when 'aberto' then 'Aguardando'
+    when 'pago' then 'Pago'
+    else 'Entregue'
+  end as rotulo
+from pedidos order by id;</pre>
+</div>
+
+<p>O resultado são quatro linhas com o rótulo certo: o pedido 4, que está aberto, sai “Aguardando”; o 2 sai
+“Pago”; os dois entregues saem “Entregue”. E aqui aparece uma decisão que vale a pena pensar: o
+<code>else</code> pegou tudo o que não era aberto nem pago. Se amanhã surgir o status
+<code>'cancelado'</code>, ele vai sair como “Entregue” — errado, mas silencioso. Em relatório de dinheiro, vale
+trocar o <code>else</code> por um rótulo explícito como “Outro”, para o caso novo aparecer em vez de se
+disfarçar.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>CASE buscado ou CASE simples?</caption>
+<thead><tr><th>Forma</th><th>Escreve-se</th><th>Serve para</th></tr></thead>
+<tbody>
+<tr><td>buscado</td><td><code>case when preco &lt; 5 then …</code></td><td>comparações, faixas, <code>like</code>, <code>is null</code>, condições compostas</td></tr>
+<tr><td>simples</td><td><code>case status when 'aberto' then …</code></td><td>igualdade contra uma única coluna, como de-para de código para rótulo</td></tr>
+<tr><td>com <code>else</code></td><td><code>else 'outro'</code></td><td>garantir que nenhuma linha fique sem classificação</td></tr>
+<tr><td>sem <code>else</code></td><td>—</td><td>quando “não se encaixa” deve mesmo virar nulo</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>5. Sem ELSE: o nulo silencioso</h2>
+
+<p>Se nenhuma condição casar e não houver <code>else</code>, o resultado é nulo. Não é erro, não é aviso: é um
+espaço em branco na saída, exatamente como o nulo da aula passada. Em relatório, isso costuma passar
+despercebido até alguém perguntar por que metade das linhas está sem classificação.</p>
+
+<pre class="term">loja=# select id, case when total &gt; 20 then 'grande' end as faixa
+loja-# from pedidos order by id;
+id | faixa
+---+-------
+ 1 | grande
+ 2 |
+ 3 | grande
+ 4 |
+(4 rows)</pre>
+
+<p>Os pedidos 2 e 4 têm total abaixo de 20 e por isso não casaram com nenhum <code>when</code>. A coluna saiu
+em branco. Se a intenção era “pequeno para o resto”, faltou o <code>else 'pequeno'</code>. E note que esse
+nulo contamina o que vem depois: <code>sum</code> sobre essa coluna ignora as linhas em branco,
+<code>group by</code> cria um grupo à parte, e a comparação <code>= 'pequeno'</code> não acha nenhuma delas.</p>
+
+<p>Minha recomendação prática: escreva o <code>else</code> sempre, mesmo que seja <code>else null</code>
+explícito. Ele documenta que você pensou no caso, e quem ler a consulta depois não vai precisar adivinhar se a
+ falta foi esquecimento ou decisão.</p>
+
+<h2>6. CASE dentro de ORDER BY</h2>
+
+<p>Ordenar por <code>status</code> em ordem alfabética dá “aberto, entregue, pago” — que não é a ordem de
+trabalho da cozinha. A fila real é: primeiro o que está aberto, depois o pago (que precisa ser separado), e por
+último o que já saiu. Alfabeto não sabe disso; um <code>CASE</code> sabe.</p>
+
+<p>A receita é colocar o <code>CASE</code> dentro do <code>order by</code>, devolvendo um número que represente a
+prioridade: 1 para aberto, 2 para pago, 3 para o resto. O banco ordena pelo número, e o relatório sai na ordem
+certa. O texto do rótulo continua sendo o que a tela mostra; a ordenação usa uma coluna invisível calculada na
+hora.</p>
+
+<p>Como o <code>CASE</code> devolve um número, dá para desempatar com uma segunda coluna:
+<code>order by case … end, id</code>. Isso mantém a ordem estável dentro de cada grupo — importante quando o
+relatório é impresso e alguém confere linha por linha.</p>
+
+<p>Com a fila da padaria, o resultado sai na ordem 4, 2, 1, 3: primeiro o pedido 4, que está aberto; depois o 2,
+pago; e por último os dois entregues, 1 e 3, que o desempate pelo <code>id</code> manteve em ordem crescente. Se
+o <code>case</code> devolvesse texto, a ordenação seria alfabética e o resultado voltaria a ser o que a cozinha
+não queria — por isso a escolha do número não é detalhe, é a solução.</p>
+
+<p>Um efeito colateral útil: como a ordenação usa uma coluna calculada, ela não aparece na saída. A tela mostra
+o rótulo bonito (“Aguardando”) e ordena pelo número escondido. Isso resolve o conflito entre “ordenar por
+prioridade” e “mostrar texto legível” sem criar coluna no banco nem campo extra na aplicação.</p>
+
+<h2>7. CASE com agregação</h2>
+
+<p>Aqui o <code>CASE</code> deixa de ser enfeite e vira ferramenta de relatório. Colocar um
+<code>CASE</code> dentro de <code>sum</code> permite somar só as linhas que interessam, sem filtrar as outras
+fora. É o truque que transforma várias consultas em uma: total entregue, total pago e total em aberto na mesma
+linha de resultado.</p>
+
+<pre class="term">faixa  | quantos
+-------+--------
+barato |       3
+caro   |       1
+(2 rows)</pre>
+
+<p>Esse resultado veio de <code>group by</code> sobre o <code>CASE</code>. Repare no que <em>não</em> aparece:
+a faixa “justo” não está lá, porque nenhum produto caiu nela. <code>group by</code> só cria grupo para linha que
+existe — ele não inventa categoria vazia. Se o relatório precisa das três faixas sempre, com zero onde não há
+produto, é preciso uma lista fixa de faixas à esquerda e um <code>left join</code>; é o mesmo problema do
+relatório que “perde” o dia sem venda.</p>
+
+<div class="trypg" data-goal="texto:61.90;;texto:12.00">
+  <p class="try-task">Numa linha só, mostre o total dos pedidos entregues e o total dos pagos. O painel tem de
+  mostrar 61.90 e 12.00.</p>
+<pre class="sql">select sum(total) as total
+from pedidos;</pre>
+<pre class="out">
+total
+-----
+83.80
+(1 row)
+</pre>
+<pre class="solucao">select
+  sum(case when status = 'entregue'
+    then total else 0 end) entregue,
+  sum(case when status = 'pago'
+    then total else 0 end) pago
+from pedidos;</pre>
+</div>
+
+<p>A consulta inicial soma tudo e devolve 83.80 — um número que não responde à pergunta. A solução usa
+<code>sum(case …)</code>: para cada linha, o <code>CASE</code> entrega o total quando o status é o procurado e
+zero quando não é; o <code>sum</code> soma essa coluna inventada. O <code>else 0</code> é essencial, porque
+<code>sum</code> ignora nulos — sem ele, o resultado seria o mesmo por acaso, mas o raciocínio ficaria frágil
+em <code>count</code>.</p>
+
+<h2>8. Os ramos precisam falar a mesma língua</h2>
+
+<p>O <code>CASE</code> é uma expressão única, então todos os <code>then</code> e o <code>else</code> têm de
+devolver valores de tipo compatível. Texto com texto, número com número. Misturar os dois gera erro na hora de
+executar, e a mensagem é direta:</p>
+
+<p><code>ERROR:  invalid input syntax for type numeric: "pequeno"</code></p>
+
+<p>O que aconteceu: um ramo devolvia <code>total</code> (numérico) e o outro devolvia
+<code>'pequeno'</code> (texto). O banco escolheu o tipo numérico e tentou converter o texto para número, o que
+falhou. O conserto é converter o número para texto — <code>total::text</code> — ou não misturar: use rótulo em
+todos os ramos, ou número em todos.</p>
+
+<p>Vale saber também que o PostgreSQL resolve o tipo antes de executar, olhando todos os ramos, mesmo os que
+nunca vão ser atingidos. Por isso um <code>CASE</code> com ramo impossível ainda dá erro: a checagem é
+estrutural, não por linha. Quando a dúvida bater, teste com <code>select case … end</code> solto, sem tabela,
+para ver o tipo e a mensagem antes de enfiar a expressão no relatório.</p>
+
+<p>Outra armadilha de tipo é o nulo. Escrever <code>when desconto = null then 0</code> não funciona: comparação
+com nulo nunca dá verdadeiro, porque nulo é “desconhecido”, e a condição devolve desconhecido em vez de
+verdadeiro. O jeito certo é <code>when desconto is null then 0</code>. É a mesma regra da aula de nulo, agora
+disfarçada dentro de um <code>case</code> — e é um dos erros que mais aparece em consulta de relatório.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A fila que precisava de prioridade</p>
+<p>A tela de produção listava os pedidos por <code>status</code> e a cozinha reclamava: os entregues apareciam
+no meio do que ainda precisava ser feito. O conserto foi
+<code>order by case status when 'aberto' then 1 when 'pago' then 2 else 3 end, id</code>. O relatório passou a
+sair 4 (aberto), 2 (pago), 1 e 3 (entregues, na ordem dos ids) — prioridade primeiro, desempate pelo id.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O update que virou um só</p>
+<p>Normalizar a categoria de centenas de produtos exigia três <code>update</code> encadeados, e um deles
+sobrescrevia o anterior quando a faixa mudava. A solução foi um único
+<code>update produtos set categoria = case when … end</code>: cada linha é avaliada uma vez, com o preço daquele
+momento, e a decisão sai consistente. Um comando, uma regra, nenhuma ordem a respeitar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O status novo que ninguém viu</p>
+<p>O sistema ganhou o status <code>'cancelado'</code> e o relatório continuou fechando, porque o
+<code>else</code> mandava tudo o que era desconhecido para “Entregue”. O total de entregas subiu sem nenhuma
+entrega nova. Depois do susto, o <code>else</code> virou “Outro” e uma verificação semanal passou a contar
+quantas linhas caem nele. Silêncio em <code>else</code> é dívida, não elegância.</p>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde o CASE aparece e o que ele resolve</caption>
+<thead><tr><th>Lugar</th><th>Exemplo de uso</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td><code>SELECT</code></td><td>classificar preço em faixa</td><td>sempre feche com <code>end</code> e dê um <code>as</code></td></tr>
+<tr><td><code>ORDER BY</code></td><td>ordenar por prioridade, não por alfabeto</td><td>o número devolvido é a ordem; desempate com outra coluna</td></tr>
+<tr><td><code>WHERE</code></td><td>filtrar por regra composta</td><td>não repita o <code>CASE</code> do <code>SELECT</code>: use aliases ou subconsulta</td></tr>
+<tr><td><code>sum</code>/<code>count</code></td><td>total por status numa linha</td><td><code>else 0</code> no <code>sum</code>; <code>count</code> conta nulos como ausentes</td></tr>
+<tr><td><code>SET</code> do <code>UPDATE</code></td><td>normalizar categoria em massa</td><td>teste o <code>CASE</code> num <code>SELECT</code> antes de gravar</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que acontece se nenhum <code>when</code> casar e não houver
+<code>else</code>?</p>
+<label><input type="radio" name="q1"> a consulta dá erro</label>
+<label><input type="radio" name="q1"> o resultado é nulo, e a coluna sai em branco</label>
+<label><input type="radio" name="q1"> o banco usa o primeiro <code>then</code> como padrão</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Em <code>case when preco &lt; 5 then 'barato' when preco
+&lt; 15 then 'justo' end</code>, por que a ordem dos <code>when</code> importa?</p>
+<label><input type="radio" name="q2"> porque o primeiro que casar vence; invertida, a faixa “justo” engoliria os baratos</label>
+<label><input type="radio" name="q2"> porque o banco ordena os <code>when</code> sozinho</label>
+<label><input type="radio" name="q2"> porque <code>CASE</code> só aceita duas condições</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">3. Para que serve <code>sum(case when status = 'pago' then
+total else 0 end)</code>?</p>
+<label><input type="radio" name="q3"> para contar quantos pedidos estão pagos</label>
+<label><input type="radio" name="q3"> para ordenar os pedidos pelo status</label>
+<label><input type="radio" name="q3"> para somar só as linhas pagas, deixando as outras de fora</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a expressão</p>
+<div class="ex-code">select nome,
+  case
+    when preco &lt; 5 then 'barato'
+    <input data-answer="else"> 'caro'
+  end as faixa
+from produtos;</div>
+<p class="ex-dica">Dica: a palavra que define o valor para as linhas que não casaram com nenhum
+<code>when</code> — sem ela, o bolo sairia com a faixa em branco.</p>
+</div>
+
+<p>Por fim, a pergunta que sempre vem depois: “e se os limites mudarem toda semana?”. Enquanto são três
+faixas e um punhado de produtos, o <code>CASE</code> escrito na consulta é a melhor solução — está à vista, é
+fácil de revisar e não exige migração. Quando os limites passam a ser decididos pelo comercial, com faixa nova
+a cada campanha, vale promover esses números para uma tabela de faixas e juntar com <code>join</code>: a
+consulta fica menor, o preço da mudança vira um <code>insert</code>, e o <code>CASE</code> fica só para o que é
+mesmo regra de negócio estável.</p>
+
+<h2>Resumo</h2>
+
+<p><code>CASE</code> é o <em>if</em> do SQL e uma expressão: entra em <code>SELECT</code>, <code>ORDER BY</code>,
+<code>WHERE</code>, <code>UPDATE</code> e dentro de agregados. Na forma buscada, cada <code>when</code> traz uma
+condição; na forma simples, cada <code>when</code> traz um valor comparado com a coluna do <code>case</code>. O
+primeiro que casar vence, e o <code>else</code> decide o resto.</p>
+
+<p>Sem <code>else</code>, o que não casar vira nulo e a coluna sai em branco — quase sempre um bug silencioso.
+Dentro de <code>sum</code>, o <code>CASE</code> filtra o que entra na conta e permite montar totais por status
+numa linha só; dentro de <code>order by</code>, transforma prioridade em número. E os ramos precisam devolver o
+mesmo tipo: número com número, texto com texto.</p>
+
+<p>Com isso você fecha o bloco de expressões: concatenar, limpar com <code>coalesce</code> e <code>nullif</code>,
+e decidir com <code>case</code>. Na próxima aula a Ana fala de datas — como guardar, comparar e formatar o
+momento em que cada pedido aconteceu.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

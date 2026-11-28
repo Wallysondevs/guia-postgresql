@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relatórios | Guia PostgreSQL</title>
+<meta name="description" content="Projeto guiado: os cinco relatórios da padaria em views — vendas por dia, por categoria, produto parado, top clientes e ticket médio — com os números conferidos.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Relatórios</span></h1>
+<p class="intro">A Ana não quer mais saber de SQL: ela quer saber quanto vendeu ontem, qual categoria
+paga as contas, quem compra mais, quanto cada cliente gasta por pedido e o que está encalhado no
+estoque. Cinco perguntas, cinco relatórios. Neste projeto ela monta os cinco, um por um, e guarda cada
+um como uma <strong>view</strong> — uma consulta salva com nome, que vira um relatório permanente do
+banco. No fim, qualquer pessoa da padaria roda o relatório sem escrever SQL nenhum.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que relatório se calcula pelos itens, e não pelo total gravado no pedido.</li>
+  <li>Como transformar uma pergunta em medida, dimensão, agrupamento e ordem.</li>
+  <li>Como criar uma view e por que ela é o jeito certo de guardar um relatório.</li>
+  <li>O que é o ticket médio e por que ele não é a média dos totais.</li>
+  <li>Como achar o produto que não vendeu — com <code>left join</code>.</li>
+  <li>Por que <code>count(*)</code> mente depois de um join e <code>count(distinct …)</code> não.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>Os cinco relatórios, em uma frase cada. <strong>Vendas por dia</strong>: quanto entrou em cada dia e
+quantos pedidos houve. <strong>Vendas por categoria</strong>: padaria contra bebidas, em unidades e em
+reais. <strong>Produto parado</strong>: o que está no estoque e não vendeu nada. <strong>Top
+clientes</strong>: quem mais gastou, com quantos pedidos. <strong>Ticket médio</strong>: quanto cada
+pedido vale, em média, na loja inteira.</p>
+
+<p>Cada um vira uma view, e uma view é isso: um <code>select</code> que você batiza e guarda no banco.
+Depois de criada, ela se comporta como uma tabela para efeito de leitura —
+<code>select * from vendas_do_dia</code> devolve o relatório pronto, sempre atualizado. Não é uma foto
+do dia em que você rodou: é a consulta salva, que recalcula quando alguém consulta. Essa diferença é o
+que faz uma view prestar e uma planilha envelhecer.</p>
+
+<p>O trabalho todo cabe em três caixas: a primeira monta o relatório do dia, a segunda os dois de
+produto, a terceira os dois de cliente. Cada caixa começa do banco semeado — os mesmos três clientes,
+quatro produtos e quatro pedidos que aparecem em todas as aulas do guia —, então dá para rodar, errar e
+rodar de novo sem estragar nada.</p>
+
+<h2>2. O problema da padaria</h2>
+
+<p>O caderno da Ana responde às perguntas do dia, mas não responde às perguntas do mês. Para saber
+quanto vendeu em novembro, ela soma as páginas do caderno — e soma errado, porque a letra de sexta é
+diferente da de terça. Para saber quem compra mais, ela vai folheando e contando de cabeça. Para saber o
+que está encalhado, olha a prateleira, o que não diz nada sobre o que <em>vendeu</em>.</p>
+
+<p>O banco sabe responder as cinco perguntas, mas só se as perguntas forem feitas do jeito certo. E aqui
+volta o problema que apareceu no projeto anterior: o total gravado no pedido pode estar errado. No banco
+semeado, um dos quatro pedidos tem o total furado. Se o relatório somar <code>pedidos.total</code>, ele
+vai herdar o erro; se somar os itens, ele conta a verdade. Veja a diferença lado a lado:</p>
+
+<pre class="term">loja=# select sum(total) as somando_o_total,
+loja-#        (select sum(quantidade * preco_unitario) from itens_pedido) as somando_os_itens
+loja-# from pedidos;
+ somando_o_total | somando_os_itens
+-----------------+------------------
+           83.80 |            96.30
+(1 row)</pre>
+
+<p>Doze reais e cinquenta de diferença — e essa diferença é o erro do pedido 1, gravado como 24.90
+quando os itens dele somam 37.40. A regra que sai daqui vale para o resto da vida profissional da Ana:
+<strong>relatório de dinheiro se calcula pela fonte, não pela cópia</strong>. O item é a fonte; o total do
+pedido é uma cópia que alguém digitou.</p>
+
+<p>Tem um segundo motivo, mais sutil. O total do pedido é um valor <em>do pedido</em>. Se você quiser
+saber quanto vendeu de padaria, o total não ajuda: ele não sabe separar categorias. Quem sabe é o item,
+que aponta para um produto, que tem categoria. Toda pergunta que desce ao detalhe — por produto, por
+categoria, por cliente — precisa passar pelos itens. É por isso que os cinco relatórios deste projeto
+começam em <code>itens_pedido</code>.</p>
+
+<h2>3. Antes de começar: a anatomia de um relatório</h2>
+
+<p>Toda consulta de relatório tem cinco peças, sempre na mesma ordem de raciocínio. A <strong>medida</strong>
+é o número que você quer (quanto, quantos). A <strong>dimensão</strong> é por onde você abre esse número
+(por dia, por categoria, por cliente). O <strong>filtro</strong> é o recorte (só este mês, só pedidos
+pagos). O <strong>agrupamento</strong> é o que transforma muitas linhas em uma linha por dimensão. E a
+<strong>ordenação</strong> é o que faz o relatório ser útil para quem lê — o maior primeiro, o dia mais
+antigo primeiro.</p>
+
+<dl class="anatomy">
+<dt>medida</dt>
+<dd>O número calculado: <code>sum(quantidade * preco_unitario)</code> para dinheiro,
+<code>count(*)</code> para quantidade de linhas.</dd>
+<dt>dimensão</dt>
+<dd>O agrupamento que dá sentido ao número: <code>feito_em::date</code>, <code>categoria</code>,
+<code>cliente</code>.</dd>
+<dt>filtro</dt>
+<dd>O <code>where</code>: só o período, só o status, só o que interessa. Sem filtro, o relatório é do
+banco inteiro.</dd>
+<dt>agrupamento</dt>
+<dd>O <code>group by</code>, que devolve uma linha por dimensão. Toda coluna que não é conta precisa
+estar nele.</dd>
+<dt>ordenação</dt>
+<dd>O <code>order by</code>. Sem ele, a ordem das linhas não é garantida — e um relatório que muda de
+ordem a cada execução não serve.</dd>
+<dt>view</dt>
+<dd>A consulta com nome, guardada no banco. É como o relatório deixa de morar num papel e passa a morar
+no sistema.</dd>
+</dl>
+
+<p>Uma tabela para ter à mão, porque as cinco perguntas da Ana se traduzem quase literalmente nessas
+peças. Repare que duas delas usam a mesma medida e mudam só a dimensão — sinal de que o SQL está bem
+pensado: você reaproveita a conta e troca o corte.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As cinco perguntas da padaria, traduzidas</caption>
+<thead><tr><th>Pergunta</th><th>Medida</th><th>Dimensão</th></tr></thead>
+<tbody>
+<tr><td>Quanto vendi em cada dia?</td><td><code>sum(quantidade * preco_unitario)</code></td><td><code>feito_em::date</code></td></tr>
+<tr><td>Qual categoria rende mais?</td><td><code>sum(quantidade * preco_unitario)</code></td><td><code>produtos.categoria</code></td></tr>
+<tr><td>O que não vendeu nada?</td><td><code>count(itens_pedido)</code></td><td><code>produtos.nome</code></td></tr>
+<tr><td>Quem compra mais?</td><td><code>sum(quantidade * preco_unitario)</code></td><td><code>clientes.nome</code></td></tr>
+<tr><td>Quanto vale um pedido, em média?</td><td>receita ÷ número de pedidos</td><td>nenhuma (uma linha só)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Antes de escrever qualquer coisa, um hábito que economiza meia hora: rode a consulta sem
+<code>group by</code> e olhe as linhas cruas. É ali que você vê que um pedido tem três itens, que o
+preço está no item e não no produto, e que a data tem hora junto (o que faz cada pedido cair num grupo
+diferente se você esquecer de cortar o dia). Relatório errado quase sempre nasce de uma suposição sobre
+os dados, não de um erro de sintaxe.</p>
+
+<h2>4. Relatório 1 — vendas por dia</h2>
+
+<p>A pergunta é &quot;quanto entrou em cada dia&quot;, e a pegadinha está na data. A coluna
+<code>feito_em</code> é <code>timestamptz</code>: guarda dia, hora, minuto, segundo e o fuso. Se você
+agrupar por <code>feito_em</code> direto, cada pedido vira um grupo próprio, porque 09:15 e 15:40 são
+valores diferentes. O corte é <code>feito_em::date</code>, que descarta a hora e deixa só o dia.</p>
+
+<p>O segundo cuidado é a contagem de pedidos. Um pedido tem vários itens, e depois do join você tem uma
+linha por item. <code>count(*)</code> contaria itens; <code>count(distinct p.id)</code> conta pedidos.
+É o erro mais comum de relatório com join, e ele não dá mensagem nenhuma — só devolve um número maior
+que o verdadeiro.</p>
+
+<div class="trypg" data-goal="existe:view:vendas_do_dia;;valor:select receita from vendas_do_dia where dia = '2026-11-20'=37.40;;valor:select pedidos from vendas_do_dia where dia = '2026-11-20'=1">
+  <p class="try-task">Crie a view <code>vendas_do_dia</code> com as colunas <code>dia</code>,
+  <code>pedidos</code> e <code>receita</code>: agrupe por <code>feito_em::date</code>, conte os pedidos
+  com <code>count(distinct p.id)</code> e some <code>quantidade * preco_unitario</code> dos itens. No
+  fim, liste a view.</p>
+<pre class="sql">select p.feito_em::date as dia, p.total
+from pedidos p
+order by p.feito_em::date;</pre>
+<pre class="out">
+dia        | total
+-----------+------
+2026-11-20 | 24.90
+2026-11-22 | 12.00
+2026-11-23 | 37.00
+2026-11-25 |  9.90
+(4 rows)
+</pre>
+<pre class="solucao">create view vendas_do_dia as
+select p.feito_em::date as dia,
+       count(distinct p.id) as pedidos,
+       sum(i.quantidade * i.preco_unitario) as receita
+from pedidos p
+join itens_pedido i on i.pedido_id = p.id
+group by p.feito_em::date
+order by p.feito_em::date;
+
+select * from vendas_do_dia;</pre>
+</div>
+
+<p>Rodando o inicial, você vê quatro linhas com o total de cada pedido — e a de 20/11 vem com 24.90, o
+número errado. Na solução, a mesma data aparece com 37.40 e com 1 pedido, e as outras três completam
+12.00, 37.00 e 9.90. Some tudo e dá 96.30: é a receita real da padaria no período, a mesma que apareceu
+na conferência da seção 2.</p>
+
+<p>Repare que a view não filtra nada: os quatro pedidos entram, inclusive o que está com status
+<code>aberto</code> e ainda não foi pago. Isso é uma decisão, não um esquecimento. Se a Ana quiser o
+relatório de dinheiro <em>recebido</em>, o filtro é <code>where p.status = 'pago'</code> — e aí o número
+muda, porque pedido aberto não é dinheiro no caixa. As duas versões são legítimas; o que não pode é o
+relatório não dizer qual das duas ele é. Quando criar uma view, coloque a decisão no nome:
+<code>vendas_do_dia</code> e <code>vendas_pagas_do_dia</code> são relatórios diferentes.</p>
+
+<h2>5. Relatórios 2 e 3 — por categoria e produto parado</h2>
+
+<p>O relatório por categoria é o mesmo cálculo com outro corte: em vez de agrupar pela data, agrupa pela
+categoria do produto. Isso exige o segundo join — do item para o produto —, porque a categoria mora em
+<code>produtos</code>, não em <code>itens_pedido</code>. O caminho é
+<code>itens_pedido → produtos</code>, e ele não perde linha, porque todo item aponta para um produto que
+existe (a chave estrangeira garante).</p>
+
+<p>O outro relatório é o oposto: achar o que <strong>não</strong> aparece nos itens. Aqui o
+<code>join</code> normal não serve, porque ele só devolve o que casa dos dois lados — e o produto sem
+venda não casa com nada. O jeito é o <code>left join</code>: pegue todos os produtos e tente casar com
+os itens; onde não houver casamento, as colunas de itens vêm vazias (<code>NULL</code>), e é exatamente
+isso que você filtra com <code>where i.produto_id is null</code>.</p>
+
+<p>Tem um detalhe do banco semeado que muda o exercício: os quatro produtos já venderam pelo menos uma
+vez. O relatório de parados volta vazio hoje — e isso é uma resposta, não um erro. Para ver o relatório
+funcionando de verdade, a caixa pede que você cadastre um produto novo, o pão de mel, que ainda não
+vendeu. Depois de cadastrado, ele aparece como o único parado.</p>
+
+<div class="trypg" data-goal="existe:view:vendas_por_categoria;;valor:select receita from vendas_por_categoria where categoria = 'padaria'=64.50;;existe:view:produtos_parados;;valor:select nome from produtos_parados=Pão de mel">
+  <p class="try-task">Cadastre o <code>Pão de mel</code> (padaria, 7.50, estoque 20) e crie duas views:
+  <code>vendas_por_categoria</code> (categoria, unidades, receita) e <code>produtos_parados</code>
+  (nome do produto sem nenhum item vendido). Liste as duas no fim.</p>
+<pre class="sql">select pr.categoria, count(*) as linhas
+from itens_pedido i
+join produtos pr on pr.id = i.produto_id
+group by pr.categoria;</pre>
+<pre class="out">
+categoria | linhas
+----------+-------
+bebidas   |      3
+padaria   |      3
+(2 rows)
+</pre>
+<pre class="solucao">insert into produtos (nome, categoria, preco, estoque)
+values ('Pão de mel', 'padaria', 7.50, 20);
+
+create view vendas_por_categoria as
+select pr.categoria,
+       sum(i.quantidade) as unidades,
+       sum(i.quantidade * i.preco_unitario) as receita
+from itens_pedido i
+join produtos pr on pr.id = i.produto_id
+group by pr.categoria
+order by pr.categoria;
+
+create view produtos_parados as
+select pr.nome
+from produtos pr
+left join itens_pedido i on i.produto_id = pr.id
+where i.produto_id is null
+order by pr.nome;
+
+select * from vendas_por_categoria;
+select * from produtos_parados;</pre>
+</div>
+
+<p>O resultado tem duas linhas de categoria: bebidas com 4 unidades e 31.80, padaria com 13 unidades e
+64.50. Repare que padaria vende muito em quantidade (treze unidades, quase todas pão francês) e também
+em dinheiro (o bolo de fubá puxa o valor para cima). Já bebidas vende pouco em unidade e uma fatia
+grande da receita, porque café e suco custam mais. Nenhum dos dois números está errado: eles respondem
+perguntas diferentes, e é por isso que o relatório mostra os dois lado a lado.</p>
+
+<p>O pão de mel aparece sozinho na segunda view, com a coluna <code>nome</code>. Se você rodar o mesmo
+relatório antes de cadastrar o produto, ele volta com zero linhas e a mensagem <code>(0 rows)</code> — o
+que costuma assustar quem espera &quot;nada encontrado&quot; em português. No psql, zero linhas e uma
+tabela vazia com a contagem no rodapé são a mesma coisa: o relatório rodou, e a resposta é
+&quot;nenhum&quot;.</p>
+
+<h2>6. Relatórios 4 e 5 — top clientes e ticket médio</h2>
+
+<p>O relatório de clientes tem uma armadilha que já apareceu de leve e agora fica clara. A consulta
+junta três tabelas: clientes, pedidos e itens. Depois do join, cada item de cada pedido vira uma linha.
+Então a Ana, que tem dois pedidos (um com três itens, outro com um item), aparece com quatro linhas. Um
+<code>count(p.id)</code> devolveria 4 pedidos para ela — errado. O <code>count(distinct p.id)</code>
+devolve 2, que é a verdade.</p>
+
+<p>O ticket médio por cliente é a divisão do gasto pelo número de pedidos, arredondada em duas casas:
+<code>round(sum(…) / count(distinct p.id), 2)</code>. A Ana gastou 49.40 em 2 pedidos, então o ticket
+dela é 24.70. E o relatório da loja é o mesmo cálculo sem o corte por cliente: 96.30 divididos por 4
+pedidos dão 24.08. Note que o ticket médio da loja <em>não</em> é a média dos tickets dos clientes —
+é a receita total dividida pelo total de pedidos. Duas médias diferentes, e a segunda é a que serve para
+saber quanto vale um pedido típico.</p>
+
+<div class="trypg" data-goal="existe:view:clientes_top;;valor:select pedidos from clientes_top where nome = 'Ana'=2;;valor:select ticket from clientes_top where nome = 'Ana'=24.70;;existe:view:resumo_da_loja;;valor:select ticket_medio from resumo_da_loja=24.08">
+  <p class="try-task">Crie <code>clientes_top</code> (nome, pedidos, gasto, ticket) e
+  <code>resumo_da_loja</code> (receita, pedidos, ticket_medio). Use
+  <code>count(distinct p.id)</code> para os pedidos: a Ana tem dois, não quatro. Liste as duas views.</p>
+<pre class="sql">select c.nome,
+       count(p.id) as pedidos,
+       sum(i.quantidade * i.preco_unitario) as gasto
+from clientes c
+join pedidos p on p.cliente_id = c.id
+join itens_pedido i on i.pedido_id = p.id
+group by c.nome
+order by gasto desc;</pre>
+<pre class="out">
+nome | pedidos | gasto
+-----+---------+------
+Ana  |       4 | 49.40
+Bia  |       1 | 37.00
+Caio |       1 |  9.90
+(3 rows)
+</pre>
+<pre class="solucao">create view clientes_top as
+select c.nome,
+       count(distinct p.id) as pedidos,
+       sum(i.quantidade * i.preco_unitario) as gasto,
+       round(sum(i.quantidade * i.preco_unitario) / count(distinct p.id), 2) as ticket
+from clientes c
+join pedidos p on p.cliente_id = c.id
+join itens_pedido i on i.pedido_id = p.id
+group by c.nome
+order by gasto desc;
+
+create view resumo_da_loja as
+select sum(i.quantidade * i.preco_unitario) as receita,
+       count(distinct p.id) as pedidos,
+       round(sum(i.quantidade * i.preco_unitario) / count(distinct p.id), 2) as ticket_medio
+from pedidos p
+join itens_pedido i on i.pedido_id = p.id;
+
+select * from clientes_top;
+select * from resumo_da_loja;</pre>
+</div>
+
+<p>Rodando o inicial, a Ana aparece com 4 pedidos — o número que o join multiplicado inventou. Na
+solução, 2 pedidos, 49.40 de gasto e 24.70 de ticket. A Bia fica com 1 pedido, 37.00 e 37.00; o Caio
+com 1 pedido, 9.90 e 9.90. E o resumo da loja fecha em 96.30 de receita, 4 pedidos e 24.08 de ticket
+médio.</p>
+
+<p>Uma observação sobre a ordem: <code>order by gasto desc</code> usa o nome que você deu à coluna
+calculada. Isso funciona no PostgreSQL e é o jeito mais legível de escrever, mas só vale para a
+<em>ordenação</em> — no <code>where</code>, o alias não existe, e você precisa repetir a conta ou usar
+uma subconsulta. Guarde essa assimetria: ela explica metade dos erros de <code>column … does not
+exist</code> em relatório.</p>
+
+<h2>7. Conferindo os cinco relatórios</h2>
+
+<p>Relatório pronto não é relatório conferido. A conferência tem dois passos: o número bate com a
+realidade da padaria, e o número bate com outra conta feita por outro caminho. Os cinco valores abaixo
+são os do banco semeado, e servem de gabarito para o seu.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os números que os cinco relatórios têm de dar</caption>
+<thead><tr><th>Relatório</th><th>Conferência</th><th>Valor</th></tr></thead>
+<tbody>
+<tr><td>vendas por dia</td><td>receita do dia 20/11</td><td>37.40, com 1 pedido</td></tr>
+<tr><td>por categoria</td><td>padaria e bebidas</td><td>64.50 (13 un) e 31.80 (4 un)</td></tr>
+<tr><td>produto parado</td><td>depois de cadastrar o pão de mel</td><td>1 linha: Pão de mel</td></tr>
+<tr><td>top clientes</td><td>gasto da Ana</td><td>49.40 em 2 pedidos, ticket 24.70</td></tr>
+<tr><td>ticket médio da loja</td><td>receita ÷ pedidos</td><td>96.30 ÷ 4 = 24.08</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A segunda conferência é a que salva. Some as quatro linhas de <code>vendas_do_dia</code> e compare com
+<code>resumo_da_loja</code>: 37.40 + 12.00 + 37.00 + 9.90 = 96.30, igual à receita total. Some as duas
+categorias e compare: 64.50 + 31.80 = 96.30 também. Se os três caminhos não fecharem no mesmo número,
+algum relatório está errado — e o jeito de achar é justamente esse, rodar dois caminhos independentes e
+procurar a diferença.</p>
+
+<dl class="anatomy">
+<dt>create view</dt>
+<dd>O comando que guarda a consulta com nome. O banco guarda o texto, não o resultado.</dd>
+<dt>nome da view</dt>
+<dd>Vale a mesma regra de tabela: minúsculas, sem acento, sem espaço. O nome deve dizer o que o
+relatório responde.</dd>
+<dt>as</dt>
+<dd>Separa o nome da consulta. Sem ele, o comando é recusado.</dd>
+<dt>coluna calculada</dt>
+<dd>Uma expressão com nome: <code>sum(…) as receita</code>. O nome é o que o leitor vê no
+cabeçalho.</dd>
+<dt>select * from view</dt>
+<dd>Como se usa a view depois. Ela roda a consulta guardada na hora, com os dados de agora.</dd>
+<dt>snapshot</dt>
+<dd>O que a view <em>não</em> é: foto congelada do dia. Para isso existe a
+<code>materialized view</code>, que guarda o resultado e precisa ser atualizada.</dd>
+</dl>
+
+<p>Como as views ficam no banco, a Ana pode exportar o resultado para a planilha ou mandar por e-mail,
+sem escrever SQL. No servidor real, o psql faz isso com <code>\copy</code>, que o painel deste guia não
+executa — então o trecho abaixo é uma transcrição de um servidor de verdade, para você ver o
+comando:</p>
+
+<pre class="term">loja=# \copy (select * from clientes_top) to '/home/ana/top-clientes.csv' csv header
+COPY 3
+loja=# \copy (select * from vendas_por_categoria) to '/home/ana/categorias.csv' csv header
+COPY 2</pre>
+
+<p>O <code>COPY 3</code> é a contagem de linhas exportadas: três clientes no primeiro arquivo, duas
+categorias no segundo. Daí em diante o relatório vira planilha, gráfico, e-mail — e a conta continua
+sendo a do banco, não a do olho de quem digitou.</p>
+
+<h2>8. Quando não funciona</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório de cliente conta pedido a mais</p>
+<p>A Ana viu &quot;4 pedidos&quot; para ela, que tem dois, e desconfiou. O join com itens multiplicou as
+linhas: cada item virou uma linha, e <code>count(*)</code> contou linhas, não pedidos. O conserto é
+<code>count(distinct p.id)</code>. A lição geral: sempre que o relatório junta duas tabelas de
+&quot;muitos&quot;, conte com <code>distinct</code> ou pense duas vezes antes de contar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O total do relatório não bate com a soma dos pedidos</p>
+<p>Ela comparou a receita do relatório com a soma de <code>pedidos.total</code> e achou doze reais e
+cinquenta de diferença. Não era erro do relatório: era o pedido 1, gravado com o total errado. Foi a
+primeira vez que o banco dela mostrou um problema em vez de esconder. O conserto do dado é um
+<code>update</code> que recalcula; o conserto do processo é sempre relatar pelos itens.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O produto parado não aparece</p>
+<p>Ela escreveu <code>join</code> em vez de <code>left join</code> e o relatório só listou produtos que
+venderam — o contrário do que ela queria. Com <code>left join</code> mais
+<code>where i.produto_id is null</code>, a lista se inverte e mostra quem não vendeu. E o aviso de
+sempre: se a coluna do <code>left join</code> aparecer num <code>where</code> comum, você transforma o
+<code>left</code> num <code>inner</code> sem perceber.</p>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros de relatório, sintoma e conserto</caption>
+<thead><tr><th>Sintoma</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td>o número é maior que o real</td><td>join multiplicou as linhas</td><td><code>count(distinct …)</code> ou somar em subconsulta</td></tr>
+<tr><td>cada pedido em um grupo sozinho</td><td>agrupou por <code>timestamptz</code> em vez de <code>::date</code></td><td>corte a hora: <code>feito_em::date</code></td></tr>
+<tr><td><code>column &quot;receita&quot; does not exist</code></td><td>usou o alias no <code>where</code></td><td>repita a expressão ou use subconsulta</td></tr>
+<tr><td>produto que vendeu aparece como parado</td><td>filtrou a coluna do <code>left join</code> no <code>where</code></td><td>filtre por <code>is null</code> na chave</td></tr>
+<tr><td>a view antiga continua com o número velho</td><td>era <code>materialized view</code> sem atualizar</td><td><code>refresh materialized view</code></td></tr>
+<tr><td><code>relation &quot;vendas_do_dia&quot; already exists</code></td><td>rodou o script duas vezes</td><td><code>create or replace view</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. O que ficou de aprendizado</h2>
+
+<p>Cinco perguntas, cinco views, três caixas. Vendas por dia exige cortar a hora e contar pedidos com
+<code>distinct</code>. Por categoria exige o segundo join, do item para o produto. Produto parado exige
+<code>left join</code> e o filtro pelo nulo. Top clientes é onde o join multiplica e a contagem mente.
+Ticket médio é divisão com <code>round</code> — e o da loja não é a média dos tickets dos clientes.</p>
+
+<p>Ficou também o hábito de conferir por dois caminhos: a soma dos dias tem de dar a receita total, e a
+soma das categorias também. Quando os três números fecham, o relatório está certo; quando não fecham, a
+diferença aponta o problema. E ficou a decisão mais importante do projeto: relatório se calcula pelos
+itens, nunca pelo total gravado no pedido.</p>
+
+<pre class="term">ana@notebook:~$ psql -h localhost -U ana -d loja -c "select * from resumo_da_loja"
+ receita | pedidos | ticket_medio
+---------+---------+--------------
+   96.30 |       4 |        24.08
+(1 row)</pre>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. Por que o relatório soma
+<code>itens_pedido</code> em vez de <code>pedidos.total</code>?</p>
+<label><input type="radio" name="q1"> porque <code>total</code> é uma coluna mais lenta</label>
+<label><input type="radio" name="q1"> porque <code>total</code> não existe em todas as linhas</label>
+<label><input type="radio" name="q1"> porque <code>total</code> é uma cópia digitada e pode divergir dos itens</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. O que <code>count(distinct p.id)</code> resolve no
+relatório de clientes?</p>
+<label><input type="radio" name="q2"> deixa a consulta mais rápida</label>
+<label><input type="radio" name="q2"> conta pedidos, e não as linhas multiplicadas pelo join</label>
+<label><input type="radio" name="q2"> esconde os pedidos cancelados</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que uma view guarda?</p>
+<label><input type="radio" name="q3"> a consulta, que é recalculada quando alguém consulta</label>
+<label><input type="radio" name="q3"> uma cópia congelada dos dados do dia</label>
+<label><input type="radio" name="q3"> apenas o cabeçalho das colunas</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o relatório</p>
+<div class="ex-code">select p.feito_em::date as dia,
+       count(<input data-answer="distinct"> p.id) as pedidos,
+       sum(i.quantidade * i.preco_unitario) as receita
+from pedidos p
+join itens_pedido i on i.pedido_id = p.id
+group by p.feito_em::date
+order by 1;</div>
+<p class="ex-dica">Dica: sem essa palavra, a contagem conta os itens de cada pedido, e o número sai
+maior que o real. Depois rode <code>select * from vendas_do_dia</code> e confira se o dia 20/11 tem
+1 pedido.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Relatório é uma pergunta traduzida em medida, dimensão, filtro, agrupamento e ordem. Neste projeto as
+cinco perguntas da padaria viraram cinco views — <code>vendas_do_dia</code>,
+<code>vendas_por_categoria</code>, <code>produtos_parados</code>, <code>clientes_top</code> e
+<code>resumo_da_loja</code> — e cada uma se consulta como uma tabela, sempre recalculada. O dinheiro sai
+de <code>sum(quantidade * preco_unitario)</code>, nunca do total gravado no pedido, porque o total é uma
+cópia que pode divergir. Datas se cortam com <code>::date</code>, pedidos se contam com
+<code>count(distinct …)</code>, e produto que não vendeu se acha com <code>left join</code> mais
+<code>is null</code>. E a conferência é sempre por dois caminhos: se a soma dos dias, a soma das
+categorias e o resumo da loja dão o mesmo número, o relatório está contando a verdade.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quando o índice não é usado | Guia PostgreSQL</title>
+<meta name="description" content="O índice existe e o plano insiste em varrer a tabela: tabela pequena, estatística velha, função na coluna e tipo incompatível — como reconhecer cada caso e o que fazer.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Quando o índice <span class="hl">não é usado</span></h1>
+<p class="intro">A Ana criou o índice na coluna <code>cpf</code>, conferiu que ele existe e rodou a busca de
+novo. O plano continua dizendo <code>Seq Scan on cadastros</code>. Ela já sabe ler o plano, então o problema
+não é leitura: é que o banco está <em>decidindo</em> não usar o índice — e ele tem motivos. Nesta aula ela
+passa pelos quatro motivos que explicam quase todos os casos do dia a dia: a tabela é pequena, a estatística
+está velha, a consulta usa uma função na coluna, ou o tipo comparado não bate. E vê também quando varrer a
+tabela inteira é a resposta certa.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Como confirmar, no plano, se o índice foi usado ou não.</li>
+  <li>Por que uma tabela de quatro linhas nunca precisa de índice — e como provar isso sem mexer na
+  tabela.</li>
+  <li>O que <code>analyze</code> faz e por que sem estatística o plano fica caro e torto.</li>
+  <li>Por que <code>upper(nome)</code> no filtro derruba o índice em <code>nome</code>.</li>
+  <li>O erro <code>operator does not exist: text = bigint</code> e o conserto que não conserta.</li>
+  <li>Quando o <code>Seq Scan</code> é a escolha certa e não há nada para arrumar.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o índice existe e a consulta continua varrendo</h2>
+
+<p>O comando <code>create index cadastros_cpf_idx on cadastros (cpf);</code> respondeu <code>CREATE
+INDEX</code>. Não houve erro, não houve aviso. A Ana confere com <code>\d cadastros</code> e lá está o índice,
+com nome e tudo. Então ela roda a busca do cliente e o plano responde:</p>
+
+<p><code>Seq Scan on cadastros</code>. Varredura completa, três mil linhas lidas, o índice parado ali sem
+serventia.</p>
+
+<p>É tentador concluir que o banco está quebrado ou que “o índice não funciona”. Não é isso. O planejador
+compara custos: ele estima quanto custa varrer a tabela e quanto custa entrar pelo índice, e escolhe o mais
+barato segundo as estimativas que tem. Se a escolha parece absurda, quase sempre é porque as estimativas
+estão erradas, ou porque o índice realmente não serve para aquela condição.</p>
+
+<p>São quatro suspeitos, e todos se confirmam olhando o plano:</p>
+
+<ul>
+  <li><strong>A tabela é pequena.</strong> Ler uma página é mais barato que consultar um índice.</li>
+  <li><strong>A estatística está velha.</strong> O banco não sabe quantas linhas o filtro devolve.</li>
+  <li><strong>Há uma função na coluna.</strong> O índice guarda o valor cru, não o resultado da função.</li>
+  <li><strong>O tipo não bate.</strong> Comparar texto com número não usa o índice de texto.</li>
+</ul>
+
+<h2>2. O plano é a testemunha: leia o nó, não o palpite</h2>
+
+<p>Antes de investigar, é preciso saber o que está sendo acusado. No plano, cada linha indentada é um
+<em>nó</em>, e o nome do nó diz o que ele faz. Se em nenhum lugar aparecer “Index” no nome, o índice não foi
+usado. Se aparecer, foi — e o problema é outro.</p>
+
+<dl class="anatomy">
+<dt>Seq Scan</dt>
+<dd>Varredura sequencial: lê a tabela inteira, página por página, testando o filtro em cada linha.</dd>
+<dt>Index Scan</dt>
+<dd>Entra pelo índice, acha as posições das linhas e vai buscá-las na tabela. É o “índice usado” clássico.</dd>
+<dt>Index Only Scan</dt>
+<dd>Ainda melhor: todas as colunas pedidas estão no índice, e ele nem precisa ir à tabela.</dd>
+<dt>Bitmap Index Scan</dt>
+<dd>Lê o índice e monta um mapa das páginas que interessam, sem buscar as linhas ainda.</dd>
+<dt>Bitmap Heap Scan</dt>
+<dd>Usa esse mapa para visitar as páginas em ordem. Bom para muitas linhas, caro para poucas.</dd>
+<dt>Index Cond</dt>
+<dd>A condição que foi resolvida <em>pelo índice</em>. É a prova de que ele trabalhou.</dd>
+<dt>Filter</dt>
+<dd>A condição testada linha por linha depois de ler. É o oposto: significa que o índice não ajudou ali.</dd>
+<dt>Recheck Cond</dt>
+<dd>O bitmap é aproximado; esta linha confirma a condição ao visitar cada página.</dd>
+</dl>
+
+<p>Guarde o par <code>Index Cond</code> / <code>Filter</code>. Quando a condição aparece como
+<code>Index Cond</code>, o índice filtrou. Quando aparece como <code>Filter</code>, o banco leu tudo e só
+depois separou. A mesma consulta pode mostrar um ou outro dependendo do tipo do dado — e é essa diferença
+que as seções seguintes investigam.</p>
+
+<h2>3. Suspeito 1: a tabela é pequena demais</h2>
+
+<p>A primeira explicação é a mais simples e a que mais aparece em quem está começando: a tabela de teste é
+minúscula. A <code>produtos</code> do guia tem quatro linhas, todas na mesma página de oito mil bytes. Para
+responder “quais produtos custam 18,50?”, ler essa página inteira custa quase nada; ir ao índice, achar a
+posição e voltar à tabela custa mais.</p>
+
+<div class="trypg" data-goal="texto:Index Scan using produtos_preco_idx;;texto:Index Cond: (preco = 18.50)">
+  <p class="try-task">Crie o índice em <code>preco</code>, atualize a estatística e veja o plano: mesmo com o
+  índice pronto, o banco varre a tabela. Depois prove que o índice existe e funciona desligando a varredura
+  com <code>set enable_seqscan = off;</code> — o plano passa a mostrar
+  <code>Index Scan using produtos_preco_idx</code>.</p>
+<pre class="sql">reset all;
+create index produtos_preco_idx on produtos (preco);
+analyze produtos;
+explain select * from produtos where preco = 18.50;</pre>
+<pre class="out">
+RESET
+CREATE INDEX
+ANALYZE
+QUERY PLAN
+-------------------------------------------------------
+Seq Scan on produtos  (cost=0.00..1.05 rows=1 width=36)
+  Filter: (preco = 18.50)
+(2 rows)
+</pre>
+<pre class="solucao">reset all;
+create index produtos_preco_idx on produtos (preco);
+analyze produtos;
+set enable_seqscan = off;
+explain select * from produtos where preco = 18.50;
+reset enable_seqscan;</pre>
+</div>
+
+<p>Compare os dois custos. A varredura custa <code>0.00..1.05</code>; o índice custa <code>0.13..8.15</code>
+— quase oito vezes mais. Não há erro nenhum aí: o banco está sendo econômico. Em uma tabela de quatro linhas,
+o índice é peso morto, e o planejador sabe disso.</p>
+
+<p>Repare também no <code>reset all;</code> da primeira linha e no <code>reset enable_seqscan;</code> do fim
+da solução. O primeiro desfaz qualquer opção que outra caixa tenha deixado ligada nesta sessão; o segundo
+devolve a configuração ao normal depois da experiência. Desligar a varredura sequencial é uma ferramenta de
+investigação, não um ajuste de produção: com ela desligada em um servidor inteiro, toda consulta que deveria
+varrer passa a pagar o custo de um índice — inclusive as que leem a tabela toda.</p>
+
+<p>A lição prática é sobre o <em>tamanho da tabela de teste</em>. Se você cria um índice em uma tabela de
+cinco linhas e o plano ignora o índice, você não descobriu um bug: descobriu que a tabela é pequena. Teste
+com uma massa de dados parecida com a real — algumas centenas de linhas já bastam para o comportamento
+mudar.</p>
+
+<h2>4. Suspeito 2: a estatística está velha</h2>
+
+<p>Para comparar custos, o planejador precisa de números: quantas linhas a tabela tem, quantas páginas ocupa,
+quantos valores distintos existem em cada coluna, qual o tamanho médio de uma linha. Esses números ficam
+guardados e são atualizados pelo comando <code>analyze</code> (e pelo autovacuum, que roda sozinho de tempo
+em tempo). Sem eles, o banco chuta — e chuta mal.</p>
+
+<div class="trypg" data-goal="texto:Index Scan using cadastros_cpf_idx;;texto:rows=1 width=28">
+  <p class="try-task">Crie a tabela de três mil cadastros com o índice em <code>cpf</code>, mas <em>sem</em>
+  atualizar a estatística: o plano estima 15 linhas e escolhe um caminho mais caro
+  (<code>Bitmap Heap Scan</code>, custo <code>26.58</code>). Acrescente um <code>analyze cadastros;</code>
+  antes do <code>explain</code> e veja o plano virar <code>Index Scan using cadastros_cpf_idx</code> com
+  <code>rows=1 width=28</code>.</p>
+<pre class="sql">reset all;
+create table cadastros (id serial primary key, cpf text, nome text);
+insert into cadastros (cpf, nome) select (10000000000 + g)::text, 'cliente ' || g from generate_series(1, 3000) g;
+create index cadastros_cpf_idx on cadastros (cpf);
+explain select * from cadastros where cpf = '10000000777';</pre>
+<pre class="out">
+RESET
+CREATE TABLE
+INSERT 0 3000
+CREATE INDEX
+QUERY PLAN
+-------------------------------------------------------------------------------
+Bitmap Heap Scan on cadastros  (cost=4.40..26.58 rows=15 width=68)
+  Recheck Cond: (cpf = '10000000777'::text)
+  -&gt;  Bitmap Index Scan on cadastros_cpf_idx  (cost=0.00..4.39 rows=15 width=0)
+        Index Cond: (cpf = '10000000777'::text)
+(4 rows)
+</pre>
+<pre class="solucao">reset all;
+create table cadastros (id serial primary key, cpf text, nome text);
+insert into cadastros (cpf, nome) select (10000000000 + g)::text, 'cliente ' || g from generate_series(1, 3000) g;
+create index cadastros_cpf_idx on cadastros (cpf);
+analyze cadastros;
+explain select * from cadastros where cpf = '10000000777';</pre>
+</div>
+
+<p>Leia as duas versões com atenção, porque a diferença é instrutiva. Sem estatística, o plano é
+<code>Bitmap Heap Scan on cadastros (cost=4.40..26.58 rows=15 width=68)</code>: o banco imagina que virão 15
+linhas, monta um mapa de páginas e depois as visita. Com <code>analyze</code>, o mesmo comando vira
+<code>Index Scan using cadastros_cpf_idx (cost=0.28..8.30 rows=1 width=28)</code> — três vezes mais barato,
+porque agora ele sabe que a resposta tem exatamente uma linha.</p>
+
+<p>Note também o <code>width</code>: 68 sem estatística, 28 com ela. O <code>width</code> é o tamanho médio
+de uma linha, em bytes, e o banco também não sabia disso; chutou largo. Estimativa larga empurra o custo para
+cima e pode fazer o planejador preferir planos que leem menos dados — como o bitmap —, que em três mil linhas
+é exatamente o caminho mais lento.</p>
+
+<p>Um detalhe que confunde: neste caso o índice <em>foi</em> usado, só que por dentro de um
+<code>Bitmap Index Scan</code>, e o custo final ficou três vezes maior. É a mesma família de problema — plano
+escolhido com informação errada. Em tabelas maiores e filtros diferentes, a estatística velha leva o
+planejador ao extremo oposto: ele abandona o índice de vez e varre tudo. Nos dois casos, o primeiro comando a
+tentar é <code>analyze nome_da_tabela;</code>, seguido do <code>explain</code> de novo.</p>
+
+<p>Por que a estatística fica velha? Porque ela é uma fotografia, não um espelho. Toda vez que você carrega
+uma planilha com dez mil linhas novas, a fotografia envelhece. O autovacuum tira outra foto de tempos em
+tempos, e é por isso que em produção o problema aparece principalmente logo depois de uma carga grande. Se
+você acabou de importar dados e o plano está estranho, <code>analyze</code> é o primeiro suspeito da
+lista.</p>
+
+<h2>5. Suspeito 3: a consulta usa uma função na coluna</h2>
+
+<p>O terceiro motivo é o mais silencioso, porque não há erro nem aviso: a consulta roda, devolve o resultado
+certo, e simplesmente não usa o índice. A causa é uma função aplicada à coluna no <code>where</code>.</p>
+
+<p>Um índice comum em <code>nome</code> guarda, em ordem, os valores da coluna <code>nome</code>:
+<code>'cliente 1'</code>, <code>'cliente 10'</code>, <code>'cliente 100'</code>… Quando a consulta pergunta
+por <code>upper(nome) = 'CLIENTE 777'</code>, ela não está pedindo o valor de <code>nome</code>: está pedindo
+o resultado de uma conta feita em cima dele. Para o índice, é outra coisa — e o banco não tem como saber onde
+essa outra coisa mora.</p>
+
+<pre class="term">Seq Scan on cadastros  (cost=0.00..68.00 rows=15 width=28)
+  Filter: (upper(nome) = 'CLIENTE 777'::text)
+(2 rows)</pre>
+
+<p>Três mil linhas lidas, uma devolvida, e o <code>Filter</code> ali no lugar do <code>Index Cond</code>.
+Agora a mesma busca, sem a função:</p>
+
+<pre class="term">Index Scan using cadastros_nome_idx on cadastros  (cost=0.28..8.30 rows=1 width=28)
+  Index Cond: (nome = 'cliente 777'::text)
+(2 rows)</pre>
+
+<p>Mesma tabela, mesmo índice, plano radicalmente diferente. A diferença é que agora a condição é sobre a
+coluna crua, e o índice sabe responder a isso.</p>
+
+<p>Há dois consertos possíveis, e a escolha depende do que a consulta precisa. O primeiro é tirar a função do
+<code>where</code>: se a aplicação grava os nomes em minúsculas, compare em minúsculas. O segundo é criar um
+índice sobre a expressão — <code>create index … on cadastros (upper(nome))</code> —, e aí o índice guarda
+justamente o resultado da conta. Esse segundo caminho tem regras próprias, explicadas na aula de
+<a href="indice-de-expressao.html">índice de expressão</a>.</p>
+
+<h2>6. Suspeito 4: o tipo não bate</h2>
+
+<p>O quarto suspeito é o único dos quatro que às vezes aparece como erro na sua cara. O <code>cpf</code> da
+tabela é <code>text</code>, porque tem zeros à esquerda e ninguém quer perdê-los. Se a consulta comparar com
+um número sem aspas, o banco não encontra operador que compare texto com número:</p>
+
+<pre class="term">ERROR:  operator does not exist: text = bigint
+DETAIL:  No operator of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 1: explain select * from cadastros where cpf = 10000000777
+                                                  ^</pre>
+
+<p>Leia o <code>HINT</code> com desconfiança: ele sugere um <em>cast</em>, ou seja, converter um dos lados
+para o outro tipo. Converter funciona — o erro some —, mas costuma ser o conserto errado para o nosso caso,
+porque a conversão é aplicada à coluna, e coluna convertida não usa índice. A caixa abaixo mostra o caminho
+que funciona.</p>
+
+<div class="trypg" data-goal="texto:Index Scan using cadastros_cpf_idx;;texto:Index Cond: (cpf = '10000000777'::text)">
+  <p class="try-task">O comando com o número sem aspas nem chega a ser planejado: dá
+  <code>ERROR: operator does not exist: text = bigint</code>. Corrija pondo o CPF entre aspas simples, como
+  texto que ele é, e o plano passa a usar o índice com <code>Index Cond: (cpf =
+  '10000000777'::text)</code>.</p>
+<pre class="sql">reset all;
+create table cadastros (id serial primary key, cpf text, nome text);
+insert into cadastros (cpf, nome) select (10000000000 + g)::text, 'cliente ' || g from generate_series(1, 3000) g;
+create index cadastros_cpf_idx on cadastros (cpf);
+analyze cadastros;
+explain select * from cadastros where cpf = 10000000777;</pre>
+<pre class="out">
+RESET
+CREATE TABLE
+INSERT 0 3000
+CREATE INDEX
+ANALYZE
+ERROR:  operator does not exist: text = bigint
+DETAIL:  No operator of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 1: explain select * from cadastros where cpf = 10000000777
+                                                  ^
+</pre>
+<pre class="solucao">reset all;
+create table cadastros (id serial primary key, cpf text, nome text);
+insert into cadastros (cpf, nome) select (10000000000 + g)::text, 'cliente ' || g from generate_series(1, 3000) g;
+create index cadastros_cpf_idx on cadastros (cpf);
+analyze cadastros;
+explain select * from cadastros where cpf = '10000000777';</pre>
+</div>
+
+<p>Agora o caminho do <em>cast</em>, que faz o erro desaparecer sem trazer o índice de volta:</p>
+
+<pre class="term">Seq Scan on cadastros  (cost=0.00..75.50 rows=15 width=28)
+  Filter: ((cpf)::bigint = '10000000777'::bigint)
+(2 rows)</pre>
+
+<p>O <code>(cpf)::bigint</code> quer dizer “converta cada <code>cpf</code> para número e só então compare”.
+Cada uma das três mil linhas passa por essa conversão antes do teste, e o índice — que está ordenado por
+texto — não serve para nada. Custo <code>75.50</code> contra <code>8.30</code> do caminho com aspas: nove
+vezes mais caro por causa de duas aspas.</p>
+
+<p>A regra de bolso: compare coluna com valor do <em>mesmo tipo</em>. Se a coluna é texto, o valor vai entre
+aspas. Se é número, sem aspas. Quando a aplicação recebe o CPF como número e precisa buscar, converta o valor
+recebido na aplicação — não a coluna na consulta.</p>
+
+<h2>7. O mapa dos quatro suspeitos</h2>
+
+<p>Com o plano na mão, a pergunta deixa de ser “por que não usa?” e passa a ser “qual dos quatro?”. A tabela
+abaixo é o atalho, na ordem em que vale a pena testar — do mais barato de verificar ao mais trabalhoso.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que o plano mostra, qual é o suspeito e o primeiro teste</caption>
+<thead><tr><th>O que você vê</th><th>Suspeito</th><th>Primeiro teste</th></tr></thead>
+<tbody>
+<tr><td><code>Seq Scan</code> em tabela com poucas linhas</td><td>Tabela pequena</td><td>Nada a fazer; teste com massa realista</td></tr>
+<tr><td><code>rows</code> estimado muito longe do real</td><td>Estatística velha</td><td><code>analyze tabela;</code> e repetir</td></tr>
+<tr><td><code>Bitmap Heap Scan</code> para devolver uma linha</td><td>Estatística velha</td><td><code>analyze tabela;</code> e comparar custos</td></tr>
+<tr><td><code>Filter</code> citando <code>upper</code>, <code>lower</code>, <code>date(</code></td><td>Função na coluna</td><td>Reescrever a condição sem função</td></tr>
+<tr><td><code>Filter</code> com <code>::</code> na coluna</td><td>Tipo convertido à força</td><td>Comparar com o valor do tipo certo</td></tr>
+<tr><td><code>ERROR: operator does not exist</code></td><td>Tipo incompatível</td><td>Ajustar o literal, não a coluna</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que os quatro suspeitos deixam marcas diferentes. Tabela pequena deixa um <code>Seq Scan</code>
+barato e sem drama. Estatística velha deixa um plano plausível com números esquisitos. Função e cast deixam
+um <code>Filter</code> que poderia ser <code>Index Cond</code>. Ler essa marca é mais rápido que tentar
+lembrar de todas as regras.</p>
+
+<h2>8. Quando o Seq Scan é a resposta certa</h2>
+
+<p>Nem toda varredura é problema. Se a consulta precisa de metade das linhas de uma tabela — um relatório do
+tipo “todos os pedidos de hoje”, em uma tabela onde hoje é a maioria —, entrar pelo índice e voltar à tabela
+para cada linha custa mais que ler tudo de uma vez, em ordem, aproveitando o disco. O planejador sabe disso e
+escolhe a varredura.</p>
+
+<p>O mesmo vale para tabelas pequenas, como a <code>produtos</code> de quatro linhas: qualquer índice ali é
+enfeite. E vale para consultas que já pedem a tabela inteira, sem <code>where</code>, onde não há o que
+filtrar.</p>
+
+<p>A consequência prática é que “o plano mostra Seq Scan” não é um diagnóstico, é uma observação. O
+diagnóstico vem junto com o tamanho da tabela e o número de linhas devolvidas. Varredura em tabela de quatro
+linhas: normal. Varredura em tabela de três mil linhas que devolve uma: suspeito. Varredura em tabela de três
+mil linhas que devolve duas mil: provavelmente a melhor escolha possível.</p>
+
+<p>É também por isso que o índice não é gratuito. Ele ocupa espaço em disco, precisa ser atualizado a cada
+<code>insert</code>, <code>update</code> e <code>delete</code>, e às vezes atrapalha. Criar índice em toda
+coluna “por garantia” deixa as escritas mais lentas sem acelerar leitura nenhuma. O índice bom é o que serve
+a uma consulta concreta.</p>
+
+<h2>9. Cenários do balcão</h2>
+
+<div class="cenario">
+<p class="cen-titulo">“Criei o índice e o plano não mudou nada”</p>
+<p>Comece contando as linhas da tabela: <code>select count(*) from cadastros;</code>. Se for dezenas, o
+planejador está certo e não há o que consertar. Se for milhares, rode <code>analyze cadastros;</code> e repita
+o <code>explain</code>. Só depois disso vale investigar função e tipo. Nove entre dez casos se resolvem nessa
+ordem, e nenhum deles exige reiniciar o banco.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“Depois da importação da planilha ficou lento”</p>
+<p>Carga grande envelhece a estatística de uma vez. O sintoma típico é um plano com <code>rows</code>
+estimado muito menor que a realidade, ou um <code>Bitmap Heap Scan</code> devolvendo uma linha. Rode
+<code>analyze</code> na tabela carregada e compare os custos antes e depois. Se a importação for rotina,
+vale rodar <code>analyze</code> logo ao fim dela, em vez de esperar o autovacuum.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“A busca por nome não usa o índice, mas a por CPF usa”</p>
+<p>Duas consultas, mesma tabela, planos diferentes: a diferença costuma estar na condição. A busca por CPF
+compara a coluna crua com um texto entre aspas — índice. A busca por nome, se passar por
+<code>upper</code>, <code>lower</code> ou qualquer conta, vira <code>Filter</code> — sem índice. Compare as
+duas condições lado a lado no plano: é a diferença entre <code>Index Cond</code> e
+<code>Filter</code>.</p>
+</div>
+
+<h2>10. Referência, exercício e quiz</h2>
+
+<p>Os comandos que resolvem os quatro suspeitos são poucos. Vale decorar a coluna da esquerda; o resto se
+consulta.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os comandos desta aula e o que cada um faz</caption>
+<thead><tr><th>Comando</th><th>O que faz</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td><code>analyze tabela;</code></td><td>Atualiza a estatística que o planejador usa</td><td>É leitura; pode rodar a qualquer momento</td></tr>
+<tr><td><code>analyze;</code></td><td>Atualiza a estatística do banco inteiro</td><td>Pode demorar em banco grande</td></tr>
+<tr><td><code>set enable_seqscan = off;</code></td><td>Proíbe a varredura, para provar que o índice existe</td><td>Só para investigar; nunca em produção</td></tr>
+<tr><td><code>reset all;</code></td><td>Desfaz os <code>set</code> da sessão</td><td>Não muda dados nem índices</td></tr>
+<tr><td><code>explain</code></td><td>Mostra o plano sem executar</td><td>Não mede tempo; para isso, <code>analyze</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Atualize a estatística</p>
+<p>O plano da busca por CPF está com estimativa errada. Complete a linha que atualiza a estatística da tabela
+antes do <code>explain</code>.</p>
+<div class="ex-code">create table cadastros (id serial primary key, cpf text, nome text);
+insert into cadastros (cpf, nome) select (10000000000 + g)::text, 'cliente ' || g from generate_series(1, 3000) g;
+create index cadastros_cpf_idx on cadastros (cpf);
+analyze <input data-answer="cadastros">;
+explain select * from cadastros where cpf = '10000000777';</div>
+<p class="ex-dica">Dica: é o nome da tabela, sem ponto e vírgula dentro do campo. Sem o <code>analyze</code>,
+o plano estima 15 linhas e escolhe um <code>Bitmap Heap Scan</code> três vezes mais caro.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Você criou um índice em <code>preco</code> e o plano
+mostra <code>Seq Scan</code> em uma tabela de quatro linhas. O que está acontecendo?</p>
+<label><input type="radio" name="q1"> o índice foi criado errado e precisa ser recriado</label>
+<label><input type="radio" name="q1"> o banco compara custos e ler uma página é mais barato que usar o
+índice</label>
+<label><input type="radio" name="q1"> o PostgreSQL só usa índices em tabelas com mais de mil linhas</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>analyze cadastros;</code> faz?</p>
+<label><input type="radio" name="q2"> apaga as linhas duplicadas da tabela</label>
+<label><input type="radio" name="q2"> reconstrói todos os índices da tabela</label>
+<label><input type="radio" name="q2"> atualiza as estatísticas que o planejador usa para estimar linhas e
+custos</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>where upper(nome) = 'CLIENTE 777'</code>
+não usa o índice em <code>nome</code>?</p>
+<label><input type="radio" name="q3"> o índice guarda o valor da coluna, e a consulta pede o resultado de uma
+função aplicada a ela</label>
+<label><input type="radio" name="q3"> funções em <code>where</code> são proibidas pelo PostgreSQL</label>
+<label><input type="radio" name="q3"> o índice só funciona com números</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Quando o plano mostra <code>Seq Scan</code> e você esperava um índice, há quatro explicações para
+investigar, sempre nesta ordem: a tabela é pequena (nada a fazer, o banco está certo); a estatística está
+velha (rode <code>analyze tabela;</code> e repita o <code>explain</code>); a condição usa uma função ou um
+cast na coluna (reescreva para comparar a coluna crua); ou o tipo do valor não bate com o da coluna (ajuste o
+literal, não a coluna).</p>
+
+<p>O plano é a testemunha: <code>Index Cond</code> significa que o índice filtrou, <code>Filter</code>
+significa que o banco leu tudo e separou depois. E <code>set enable_seqscan = off;</code> serve para provar
+que o índice existe e funciona — não para deixar ligado, porque ele obriga toda consulta a pagar o preço de
+um índice, inclusive as que deveriam ler a tabela inteira.</p>
+
+<p>Por fim, varrer não é defeito. Em tabelas pequenas e em consultas que devolvem boa parte das linhas, o
+<code>Seq Scan</code> é a escolha mais barata, e o índice só atrapalharia as escritas. O trabalho do índice é
+servir a uma consulta concreta — e o do plano é mostrar se ele está servindo.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

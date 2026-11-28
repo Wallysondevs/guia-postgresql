@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RETURNING | Guia PostgreSQL</title>
+<meta name="description" content="O RETURNING na prática: devolver o id do INSERT, ver o que o UPDATE mudou com old e new, recuperar o que o DELETE apagou e por que isso substitui o lastval().">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O <span class="hl">RETURNING</span></h1>
+<p class="intro">A Ana cadastrou o cliente novo e a aplicação precisa do número que o banco gerou para gravar
+o endereço dele. Antes, isso dava um <code>INSERT</code>, depois um <code>SELECT</code> para descobrir o
+<code>id</code> — duas idas ao banco e uma janela para dar errado no meio. O PostgreSQL resolve com uma
+cláusula só: o <code>RETURNING</code>, que faz o próprio comando devolver as linhas que acabou de gravar,
+mudar ou apagar. Nesta aula a Ana usa o <code>RETURNING</code> nos três comandos e entende por que ele é o
+jeito certo de conversar com o banco a partir de um programa.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>RETURNING</code> devolve e onde ele entra na frase do comando.</li>
+  <li>Como pegar o <code>id</code> gerado por um <code>INSERT</code> sem um segundo comando.</li>
+  <li>Como ver o valor antigo e o novo de um <code>UPDATE</code>, lado a lado.</li>
+  <li>Como recuperar as linhas que um <code>DELETE</code> apagou.</li>
+  <li>Por que <code>lastval()</code> e <code>select max(id)</code> são apostas, e o <code>RETURNING</code>
+  não.</li>
+  <li>Quando o <code>RETURNING</code> não é a ferramenta certa.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o id que a aplicação precisa</h2>
+
+<p>O cliente novo se chama Davi, mora em Santos e quer receber o pedido em casa. A Ana digita o
+<code>INSERT</code> na tabela <code>clientes</code> e o banco responde <code>INSERT 0 1</code> — “uma linha
+inserida”. Ótimo. Mas a aplicação que ela está escrevendo precisa do número do Davi: é com ele que o endereço
+vai ser gravado, é com ele que o pedido vai ser ligado ao cliente. E esse número o banco inventou sozinho, na
+sequência do <code>id</code>.</p>
+
+<p>O jeito antigo era perguntar depois: rodar <code>select lastval()</code> para saber o último valor da
+sequência, ou <code>select max(id) from clientes</code> para adivinhar o maior id. Os dois funcionam quando
+existe uma pessoa digitando no terminal e mais ninguém mexendo no banco — ou seja, quase nunca. Com duas
+sessões inserindo ao mesmo tempo, o <code>lastval()</code> devolve o número da <em>sua</em> sessão (ainda bem),
+mas o <code>max(id)</code> devolve o maior id da tabela, que pode ser o da outra pessoa.</p>
+
+<p>O <code>RETURNING</code> elimina a segunda pergunta: o próprio <code>INSERT</code> devolve o que gravou. Uma
+ida ao banco, uma resposta, nenhuma janela entre uma coisa e outra. É por isso que, em código de aplicação,
+<code>insert … returning id</code> é o padrão — e o <code>lastval()</code> virou coisa de sessão interativa.</p>
+
+<h2>2. O RETURNING em uma frase</h2>
+
+<p><code>RETURNING</code> é a cláusula que transforma um comando de escrita em comando que também devolve
+resultado. Ela vai no fim da frase, depois do <code>WHERE</code>, e recebe uma lista de colunas ou expressões —
+como a lista do <code>SELECT</code>. O que ela devolve são as linhas <em>depois</em> da mudança (no
+<code>UPDATE</code>, o valor novo; no <code>DELETE</code>, a linha que existia antes de sumir).</p>
+
+<dl class="anatomy">
+<dt>returning id</dt>
+<dd>Devolve a coluna <code>id</code> das linhas afetadas. Pode ser uma lista: <code>returning id, nome</code>.</dd>
+<dt>returning *</dt>
+<dd>Devolve todas as colunas da linha — útil para inspecionar, ruim para contrato de aplicação.</dd>
+<dt>returning old.preco</dt>
+<dd>No <code>UPDATE</code>, o valor de antes da mudança. A palavra <code>old</code> é o apelido da linha
+antiga.</dd>
+<dt>returning new.preco</dt>
+<dd>O valor depois da mudança. Sem apelido, o nome da coluna sozinho já é o valor novo.</dd>
+<dt>returning … as nome</dt>
+<dd>Renomeia a coluna no resultado. Sem apelido, uma expressão ganha um nome feio ou
+<code>?column?</code>.</dd>
+</dl>
+
+<p>Três detalhes que economizam confusão. Primeiro: o <code>RETURNING</code> não muda o que o comando faz —
+ele grava igual, e ainda devolve. Segundo: a lista pode ter expressões, não só colunas
+(<code>returning preco * 2 as dobrado</code>). Terceiro: se o comando não afetar nenhuma linha, o
+<code>RETURNING</code> devolve zero linhas — e isso é informação, como o <code>UPDATE 0</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que o RETURNING devolve em cada comando</caption>
+<thead><tr><th>Comando</th><th>As linhas devolvidas são…</th><th>Uso típico</th></tr></thead>
+<tbody>
+<tr><td><code>insert</code></td><td>as linhas que acabaram de entrar, com os valores gerados</td><td>pegar o <code>id</code> novo, conferir o <code>default</code></td></tr>
+<tr><td><code>update</code></td><td>as linhas como ficaram depois da mudança</td><td>mostrar o preço novo, conferir quantas mudaram</td></tr>
+<tr><td><code>delete</code></td><td>as linhas como estavam antes de sair</td><td>guardar o que foi apagado, devolver ao usuário</td></tr>
+<tr><td><code>on conflict</code></td><td>as linhas inseridas ou atualizadas</td><td>saber se foi inserção ou atualização</td></tr>
+<tr><td>nenhuma linha afetada</td><td>zero linhas</td><td>detectar que o filtro não casou</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>3. INSERT com RETURNING: o id que o banco inventou</h2>
+
+<p>O caso mais comum de todos. A tabela tem <code>id serial primary key</code>: o banco preenche esse campo
+sozinho, com o próximo número da sequência. Quem insere não sabe qual será — e precisa saber, para ligar o
+registro a outros. O <code>returning id</code> devolve exatamente esse número, sem consulta extra.</p>
+
+<p>A caixa abaixo cadastra o Davi do jeito que dá errado: sem <code>RETURNING</code>. O banco responde só
+<code>INSERT 0 1</code>, e a aplicação fica sem o número. Acrescente a cláusula e veja a linha aparecer.</p>
+
+<div class="trypg" data-goal="texto:Davi;;valor:select id from clientes where email = 'davi@loja.test'=4;;valor:select count(*) from clientes=4">
+  <p class="try-task">Cadastre o Davi e faça o comando devolver o <code>id</code> e o <code>nome</code> dele.
+  O painel tem de mostrar a linha do Davi e o <code>id</code> tem de ser 4.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Davi',
+  'davi@loja.test', 'Santos');</pre>
+<pre class="out">
+INSERT 0 1
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Davi',
+  'davi@loja.test', 'Santos')
+returning id, nome;</pre>
+</div>
+
+<p>Sem o <code>RETURNING</code>, a saída é uma linha só: <code>INSERT 0 1</code>. Com ele, a saída vira uma
+tabela de uma linha, com as colunas que você pediu — <code>4 | Davi</code> — e a contagem de clientes vai a 4.
+A aplicação recebe esse resultado como recebe um <code>SELECT</code>: uma linha, um campo, pronto para usar na
+próxima instrução.</p>
+
+<p>Há um segundo ganho, menos óbvio: o <code>RETURNING</code> mostra o que os <code>default</code> fizeram.
+A coluna <code>criado_em</code> tem <code>default now()</code>, preenchida pelo banco no momento da inserção.
+Com <code>returning criado_em</code>, a aplicação recebe a data exata que ficou gravada, sem precisar supor o
+fuso do servidor nem rodar uma consulta depois. O mesmo vale para qualquer coluna calculada por gatilho: o
+valor devolvido é o valor final, o que está no disco.</p>
+
+<p>Note que o <code>id</code> é 4 porque a semente traz três clientes. Em produção, o número é qualquer um: a
+sequência não promete começar em 1 nem ser contínua. Por isso o certo é <em>usar</em> o valor devolvido, nunca
+supor qual será. E note também que o <code>returning *</code> traria a coluna <code>criado_em</code>, com a
+data e hora do servidor — útil para conferir o <code>default now()</code>, ruim para deixar em código que
+espera um formato fixo.</p>
+
+<h2>4. UPDATE com RETURNING: o antes e o depois</h2>
+
+<p>No <code>UPDATE</code>, o <code>RETURNING</code> devolve as linhas já alteradas. Isso resolve uma dúvida
+clássica: “mudou mesmo?”. Em vez de rodar o <code>UPDATE</code> e depois um <code>SELECT</code> para conferir,
+o próprio comando mostra o resultado — e mostra <em>linha por linha</em>, o que é ótimo quando o filtro pega
+várias.</p>
+
+<p>Desde o PostgreSQL 18 dá para pedir as duas versões na mesma linha: <code>returning old.preco as antes,
+new.preco as depois</code>. O <code>old</code> é a linha como estava, o <code>new</code> é como ficou. Sem
+apelido, o nome da coluna sozinho já significa o valor novo — que é o comportamento antigo e continua valendo.</p>
+
+<div class="trypg" data-goal="texto:antes;;texto:0.99;;texto:20.35">
+  <p class="try-task">Reajuste em 10% os produtos da categoria <code>padaria</code> e devolva, para cada um,
+  o preço de antes (<code>old.preco</code>) e o de depois (<code>new.preco</code>). O painel tem de mostrar a
+  coluna <code>antes</code> e os preços 0,99 e 20,35.</p>
+<pre class="sql">update produtos
+set preco = round(preco * 1.1, 2)
+where categoria = 'padaria';</pre>
+<pre class="out">
+UPDATE 2
+</pre>
+<pre class="solucao">update produtos
+set preco = round(preco * 1.1, 2)
+where categoria = 'padaria'
+returning
+  old.preco as antes,
+  new.preco as depois;</pre>
+</div>
+
+<p>Sem o <code>RETURNING</code>, o painel mostra só <code>UPDATE 2</code>. Com ele, aparecem duas linhas com
+quatro colunas: o pão foi de 0,90 para 0,99 e o bolo de 18,50 para 20,35. Quem lê o resultado vê a mudança
+inteira, e a aplicação pode usar o valor novo sem consultar de novo.</p>
+
+<p>Um uso prático dessa combinação: disparar um aviso quando o preço sobe acima de um limite. A consulta
+<code>returning nome, old.preco, new.preco</code> já entrega tudo o que o aviso precisa — nome, de quanto para
+quanto. O mesmo vale para auditoria: com o resultado na mão, você grava uma linha na tabela de histórico sem
+depender de um <code>SELECT</code> que pode encontrar o dado já mudado por outra sessão.</p>
+
+<h2>5. DELETE com RETURNING: o que saiu, antes de sumir</h2>
+
+<p>Apagar e devolver parece contradição, mas é o caso mais útil de todos. O <code>DELETE … RETURNING</code>
+devolve a linha como ela estava no instante anterior à exclusão. É assim que um sistema sério faz “desfazer”:
+guarda a linha devolvida numa tabela de lixeira, com data e autor, antes de o dado sair de vez.</p>
+
+<p>Também serve para conversar com quem está usando. “Apaguei o pedido 4, era o suco de 9,90, do cliente 3” é
+uma frase que o <code>RETURNING</code> torna automática — em vez de um <code>SELECT</code> antes (que pode
+achar outro estado) e um <code>DELETE</code> depois.</p>
+
+<div class="trypg" data-goal="texto:aberto;;texto:9.90;;valor:select count(*) from pedidos=3">
+  <p class="try-task">Apague o pedido 4 e faça o comando devolver o <code>id</code>, o <code>status</code> e o
+  <code>total</code> do que foi apagado. O painel tem de mostrar o status <code>aberto</code> e o total
+  9,90.</p>
+<pre class="sql">delete from pedidos
+where id = 4;</pre>
+<pre class="out">
+DELETE 1
+</pre>
+<pre class="solucao">delete from pedidos
+where id = 4
+returning id, status, total;</pre>
+</div>
+
+<p>A primeira versão responde só <code>DELETE 1</code>. A segunda devolve <code>4 | aberto | 9.90</code> — e,
+de novo, os itens do pedido saem junto por causa do <code>cascade</code>, mas o <code>RETURNING</code> só
+devolve as linhas do comando principal. Quem quiser o rastro completo dos filhos precisa de
+<code>returning</code> em um <code>DELETE</code> que também os atinja, ou de um gatilho que registre a
+exclusão em cascata.</p>
+
+<h2>6. Por que <code>lastval()</code> e <code>max(id)</code> são apostas</h2>
+
+<p>Antes do <code>RETURNING</code>, o caminho era perguntar ao banco “qual foi o último id?”. O PostgreSQL tem
+funções para isso: <code>lastval()</code> devolve o último valor de sequência usado <em>naquela sessão</em>, e
+<code>currval('clientes_id_seq')</code> faz o mesmo para uma sequência específica. As duas funcionam — e as
+duas dependem de coisas que a aplicação não controla.</p>
+
+<pre class="term">loja=# insert into clientes (nome, email, cidade) values ('Davi', 'davi@loja.test', 'Santos');
+INSERT 0 1
+loja=# select lastval();
+lastval
+-------
+      4
+(1 row)</pre>
+
+<p>O problema do <code>lastval()</code> é o escopo: ele responde pela sessão, não pelo comando. Se outra
+instrução na mesma sessão usar qualquer sequência no meio do caminho — um <code>INSERT</code> em
+<code>pedidos</code>, por exemplo — o <code>lastval()</code> passa a ser o da outra tabela e a aplicação grava
+o endereço no cliente errado. E o <code>max(id)</code> tem um problema pior, porque a resposta é global:</p>
+
+<pre class="term">loja=# insert into clientes (nome, email) values ('Davi', 'davi@loja.test');
+INSERT 0 1
+loja=# select max(id) from clientes;
+max
+---
+  4
+(1 row)</pre>
+
+<p>Aqui parece certo, porque só existe uma sessão. Com duas pessoas cadastrando ao mesmo tempo, o
+<code>max(id)</code> de uma pode ser o id da outra — e aí o endereço do Davi vai para o cliente errado, sem
+erro nenhum, sem mensagem, sem nada. É o tipo de bug que aparece semanas depois, no relatório de entrega.</p>
+
+<p>O <code>RETURNING</code> não tem esse problema porque a resposta vem colada ao comando: o valor devolvido é
+da linha que aquele <code>INSERT</code> criou, naquela transação. Não importa quantas sessões estejam
+escrevendo ao mesmo tempo.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Como pegar o id de uma linha recém-criada</caption>
+<thead><tr><th>Jeito</th><th>Funciona?</th><th>Problema</th></tr></thead>
+<tbody>
+<tr><td><code>returning</code></td><td>o próprio comando devolve o id</td><td>nenhum; é o padrão em aplicação</td></tr>
+<tr><td><code>lastval()</code></td><td>o último valor de sequência da sessão</td><td>depende de tudo o que a sessão fez antes</td></tr>
+<tr><td><code>currval()</code></td><td>igual, mas preso a uma sequência</td><td>mais específico, e ainda depende da sessão</td></tr>
+<tr><td><code>max(id)</code></td><td>o maior id da tabela</td><td>erra quando existem dois escritores</td></tr>
+<tr><td>buscar pelo e-mail</td><td>um <code>select</code> depois do <code>insert</code></td><td>ida extra e janela para o dado mudar</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>7. O RETURNING na aplicação</h2>
+
+<p>Quem programa em Python, JavaScript ou Java conversa com o banco por um driver, e o driver trata resultado
+de comando como resultado de consulta: existe a lista de linhas. Então <code>insert … returning id</code>
+devolve uma linha com um campo, e o código pega esse campo. É uma atribuição, não uma segunda pergunta.
+Bibliotecas modernas (as que fazem <em>ORM</em>) usam isso por baixo dos panos quando você cria um objeto e ele
+volta com o <code>id</code> preenchido.</p>
+
+<p>Um detalhe de quem escreve código: o resultado do <code>RETURNING</code> chega como qualquer resultado de
+consulta, com nomes de coluna. Isso significa que <code>returning id as cliente_id</code> faz o campo chegar
+com o nome que o programa espera, sem tradução no meio. Em linguagem com tipagem forte, o driver converte
+<code>int</code>, <code>numeric</code> e <code>timestamptz</code> a partir do tipo da coluna — outro motivo
+para pedir colunas nomeadas em vez de <code>returning *</code>, cuja ordem muda quando alguém altera a
+tabela.</p>
+
+<p>O ganho não é só de velocidade, é de correção. Duas idas ao banco abrem uma janela em que o mundo pode
+mudar: entre o <code>INSERT</code> e o <code>SELECT</code>, outra sessão pode inserir, atualizar ou apagar. Com
+uma ida só, o valor que você recebe é o da sua operação, dentro da sua transação. Isso se chama
+atomicidade, e é o mesmo motivo pelo qual o banco não precisa de “confirme que gravou” depois de cada
+comando.</p>
+
+<p>Vale usar também para <code>UPDATE</code> e <code>DELETE</code> em código: em vez de “atualizei? quantas
+linhas?”, o programa recebe as linhas e decide. Se a lista vier vazia, nada casou — o que costuma significar
+“o registro não existe” ou “já foi processado por outro”. Um <code>returning</code> bem colocado substitui
+uma porção de <code>SELECT</code> de conferência e deixa o fluxo mais curto.</p>
+
+<h2>8. Limites e cuidados</h2>
+
+<p>O <code>RETURNING</code> não é um <code>SELECT</code> com poderes especiais. Ele devolve apenas as linhas que
+o comando <em>afetou</em>: não dá para pedir linhas que não foram tocadas, nem juntar com outras tabelas na
+cláusula (não há <code>JOIN</code> ali dentro). Para o que o comando não toca, é <code>SELECT</code> mesmo,
+antes ou depois.</p>
+
+<p>Outro cuidado é o custo. Devolver linhas custa memória e rede: um <code>UPDATE</code> de um milhão de linhas
+com <code>returning *</code> monta um milhão de linhas na resposta, e a aplicação precisa consumir isso. Se o
+objetivo é só saber quantas mudaram, o <code>UPDATE n</code> já responde de graça — e o
+<code>RETURNING</code> fica reservado para quando você precisa do conteúdo.</p>
+
+<p>Por fim, o painel deste guia mostra as linhas devolvidas e não mostra a etiqueta do comando junto delas
+(<code>INSERT 0 1</code>, <code>UPDATE 2</code>). No <code>psql</code> de verdade, as linhas vêm primeiro e a
+etiqueta aparece no fim; o conteúdo é o mesmo. Não se assuste se a saída do seu terminal tiver uma linha a
+mais do que a daqui.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O endereço gravado no cliente errado</p>
+<p>A aplicação inseria o cliente, depois rodava <code>select max(id)</code> para pegar o id e gravava o
+endereço. Funcionou por meses, até o dia de uma promoção com muitos cadastros ao mesmo tempo: dois endereços
+foram para o cliente errado. O conserto foi trocar as duas idas por <code>insert … returning id</code>. O bug
+não era de rede nem de banco: era a janela entre dois comandos.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A lixeira que guarda o que foi apagado</p>
+<p>Uma loja precisa apagar pedidos antigos por exigência de privacidade, mas também precisa provar que apagou.
+A solução: <code>delete … returning *</code> alimentando uma tabela de auditoria, na mesma transação. Ou os
+dois acontecem, ou nenhum — e não existe o caso de “apagou e não registrou”. É o mesmo raciocínio do
+<code>BEGIN</code> da aula de <code>UPDATE</code>, aplicado a uma obrigação de negócio.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que precisava do antes e do depois</p>
+<p>O financeiro pediu a lista de reajustes com preço antigo e novo. Com <code>returning old.preco, new.preco</code>,
+o próprio reajuste produz o relatório, sem depender de histórico. Sem essa cláusula, a alternativa é gravar o
+valor antigo numa tabela de histórico antes de atualizar — mais passos, mais chance de esquecer um. As duas
+formas são válidas; a primeira é mais simples quando o relatório é imediato.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. O que <code>insert … returning id</code> devolve?</p>
+<label><input type="radio" name="q1"> a linha inserida, com o <code>id</code> que o banco gerou</label>
+<label><input type="radio" name="q1"> só o número de linhas inseridas</label>
+<label><input type="radio" name="q1"> a próxima linha da tabela, ainda não inserida</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. No <code>update … returning old.preco</code>, o que
+<code>old</code> significa?</p>
+<label><input type="radio" name="q2"> o valor mais antigo da tabela</label>
+<label><input type="radio" name="q2"> a primeira linha que o filtro encontrou</label>
+<label><input type="radio" name="q2"> o valor da coluna antes da mudança, naquela linha</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Por que <code>select max(id)</code> é arriscado para pegar
+o id recém-criado?</p>
+<label><input type="radio" name="q3"> porque o PostgreSQL não permite <code>max</code> em chave
+primária</label>
+<label><input type="radio" name="q3"> porque outra sessão pode ter inserido depois de você, e o maior id ser
+dela</label>
+<label><input type="radio" name="q3"> porque a sequência só é atualizada a cada hora</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">insert into produtos (nome, categoria, preco, estoque)
+values ('Rosca doce', 'padaria', 7.50, 25)
+<input data-answer="returning"> id, nome;</div>
+<p class="ex-dica">Dica: é a cláusula que faz o comando de escrita devolver linhas, como se fosse uma
+consulta.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>RETURNING</code> é uma cláusula que vai no fim de <code>INSERT</code>, <code>UPDATE</code> e
+<code>DELETE</code> e devolve as linhas afetadas: no <code>INSERT</code>, a linha nova com os valores gerados;
+no <code>UPDATE</code>, a linha depois da mudança (e, com <code>old</code>, também o valor de antes); no
+<code>DELETE</code>, a linha como estava antes de sair.</p>
+
+<p>O uso que muda o dia a dia é <code>insert … returning id</code>: o programa recebe o número que o banco
+gerou sem uma segunda consulta. Isso substitui <code>lastval()</code> (que depende da sessão) e
+<code>select max(id)</code> (que depende de ninguém mais estar escrevendo) — e fecha a janela em que o dado
+pode mudar entre um comando e outro.</p>
+
+<p>Use com parcimônia: <code>returning *</code> em milhões de linhas custa memória e rede, e para saber
+<em>quantas</em> mudaram o <code>UPDATE n</code> já basta. Para o conteúdo, e para conversar com a aplicação,
+o <code>RETURNING</code> é a resposta certa. Na próxima aula a Ana junta <code>INSERT</code> e conflito:
+o <code>on conflict</code>, que insere ou atualiza dependendo do que já existe.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

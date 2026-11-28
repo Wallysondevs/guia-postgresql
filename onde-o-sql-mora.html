@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Onde o SQL mora | Guia PostgreSQL</title>
+<meta name="description" content="O SQL não mora só no terminal: ele vira arquivo .sql, migração, consulta dentro da aplicação e SQL gerado por ORM — e em todos os casos o banco recebe texto.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Onde o SQL <span class="hl">mora</span></h1>
+<p class="intro">A Ana passou a tarde escrevendo consultas no <code>psql</code> e achou uma que resolvia o cartaz da
+padaria. No dia seguinte, o site precisava mostrar a mesma lista sozinho, e a consulta só existia numa coisa:
+o histórico do terminal dela. Nesta aula a Ana descobre que SQL não fica dentro do banco — ele é texto, e texto
+precisa de um lugar. São quatro lugares possíveis, cada um com uma regra diferente: o arquivo <code>.sql</code>, a
+migração, o código da aplicação e o ORM. No fim, todos os quatro terminam do mesmo jeito: uma frase enviada ao
+servidor.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Os quatro lugares onde uma consulta pode morar — e o que muda em cada um.</li>
+  <li>Como é um arquivo <code>.sql</code>, com comentário e mais de um comando.</li>
+  <li>Como rodar um arquivo inteiro com <code>psql -f</code> e o que fazer quando um comando falha no meio.</li>
+  <li>O que é uma migração e por que ela não se edita depois de aplicada.</li>
+  <li>Por que o SQL da aplicação usa <code>$1</code> em vez de colar o valor na frase.</li>
+  <li>O que o ORM escreve por você e por que você precisa saber ler.</li>
+  <li>Por que o guia insiste em escrever à mão antes de usar ferramenta.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a consulta que viveu uma tarde</h2>
+
+<p>O cartaz da padaria saiu bonito. A Ana montou a lista no <code>psql</code>, copiou o resultado para uma planilha,
+imprimiu e colou na parede. No dia seguinte, o sobrinho dela — que está fazendo o site — perguntou: “e quando o
+preço mudar, o site atualiza sozinho?”. A resposta era não. A consulta tinha funcionado uma vez, na tela dela, e
+depois desaparecido no histórico do terminal.</p>
+
+<p>É sempre assim no começo: o SQL parece uma coisa que se digita e se esquece. Mas uma consulta que resolve um
+problema é um pedaço de conhecimento da empresa, igual à receita do pão. Se ela não tem lugar, ninguém acha de novo,
+ninguém revisa e ninguém conserta. A pergunta desta aula não é “como escrever SQL” — isso o guia inteiro responde —,
+é “onde eu guardo isso para o próximo mês”.</p>
+
+<p>Guarde uma ideia antes de seguir: o banco de dados nunca viu um arquivo, um programa ou um ORM. Ele recebe
+<strong>texto</strong> — uma frase SQL — e devolve linhas ou uma mensagem de erro. Os quatro lugares desta aula são
+formas diferentes de produzir e enviar essa mesma frase.</p>
+
+<h2>2. Os quatro lugares</h2>
+
+<p>Uma consulta pode morar em quatro lugares, e eles não competem: são camadas. O arquivo <code>.sql</code> é o mais
+simples; a migração é um arquivo com regra; a aplicação é quem roda a consulta muitas vezes por dia; o ORM é uma
+biblioteca que escreve o SQL no lugar de você — e, por isso mesmo, esconde o que está sendo enviado.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde o SQL pode morar</caption>
+<thead><tr><th>Lugar</th><th>Quem executa</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td>arquivo <code>.sql</code></td><td>você, com <code>psql -f</code></td><td>relatório, carga, conferência que se
+repete</td></tr>
+<tr><td>migração</td><td>a ferramenta de migração, uma vez</td><td>mudar o esquema: criar tabela, coluna, índice</td></tr>
+<tr><td>aplicação</td><td>o programa, a cada requisição</td><td>mostrar e gravar dados na tela do cliente</td></tr>
+<tr><td>ORM</td><td>a biblioteca, que gera SQL</td><td>quando a equipe já usa uma e o SQL é simples</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que o primeiro e o segundo são arquivos de texto; o terceiro é código; o quarto é código que gera texto. A
+diferença que importa não é a tecnologia: é <strong>quem revisa e quando roda</strong>. Um relatório roda quando
+alguém pede. Uma migração roda uma vez e não volta. Uma consulta de aplicação roda milhares de vezes, com valores
+diferentes, e precisa ser rápida. O mesmo SQL pode ser correto num contexto e errado no outro.</p>
+
+<dl class="anatomy">
+<dt>arquivo .sql</dt>
+<dd>Texto puro com comandos SQL, executado por <code>psql -f</code> ou por dentro da sessão com
+<code>\i</code>.</dd>
+<dt>migração</dt>
+<dd>Arquivo <code>.sql</code> que muda o esquema, roda uma vez por banco, em ordem, e não se edita depois de
+aplicado.</dd>
+<dt>parâmetro</dt>
+<dd>O espaço reservado <code>$1</code>, <code>$2</code>… na frase da aplicação. O valor viaja separado e nunca é
+lido como SQL.</dd>
+<dt>ORM</dt>
+<dd>A biblioteca que traduz objetos do programa em SQL. Escreve por você — e é você quem precisa saber ler o que
+ela escreveu.</dd>
+<dt>cliente</dt>
+<dd>O programa que conversa com o servidor: o <code>psql</code>, a aplicação, a ferramenta de migração. Todos mandam
+texto.</dd>
+</dl>
+
+<h2>3. O arquivo .sql: o SQL como texto</h2>
+
+<p>O arquivo <code>.sql</code> é o lugar mais honesto: texto puro, sem programa em volta, que você abre, lê e roda.
+Dentro dele vale o que você já sabe da aula do <code>psql</code>: cada comando termina em ponto e vírgula, e
+comentários começam com dois hífens. Um arquivo pode ter vários comandos, em ordem, um atrás do outro — é assim que
+uma carga ou um relatório de várias etapas é escrito.</p>
+
+<p>A caixa abaixo é um arquivo de exemplo: cria uma tabela de reservas, coloca duas linhas dentro e mostra o
+resultado. Ele começa quebrado, do jeito que os arquivos quebram de verdade: falta o ponto e vírgula no fim do
+primeiro comando.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="existe:tabela:reservas;;texto:INSERT 0 2;;valor:select count(*) from reservas=2">
+  <p class="try-task">Este é o conteúdo de um arquivo <code>reservas.sql</code>. Falta um ponto e vírgula depois do
+  <code>create table</code>, e por isso o banco tenta ler o <code>insert</code> como se fosse parte da mesma frase.
+  Conserte e rode o arquivo inteiro: a tabela tem de existir com duas linhas.</p>
+<pre class="sql">create table reservas (
+  id serial primary key,
+  nome text not null,
+  pessoas int not null
+)
+
+insert into reservas
+  (nome, pessoas)
+values ('Ana', 4), ('Bia', 2);
+
+select * from reservas;</pre>
+<pre class="out">
+ERROR:  syntax error at or near "insert"
+LINE 7: insert into reservas
+        ^
+ERROR:  relation "reservas" does not exist
+LINE 1: select * from reservas
+                      ^
+</pre>
+<pre class="solucao">create table reservas (
+  id serial primary key,
+  nome text not null,
+  pessoas int not null
+);
+
+insert into reservas
+  (nome, pessoas)
+values ('Ana', 4), ('Bia', 2);
+
+select * from reservas;</pre>
+</div>
+
+<p>Duas mensagens aparecem antes do conserto, e as duas ensinam. A primeira é
+<code>syntax error at or near "insert"</code>, apontando a linha do <code>insert</code>: o banco engoliu o
+<code>create</code> e o <code>insert</code> como uma frase só, e não entendeu. A segunda é
+<code>relation "reservas" does not exist</code>, no <code>select</code> do fim — porque, sem o
+<code>create</code> ter rodado, a tabela nunca existiu. Um erro no começo derruba o resto do arquivo, e é por isso
+que ler a <em>primeira</em> mensagem é sempre o caminho mais curto.</p>
+
+<p>Depois do conserto, cada comando roda separado: <code>CREATE TABLE</code>, <code>INSERT 0 2</code> (duas linhas
+inseridas) e a tabela com as duas linhas. O arquivo é executado na ordem em que está escrito, como uma receita. Se
+você trocar a ordem — o <code>insert</code> antes do <code>create</code> —, o banco reclama de novo, e com razão.</p>
+
+<h2>4. Rodando o arquivo com psql -f</h2>
+
+<p>Para executar o arquivo não é preciso abrir e colar. O próprio <code>psql</code> lê o arquivo e manda cada comando
+na ordem, como se você estivesse digitando:</p>
+
+<pre class="term">ana@notebook:~$ psql -h localhost -U ana -d loja -f reservas.sql
+CREATE TABLE
+INSERT 0 2
+ id | nome | pessoas
+----+------+---------
+  1 | Ana  |       4
+  2 | Bia  |       2
+(2 rows)
+
+ana@notebook:~$</pre>
+
+<p>A transcrição é de um servidor de verdade, com o prompt do sistema e o comando completo; o painel deste guia não
+roda arquivo nem fala com servidor de rede — ele executa o texto que está no editor. Mas o resultado é o mesmo, e a
+lição é a mesma: o arquivo é só uma lista de comandos, e o <code>psql</code> é o mensageiro.</p>
+
+<p>Três detalhes que evitam sofrimento. O primeiro: <code>-f</code> é de <em>file</em>; <code>-c</code> é de
+<em>command</em> e serve para um comando só (é o que você usa em script de automação). O segundo: dentro do
+<code>psql</code>, <code>\i reservas.sql</code> faz o mesmo sem sair da sessão. O terceiro é o mais importante: por
+padrão, o <code>psql</code> continua depois de um erro. Se o comando 3 falha, os comandos 4 e 5 rodam do mesmo jeito,
+e no fim você tem um banco pela metade. Para parar no primeiro erro, ligue
+<code>\set ON_ERROR_STOP on</code> ou chame com <code>-v ON_ERROR_STOP=1</code>.</p>
+
+<p>E há o caso em que o arquivo é o próprio produto: um relatório mensal que alguém roda no dia 1º. Ele mora no
+repositório do projeto, com nome que diz o que faz — <code>relatorio-mensal.sql</code>, não
+<code>teste2.sql</code> — e um comentário no topo explicando para que serve e quem pediu. Isso parece burocracia e é
+o que salva a pessoa que herdar o trabalho daqui a seis meses.</p>
+
+<h2>5. A migração: o arquivo com data e ordem</h2>
+
+<p>Migração é um arquivo <code>.sql</code> com regras a mais. A primeira: ela muda o <strong>esquema</strong> — cria
+tabela, acrescenta coluna, cria índice —, e não os dados do dia a dia. A segunda: ela roda <strong>uma vez</strong>
+por banco, e o sistema guarda quais já rodaram, numa tabela de controle. A terceira: ela tem
+<strong>ordem</strong>; a 002 supõe que a 001 já passou.</p>
+
+<p>Por causa disso, a regra de ouro é curta: <strong>migração aplicada não se edita</strong>. Se você mudar o arquivo
+002 depois que ele rodou no seu computador, o banco do servidor — que já aplicou a versão antiga — nunca vai ver a
+mudança. A correção entra como 003. É o mesmo princípio de um contrato assinado: se precisa mudar, assina um aditivo;
+não rasura o original. A aula de <a href="migracoes.html">Migrações</a> mostra a ferramenta que faz esse controle e
+a de <a href="versionando-esquema.html">Versionar o esquema</a> cuida do lado do repositório.</p>
+
+<p>A caixa abaixo é uma migração de verdade, pequena: o site passou a precisar de uma observação por pedido. A
+coluna já foi criada, mas ficou vazia em todas as linhas — e a metade que dá trabalho numa migração é justamente
+esta, a de preencher o que já existe.</p>
+
+<div class="trypg" data-goal="existe:coluna:pedidos.observacao;;valor:select count(*) from pedidos where observacao is not null=2">
+  <p class="try-task">A coluna <code>observacao</code> já existe, mas está nula em todos os pedidos. Complete a
+  migração escrevendo <code>entregue no balcão</code> na observação dos pedidos com status <code>entregue</code> e
+  rode: duas linhas precisam ficar preenchidas.</p>
+<pre class="sql">alter table pedidos
+  add column observacao text;
+
+select id, status, observacao
+from pedidos
+order by id;</pre>
+<pre class="out">
+ALTER
+id | status   | observacao
+---+----------+-----------
+ 1 | entregue |
+ 2 | pago     |
+ 3 | entregue |
+ 4 | aberto   |
+(4 rows)
+</pre>
+<pre class="solucao">alter table pedidos
+  add column observacao text;
+
+update pedidos
+   set observacao = 'entregue no balcão'
+ where status = 'entregue';
+
+select id, status, observacao
+from pedidos
+order by id;</pre>
+</div>
+
+<p>O painel mostra <code>ALTER</code> e <code>UPDATE 2</code>: duas linhas mudaram. Na versão inicial, o
+<code>select</code> devolvia a coluna vazia em todas as linhas — e aquela coluna nova, sem valor, não serve para
+nada. Em um banco de verdade, a migração e o preenchimento rodam dentro de uma transação: ou tudo passa, ou nada
+passa. É o que impede o pesadelo de uma coluna criada pela metade; a aula de
+<a href="transacoes.html">Transações</a> explica o mecanismo.</p>
+
+<h2>6. O SQL dentro da aplicação</h2>
+
+<p>Quando o site da padaria abre a lista de produtos, alguma coisa no programa precisa pedir isso ao banco. O jeito
+comum é uma frase SQL guardada no código, com um espaço reservado para o valor que muda:
+<code>select nome, preco from produtos where categoria = $1</code>. O <code>$1</code> é o primeiro
+<strong>parâmetro</strong>: o programa manda a frase e o valor separados, e o banco junta os dois na hora de
+executar.</p>
+
+<pre class="term">loja=# prepare pedidos_do_cliente (int) as
+loja-#   select id, total from pedidos where cliente_id = $1 order by id;
+PREPARE
+loja=# execute pedidos_do_cliente(1);
+ id | total
+----+-------
+  1 | 24.90
+  2 | 12.00
+(2 rows)</pre>
+
+<p>A transcrição acima mostra o mesmo mecanismo dentro do SQL, com <code>prepare</code> e <code>execute</code>: a
+frase é preparada com <code>$1</code> e o valor entra na hora de executar. O programa faz isso por você, e é a razão
+de o <code>$1</code> existir: o valor nunca é colado no texto. Isso não é preciosismo. Quando alguém cola o valor,
+aparecem dois problemas — o que a caixa abaixo mostra e o que ela não mostra.</p>
+
+<p>O que ela mostra é o apóstrofo. Um produto chamado “Pão d'água” tem uma aspa simples no meio do nome, e a aspa
+simples é justamente o sinal que começa e termina texto em SQL. Colado sem cuidado, o nome corta a frase no meio.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;texto:Pão d'água">
+  <p class="try-task">Cadastre o produto “Pão d'água”, da padaria, por 1.20, com 50 no estoque, e depois consulte o
+  que você cadastrou. O nome tem apóstrofo: dentro de um texto SQL, a aspa simples se escreve dobrada
+  (<code>''</code>).</p>
+<pre class="sql">insert into produtos
+  (nome, categoria, preco, estoque)
+values ('Pão d'água', 'padaria',
+        1.20, 50);
+
+select nome, preco
+from produtos
+where nome = 'Pão d'água';</pre>
+<pre class="out">
+ERROR:  syntax error at or near "água"
+LINE 3: values ('Pão d'água', 'padaria',
+                       ^
+</pre>
+<pre class="solucao">insert into produtos
+  (nome, categoria, preco, estoque)
+values ('Pão d''água', 'padaria',
+        1.20, 50);
+
+select nome, preco
+from produtos
+where nome = 'Pão d''água';</pre>
+</div>
+
+<p>Na versão inicial o banco responde <code>syntax error at or near "água"</code>: ele entendeu
+<code>'Pão d'</code> como um texto completo e não sabia o que fazer com o resto. Dobrando a aspa,
+<code>'Pão d''água'</code>, o texto volta a ser um só, e o <code>INSERT 0 1</code> aparece. Guarde a distinção: no
+SQL, o valor vai entre aspas simples; para incluir uma aspa dentro do valor, ela vai dobrada.</p>
+
+<p>O que a caixa não mostra é o segundo problema, e é o mais grave: quando o valor vem de um formulário, colar texto
+na frase permite que qualquer pessoa escreva SQL no lugar do dado. É a injeção de SQL — o clássico
+<code>' or 1=1 --</code> digitado num campo de busca. Com <code>$1</code>, o valor nunca é interpretado como SQL; ele
+é só um valor. Por isso a regra é dura: <strong>nunca concatene valor em SQL</strong>. Use parâmetro, sempre, mesmo
+quando o valor “veio de um lugar confiável” — porque o lugar confiável de hoje é o formulário aberto de amanhã.</p>
+
+<h2>7. O SQL que o ORM escreve</h2>
+
+<p>ORM é uma biblioteca que finge que o banco é feito de objetos. Você escreve
+<code>pedidos.find({ where: { cliente_id: 1 } })</code> e a biblioteca traduz isso para
+<code>select * from pedidos where cliente_id = $1</code> — ou para algo bem maior, dependendo do caso. A promessa é
+não escrever SQL; a realidade é que o SQL continua existindo, só que escrito por outra pessoa, dentro da biblioteca.</p>
+
+<p>Isso não é um problema por si. O problema é a equipe que não sabe ler o que a biblioteca escreveu. Quando a tela
+demora, o ORM não vai explicar; o log mostra a frase, e alguém precisa entendê-la. Três armadilhas aparecem sempre.
+A primeira é o <code>select *</code> gerado por padrão, que traz colunas que ninguém usa. A segunda é o
+<strong>N+1</strong>: uma consulta para a lista e mais uma por linha para buscar o relacionamento — duzentas consultas
+onde cabia uma. A terceira é a junção que multiplica linhas, quando o ORM resolve “trazer os itens” com um
+<code>join</code> que repete o pedido para cada item; a aula de
+<a href="join-que-multiplica.html">Join que multiplica</a> mostra o estrago.</p>
+
+<p>A saída é a mesma em todos os casos: ler o SQL. Ligue o log de consultas da biblioteca, rode a tela e olhe as
+frases. Se alguma parecer estranha, copie para o <code>psql</code>, rode com <code>explain</code> e compare com a
+consulta que você teria escrito à mão. Você não precisa abandonar o ORM; precisa saber julgar o que ele produziu. As
+aulas de <a href="explain.html">EXPLAIN</a> e de <a href="indices-intro.html">Índices</a> são o caminho para esse
+julgamento.</p>
+
+<h2>8. A regra do guia: à mão primeiro</h2>
+
+<p>O guia insiste em escrever SQL à mão antes de usar ferramenta, e não é saudosismo. Quem sabe SQL consegue fazer
+quatro coisas que quem só conhece a biblioteca não consegue: conferir o que o ORM gerou, escrever uma migração sem
+pedir ajuda, investigar uma consulta lenta e responder a uma pergunta nova no terminal em dois minutos — sem abrir o
+editor, sem subir o projeto, sem esperar ninguém.</p>
+
+<p>O ciclo que o guia usa, e que vale para qualquer projeto, tem três passos. Primeiro, explorar no
+<code>psql</code>: ali você erra rápido, vê o resultado na hora e ajusta. Segundo, salvar o que funcionou num arquivo
+<code>.sql</code> com um nome que diz o que ele faz. Terceiro, decidir o destino: se muda o esquema, vira migração;
+se é consulta do dia a dia, vira consulta da aplicação, com <code>$1</code> nos valores. O arquivo é o mesmo texto
+nos três passos — o que muda é quem executa e quando.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que muda quando o SQL sai do psql</caption>
+<thead><tr><th>No psql</th><th>Na aplicação</th></tr></thead>
+<tbody>
+<tr><td>valor digitado na frase, entre aspas simples</td><td>valor em <code>$1</code>, enviado separado</td></tr>
+<tr><td>você vê o resultado e o erro na tela</td><td>o programa recebe o erro e decide o que fazer</td></tr>
+<tr><td>um comando por vez, na ordem que você digita</td><td>várias consultas, muitas vezes por segundo</td></tr>
+<tr><td>transação só se você pedir <code>begin</code></td><td>a biblioteca costuma abrir e fechar sozinha</td></tr>
+<tr><td>seu usuário, com todas as permissões</td><td>usuário da aplicação, com permissões mínimas</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare na última linha: no <code>psql</code> você é o dono do banco. A aplicação, não — ela usa um usuário criado
+para ela, que pode ler e escrever só o que precisa. Isso significa que uma consulta que funciona no seu terminal pode
+falhar no site com <code>permission denied</code>, e a mensagem vai apontar a tabela, não você. A aula de
+<a href="grant-e-revoke.html">GRANT e REVOKE</a> trata do assunto; por hoje, guarde que “funciona na minha máquina” é
+quase sempre diferença de permissão ou de dados.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O arquivo que rodou duas vezes</p>
+<p>A Ana salvou a carga de reservas e rodou no notebook. Semanas depois, rodou de novo para “atualizar”, e as mesmas
+duas reservas apareceram duplicadas — o arquivo insere, não confere. A correção não foi apagar à mão: foi separar o
+que é migração (roda uma vez, controlada) do que é carga de dados, e dar ao <code>insert</code> uma chave que
+impeça repetição. Um arquivo sem controle é uma arma carregada apontada para o próprio banco.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A consulta que só existia no histórico</p>
+<p>Um relatório importante tinha sido escrito meses antes por uma pessoa que saiu da empresa. Ninguém sabia o SQL; a
+única pista era o arquivo <code>~/.psql_history</code> da máquina antiga, com quatrocentas linhas misturadas. O
+prejuízo não foi técnico, foi de tempo. Consulta que presta vira arquivo com nome e comentário — do mesmo jeito que
+receita de pão vira caderno, e não memória.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O ORM que fez duzentas consultas</p>
+<p>A tela de pedidos ficou lenta quando a padaria passou de vinte para duzentos pedidos. O código tinha um laço que
+buscava o cliente de cada pedido — uma consulta por linha, o clássico N+1. O ORM não avisou; ele obedeceu. O
+conserto foi pedir tudo numa consulta só, com <code>join</code>. Quem descobriu foi quem abriu o log e leu as frases
+SQL: duzentas iguais, mudando só o número do cliente.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que o banco recebe, no fim das contas, venha o SQL de onde
+vier?</p>
+<label><input type="radio" name="q1"> um arquivo <code>.sql</code> anexado à conexão</label>
+<label><input type="radio" name="q1"> um objeto do ORM, que o servidor interpreta</label>
+<label><input type="radio" name="q1"> texto SQL — uma frase —, mais os valores dos parâmetros</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. Para que serve o <code>$1</code> numa consulta de
+aplicação?</p>
+<label><input type="radio" name="q2"> para marcar a primeira coluna que deve aparecer</label>
+<label><input type="radio" name="q2"> para reservar o lugar de um valor, que é enviado separado da frase</label>
+<label><input type="radio" name="q2"> para contar quantas linhas a consulta devolveu</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Uma migração já aplicada no servidor precisa de uma correção. O que
+fazer?</p>
+<label><input type="radio" name="q3"> criar uma nova migração com a correção, sem editar a que já rodou</label>
+<label><input type="radio" name="q3"> editar o arquivo antigo e rodar de novo em todos os bancos</label>
+<label><input type="radio" name="q3"> apagar a tabela de controle para as migrações rodarem de novo</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a migração</p>
+<div class="ex-code">alter table pedidos
+  add column <input data-answer="observacao"> text;</div>
+<p class="ex-dica">Dica: é a coluna que guarda o recado de cada pedido — a mesma que a caixa da seção 5 preenche com
+“entregue no balcão”. O nome vai sem aspas, em minúsculas e sem acento.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>SQL é texto, e texto precisa de lugar. O arquivo <code>.sql</code> guarda o que se roda quando alguém pede — um
+relatório, uma carga — e é executado com <code>psql -f</code>, comando por comando, na ordem. A migração é um arquivo
+com regra: muda o esquema, roda uma vez por banco, tem ordem e não se edita depois de aplicada. A aplicação guarda a
+consulta no código e manda os valores como parâmetros (<code>$1</code>), nunca colados na frase. O ORM escreve o SQL
+por você, mas o SQL continua existindo — e quem não sabe ler não consegue consertar.</p>
+
+<p>Em todos os casos, o que chega ao servidor é uma frase. Saber escrevê-la à mão é o que permite explorar no
+<code>psql</code>, salvar num arquivo, transformar em migração e julgar o que a biblioteca gerou. O resto do guia é
+isso: escrever a frase, ler a resposta e entender o que ela custa.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

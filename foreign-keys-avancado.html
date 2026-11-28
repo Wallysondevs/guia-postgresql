@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FK a fundo | Guia PostgreSQL</title>
+<meta name="description" content="Chave estrangeira a fundo: on delete cascade, restrict e set null, a coluna única do lado do pai, a checagem adiada com deferrable e o custo real de conferir a FK.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>FK a fundo: o que acontece quando o <span class="hl">pai</span> desaparece</h1>
+<p class="intro">A Ana tentou apagar um pedido antigo e o banco recusou. Tentou apagar um cliente que
+nunca comprou e passou. Tentou apagar outro e o banco recusou de novo. Para quem está começando, parece
+capricho — mas cada uma dessas respostas foi decidida no dia em que a chave estrangeira foi escrita. Nesta
+aula você escolhe essa resposta de propósito: <code>on delete cascade</code>, <code>restrict</code>,
+<code>set null</code>, a checagem adiada com <code>deferrable</code> e o preço de conferir tudo isso a
+cada linha apagada.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>As cinco respostas possíveis quando o pai é apagado e o que cada uma faz com os filhos.</li>
+  <li>Por que a coluna do lado do pai precisa ser <code>primary key</code> ou <code>unique</code>.</li>
+  <li>O que <code>on update</code> resolve e por que raramente é usado.</li>
+  <li><code>deferrable initially deferred</code>: adiar a checagem para o fim da transação.</li>
+  <li>Onde o banco guarda a escolha (<code>confdeltype</code>) e como ler isso no <code>\d</code>.</li>
+  <li>Quanto custa conferir uma FK sem índice na coluna do filho — com plano real na tela.</li>
+  <li>Quando a exclusão em cascata é uma armadilha em vez de comodidade.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o pedido que não queria morrer</h2>
+
+<p>O pedido 4 da padaria foi um teste que a Ana fez no primeiro dia: um suco, sem cliente de verdade. Ela
+abriu o painel e mandou apagar. O banco respondeu <code>update or delete on table "pedidos" violates
+foreign key constraint "itens_pedido_pedido_id_fkey" on table "itens_pedido"</code>, com o
+<code>DETAIL</code> dizendo que a chave 4 ainda era referenciada. Tradução: existe uma linha em
+<code>itens_pedido</code> que aponta para esse pedido, e apagar o pai deixaria essa linha apontando para o
+nada.</p>
+
+<p>O banco está protegendo uma coisa simples: <strong>uma referência precisa ter destino</strong>. Se
+<code>itens_pedido.pedido_id = 4</code> e o pedido 4 deixa de existir, aquele item vira lixo — aparece nas
+consultas, soma nos relatórios e não pertence a pedido nenhum. Chama-se linha órfã, e é o tipo de sujeira
+que só aparece meses depois, num total que não fecha.</p>
+
+<p>Só que “recusar” é apenas uma das respostas possíveis. O banco pode apagar os filhos junto, pode
+esvaziar a coluna do filho, pode recusar na hora ou pode esperar o fim da transação. Quem escolhe é você,
+na declaração da chave estrangeira — e a escolha fica gravada no esquema, valendo para todo mundo que
+usar aquela tabela.</p>
+
+<h2>2. As cinco respostas do banco</h2>
+
+<p>A cláusula tem duas metades: o evento (<code>on delete</code> ou <code>on update</code>) e a ação. As
+ações são cinco, e a diferença entre as duas primeiras é mais fina do que parece.</p>
+
+<p><code>no action</code> é o padrão: quando alguém tenta apagar o pai, o banco confere e recusa se houver
+filho. Ele confere no fim do comando — e, se a constraint for <code>deferrable</code>, no fim da
+transação. <code>restrict</code> recusa também, mas confere imediatamente, sem esperar nada. Na prática,
+com uma constraint comum as duas se comportam igual; a diferença aparece quando existe adiamento no meio,
+e a mensagem de erro muda: no <code>restrict</code> ela diz <code>violates RESTRICT setting of foreign key
+constraint</code>.</p>
+
+<p><code>cascade</code> apaga os filhos junto com o pai. É a ação que faz o banco parecer mágico: um
+<code>delete from pedidos where id = 4</code> some com o pedido e com todos os itens dele, numa tacada.
+Utilíssima quando o filho não faz sentido sozinho — item de pedido sem pedido é lixo por definição.</p>
+
+<p><code>set null</code> esvazia a coluna do filho: o item continua existindo, mas deixa de apontar para o
+pai. Serve para relação opcional — a entrega continua na lista, mas sem motorista, quando o motorista é
+demitido. E <code>set default</code> troca o valor pelo padrão da coluna, o que quase nunca é o que se
+quer, mas existe.</p>
+
+<dl class="anatomy">
+<dt>references clientes (id)</dt>
+<dd>a coluna do pai que o valor precisa satisfazer. Do lado de lá, ela tem de ser única.</dd>
+<dt>on delete</dt>
+<dd>o evento: o que fazer quando alguém apagar a linha apontada.</dd>
+<dt>cascade</dt>
+<dd>a ação: apagar também as linhas que apontavam para ela.</dd>
+<dt>on update</dt>
+<dd>o outro evento: o que fazer quando a chave do pai mudar de valor.</dd>
+<dt>deferrable</dt>
+<dd>opcional: permite adiar a conferência para o fim da transação.</dd>
+</dl>
+
+<h2>3. CASCADE na prática</h2>
+
+<p>Na padaria, cada fornada tem itens pesados na balança. Se o lote é cancelado, os pesos daquele lote não
+fazem sentido sozinhos: são registros do lote. A declaração certa é <code>cascade</code>, e a diferença
+para a versão <code>restrict</code> aparece na hora do <code>delete</code>.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select count(*) from itens=0;;texto:DELETE 1">
+  <p class="try-task">Crie os lotes e os itens com <code>on delete restrict</code> e tente apagar o lote.
+  Leia a recusa e troque a ação para <code>cascade</code>.</p>
+<pre class="sql">create table lotes (
+  id int generated always
+    as identity primary key,
+  produto text not null
+);
+create table itens (
+  id int generated always
+    as identity primary key,
+  lote_id int not null
+    references lotes (id)
+    on delete restrict,
+  peso numeric(6,3) not null
+);
+insert into lotes (produto)
+values ('Pão francês');
+insert into itens (lote_id, peso)
+values (1, 2.500), (1, 3.000);
+delete from lotes where id = 1;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+INSERT 0 2
+ERROR:  update or delete on table "lotes" violates RESTRICT setting of foreign key constraint "itens_lote_id_fkey" on table "itens"
+DETAIL:  Key (id)=(1) is referenced from table "itens".
+</pre>
+<pre class="solucao">create table lotes (
+  id int generated always
+    as identity primary key,
+  produto text not null
+);
+create table itens (
+  id int generated always
+    as identity primary key,
+  lote_id int not null
+    references lotes (id)
+    on delete cascade,
+  peso numeric(6,3) not null
+);
+insert into lotes (produto)
+values ('Pão francês');
+insert into itens (lote_id, peso)
+values (1, 2.500), (1, 3.000);
+delete from lotes where id = 1;</pre>
+</div>
+
+<p>Com <code>cascade</code>, o comando devolve <code>DELETE 1</code> — uma linha apagada na tabela que você
+mandou — e some com as duas linhas de <code>itens</code> sem avisar em número. Isso é importante: o painel
+conta só o que o seu comando apagou diretamente. Se você quiser saber quantos filhos foram junto, precisa
+contar antes ou olhar o plano, que mostra a linha do gatilho.</p>
+
+<p>A cascata é transitiva: se <code>itens</code> tivesse filhos com cascata, eles iriam também. Um
+<code>delete</code> de uma linha pode virar centenas, e é justamente aí que muita gente se assusta. A
+regra de bolso: cascata para <strong>filho que não existe sem o pai</strong> (item de pedido, item de
+lote, linha de nota fiscal). Para o resto, recusar é mais seguro.</p>
+
+<h2>4. SET NULL e a coluna que não aceita nulo</h2>
+
+<p>A entrega da padaria continua valendo mesmo se o motoboy for desligado: a Ana quer o histórico. Então a
+coluna aceita <code>set null</code>. Só que a coluna foi criada <code>not null</code>, e aí o banco fica
+num dilema bonito: a FK manda esvaziar, o <code>not null</code> proíbe o vazio. Quem perde é sempre a FK —
+o <code>delete</code> falha e nada é apagado.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select count(*) from motoboys=0;;valor:select count(*) from entregas where motoboy_id is null=1">
+  <p class="try-task">Crie o motoboy e a entrega com <code>on delete set null</code>, mas deixe a coluna
+  <code>not null</code>. Tente apagar o motoboy, leia a recusa e depois tire o <code>not null</code>.</p>
+<pre class="sql">create table motoboys (
+  id int generated always
+    as identity primary key,
+  nome text not null
+);
+create table entregas (
+  id int generated always
+    as identity primary key,
+  motoboy_id int not null
+    references motoboys (id)
+    on delete set null,
+  bairro text not null
+);
+insert into motoboys (nome)
+values ('Caio');
+insert into entregas
+  (motoboy_id, bairro)
+values (1, 'Centro');
+delete from motoboys where id = 1;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+ERROR:  null value in column "motoboy_id" of relation "entregas" violates not-null constraint
+DETAIL:  Failing row contains (1, null, Centro).
+</pre>
+<pre class="solucao">create table motoboys (
+  id int generated always
+    as identity primary key,
+  nome text not null
+);
+create table entregas (
+  id int generated always
+    as identity primary key,
+  motoboy_id int
+    references motoboys (id)
+    on delete set null,
+  bairro text not null
+);
+insert into motoboys (nome)
+values ('Caio');
+insert into entregas
+  (motoboy_id, bairro)
+values (1, 'Centro');
+delete from motoboys where id = 1;</pre>
+</div>
+
+<p>A recusa é <code>null value in column "motoboy_id" of relation "entregas" violates not-null
+constraint</code>, e o <code>DETAIL</code> mostra a linha que ficaria com o buraco. Sem o
+<code>not null</code>, o mesmo comando devolve <code>DELETE 1</code> e a entrega fica
+com <code>motoboy_id</code> vazio — o histórico preservado, a referência honesta.</p>
+
+<p>Vale pensar duas vezes antes de escolher <code>set null</code>: a coluna passa a ter dois sentidos.
+“Nunca teve motoboy” e “teve, mas foi apagado” viram o mesmo <code>null</code>, e o relatório de entregas
+não distingue os casos. Quando a diferença importa, o caminho é <strong>não apagar</strong> o motoboy:
+acrescentar uma coluna <code>desligado_em</code> e manter a linha. É o mesmo raciocínio que a aula de
+desnormalização vai usar com o preço do item.</p>
+
+<h2>5. A coluna do lado do pai</h2>
+
+<p>Uma chave estrangeira só pode apontar para uma coluna que o banco consiga achar sozinha. Por isso o
+alvo precisa ser <code>primary key</code> ou ter <code>unique</code>: é o que garante que existe no máximo
+um candidato. Escrito de outro jeito, o banco precisa saber responder “qual linha é essa?” com certeza.</p>
+
+<p>Se você tentar apontar para uma coluna comum, a mensagem é <code>there is no unique constraint matching
+given keys for referenced table "clientes"</code>. A saída não é insistir: é entender que a FK não aponta
+para “qualquer coluna”, e sim para uma chave. No caso da padaria, <code>pedidos.cliente_id</code> aponta
+para <code>clientes (id)</code>, que é a chave primária.</p>
+
+<p>O <code>on update</code> segue a mesma lista de ações, aplicada quando o valor da chave do pai muda.
+Com <code>on update cascade</code>, mudar <code>clientes.id</code> de 3 para 30 reescreve os
+<code>pedidos.cliente_id</code> correspondentes. Na prática quase ninguém usa: a chave primária é estável,
+gerada pelo banco, e não se mexe nela. Mudar chave é sinal de que o dado não era chave — é o caso do CPF
+que a pessoa corrige, e aí a coluna certa é uma <code>unique</code> separada, não a PK.</p>
+
+<h2>6. DEFERRABLE: a conferência no fim</h2>
+
+<p>Existe uma situação em que a checagem imediata atrapalha de verdade: quando a ordem natural das
+operações passa por um estado inválido no meio do caminho. É o caso clássico de trocar dois valores entre
+linhas, ou de importar o filho antes do pai dentro da mesma transação.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select count(*) from turmas=3;;valor:select count(*) from aulas=3">
+  <p class="try-task">Insira uma aula da turma 9 <em>antes</em> de a turma 9 existir, dentro de uma
+  transação. Sem <code>deferrable</code>, o banco recusa na hora. Depois adie a conferência para o fim da
+  transação e veja o <code>commit</code> aceitar.</p>
+<pre class="sql">create table turmas (
+  id int primary key
+);
+create table aulas (
+  id int generated always
+    as identity primary key,
+  turma_id int not null
+    references turmas (id)
+);
+insert into turmas
+values (1), (2);
+insert into aulas (turma_id)
+values (1), (2);
+begin;
+insert into aulas (turma_id)
+values (9);
+insert into turmas values (9);
+commit;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2
+INSERT 0 2
+BEGIN
+ERROR:  insert or update on table "aulas" violates foreign key constraint "aulas_turma_id_fkey"
+DETAIL:  Key (turma_id)=(9) is not present in table "turmas".
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+</pre>
+<pre class="solucao">create table turmas (
+  id int primary key
+);
+create table aulas (
+  id int generated always
+    as identity primary key,
+  turma_id int not null
+    references turmas (id)
+    deferrable initially deferred
+);
+insert into turmas
+values (1), (2);
+insert into aulas (turma_id)
+values (1), (2);
+begin;
+insert into aulas (turma_id)
+values (9);
+insert into turmas values (9);
+commit;</pre>
+</div>
+
+<p>A saída do inicial é uma aula por si só. O primeiro <code>insert</code> falha com <code>insert or
+update on table "aulas" violates foreign key constraint</code> e o <code>DETAIL</code> explica:
+<code>Key (turma_id)=(9) is not present in table "turmas"</code>. O comando seguinte, então, não roda: o
+banco responde <code>current transaction is aborted, commands ignored until end of transaction
+block</code> — dentro de uma transação, um erro contamina os comandos seguintes até o
+<code>rollback</code>. O <code>commit</code> vira <code>ROLLBACK</code>, e as contagens continuam 2 e
+2.</p>
+
+<p>Com <code>deferrable initially deferred</code>, a conferência é empurrada para o <code>commit</code>. O
+filho entra primeiro, o pai entra depois, e no fim a transação inteira é válida: <code>COMMIT</code>, e as
+contagens sobem para 3 e 3. Repare que a chave estrangeira continua existindo — o que mudou foi o
+<em>momento</em> de conferir. Adiar não é desligar: no <code>commit</code>, ou tudo está consistente, ou
+tudo é desfeito.</p>
+
+<h2>7. Quanto custa conferir a FK</h2>
+
+<p>Cada <code>insert</code> no filho faz uma busca na tabela do pai. Cada <code>delete</code> no pai faz
+uma busca na tabela do filho, para saber se sobrou referência. As duas buscas usam índice — o do lado do
+pai é obrigatório (a chave única), mas o do lado do filho <strong>não é criado automaticamente</strong>.
+Sem ele, o banco varre a tabela do filho inteira a cada linha do pai apagada.</p>
+
+<pre class="term">loja=# explain (analyze, costs off)
+loja-# delete from clientes where id = 4500;
+ Delete on clientes (actual time=0.402..0.419 rows=0.00 loops=1)
+   -&gt;  Index Scan using clientes_pkey on clientes (actual time=0.162..0.176 rows=1.00 loops=1)
+         Index Cond: (id = 4500)
+ Trigger for constraint pedidos_cliente_id_fkey: time=16.227 calls=1
+ Execution Time: 16.968 ms
+
+loja=# create index pedidos_cliente_id_idx on pedidos (cliente_id);
+CREATE INDEX
+loja=# explain (analyze, costs off)
+loja-# delete from clientes where id = 4501;
+ Delete on clientes (actual time=0.078..0.082 rows=0.00 loops=1)
+   -&gt;  Index Scan using clientes_pkey on clientes (actual time=0.051..0.054 rows=1.00 loops=1)
+         Index Cond: (id = 4501)
+ Trigger for constraint pedidos_cliente_id_fkey: time=6.097 calls=1
+ Execution Time: 6.224 ms</pre>
+
+<p>É uma transcrição de servidor real, com 5.000 clientes e 4.000 pedidos na tabela (recortei as
+linhas de <em>Buffers</em> e de planejamento, que não interessam aqui). A linha
+<code>Trigger for constraint pedidos_cliente_id_fkey</code> é o banco dizendo quanto gastou conferindo a
+FK: 16,2 ms sem índice na coluna do filho, 6,1 ms depois do índice. O tempo total do <code>delete</code>
+cai pela mesma proporção. Numa tabela grande, isso é a diferença entre uma exclusão instantânea e uma
+tela travada.</p>
+
+<p>A receita é sempre a mesma: <strong>toda coluna que é chave estrangeira merece um índice</strong>. O
+PostgreSQL não cria esse índice sozinho porque o custo de manter mais um índice é real em toda escrita, e
+muitas FKs são conferidas pouquíssimas vezes. Mas se a sua tabela de filhos cresce, o índice na coluna da
+FK é obrigatório — o assunto de índices do Nível 2 se aplica inteiro aqui.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A importação que apagou metade do histórico</p>
+<p>Um script de limpeza rodou <code>delete from clientes where ativo = false</code> numa tabela em que a FK
+de pedidos era <code>cascade</code>. Foram 40 clientes e 1.200 pedidos, com itens e tudo. O banco não
+errou: fez o que estava declarado. A lição é que cascata é uma decisão de negócio disfarçada de detalhe
+técnico, e vale revisar as FKs antes de qualquer script de exclusão em massa. Rodar o mesmo
+<code>delete</code> dentro de uma transação, conferir a contagem e só então dar <code>commit</code> é o
+hábito que evita o estrago.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O filho que ficou órfão sem cascata</p>
+<p>Antes de existir FK, a Ana apagou um produto e os itens de pedido continuaram apontando para o id dele.
+O relatório de vendas por produto passou a mostrar uma linha vazia, e ninguém entendia o total. Foi
+justamente esse episódio que a fez criar as constraints. Órfão não dá erro na hora; dá erro meses depois,
+no relatório que não fecha.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A troca de códigos que precisou de adiamento</p>
+<p>Na virada do sistema, a Ana precisou renumerar as turmas: a 1 virou 3, a 2 virou 1. Com checagem
+imediata, o primeiro <code>update</code> falha — o destino 3 ainda não existe e o 1 ainda está ocupado.
+Três saídas: usar um número temporário (3 passos), desligar a FK por um instante (arriscado) ou declarar a
+constraint como <code>deferrable initially deferred</code> e fazer os três <code>update</code> dentro de
+uma transação. A terceira é a única que mantém a garantia ligada do começo ao fim.</p>
+</div>
+
+<h2>9. Duas tabelas para consultar</h2>
+
+<p>A primeira é o guia de bolso das cinco ações; a segunda mostra como descobrir o que está declarado num
+banco que já existe, sem abrir o código da aplicação.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As ações do ON DELETE e quando cada uma serve</caption>
+<thead><tr><th>Ação</th><th>O que faz com os filhos</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>no action</code></td><td>recusa, conferindo no fim do comando</td><td>padrão; histórico que não pode sumir</td></tr>
+<tr><td><code>restrict</code></td><td>recusa na hora, sem adiamento</td><td>quando nem transação pode passar por estado inválido</td></tr>
+<tr><td><code>cascade</code></td><td>apaga os filhos junto</td><td>filho que não existe sem o pai</td></tr>
+<tr><td><code>set null</code></td><td>esvazia a coluna do filho</td><td>relação opcional; coluna precisa aceitar nulo</td></tr>
+<tr><td><code>set default</code></td><td>troca pelo valor padrão da coluna</td><td>raro; exige default que faça sentido</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde a escolha está guardada</caption>
+<thead><tr><th>Lugar</th><th>O que mostra</th><th>Como ler</th></tr></thead>
+<tbody>
+<tr><td><code>pg_constraint.confdeltype</code></td><td>a ação do <code>on delete</code></td><td><code>c</code> cascade, <code>a</code> no action, <code>r</code> restrict, <code>n</code> set null, <code>d</code> set default</td></tr>
+<tr><td><code>pg_constraint.confupdtype</code></td><td>a ação do <code>on update</code></td><td>mesmas letras</td></tr>
+<tr><td><code>pg_constraint.condeferrable</code></td><td>se a checagem pode ser adiada</td><td><code>true</code> ou <code>false</code></td></tr>
+<tr><td><code>\d tabela</code></td><td>as constraints com o texto original</td><td>procure a linha com <code>FOREIGN KEY</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<pre class="term">loja=# select conname, confdeltype
+loja-# from pg_constraint
+loja-# where contype = 'f'
+loja-# order by conname;
+          conname            | confdeltype
+-----------------------------+------------
+ itens_pedido_pedido_id_fkey  | c
+ itens_pedido_produto_id_fkey | a
+ pedidos_cliente_id_fkey      | a
+(3 rows)</pre>
+
+<p>Essa é a consulta mais útil desta aula, e o resultado é do banco da padaria: os itens de pedido somem
+junto com o pedido (<code>c</code>), mas apagar um produto é recusado (<code>a</code>) — porque o item
+guarda o preço vendido e não pode desaparecer por causa do cadastro do produto. Repare que as duas FKs
+saem da mesma tabela com ações diferentes: a escolha é por relação, não por tabela.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Uma FK tem duas pontas. Do lado do pai, a coluna precisa ser chave — <code>primary key</code> ou
+<code>unique</code> — e é ela que o banco consulta quando o valor do filho chega. Do lado do filho, a
+coluna guarda a referência e ganha um índice quando você cria um, porque o banco não faz isso sozinho.</p>
+
+<p>Quando o pai é apagado, a ação declarada decide: recusar (<code>no action</code>, <code>restrict</code>),
+apagar junto (<code>cascade</code>) ou esvaziar (<code>set null</code>). Recusar é o padrão e o mais seguro;
+cascata é confortável e perigosa; <code>set null</code> só funciona em coluna que aceita nulo. E
+<code>deferrable</code> não desliga nada: só muda o momento da conferência para o <code>commit</code>.</p>
+
+<p>Na próxima aula a Ana para de criar tabelas do zero e passa a economizar digitação: colunas que o banco
+calcula sozinho com <code>generated always as</code>, identidade automática e a diferença entre
+<code>default</code> e coluna gerada.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a chave estrangeira da entrega</p>
+<div class="ex-code">create table entregas (
+  id int generated always as identity primary key,
+  motoboy_id int
+    references motoboys (id)
+    on delete <input data-answer="set null">
+);</div>
+<p class="ex-dica">Dica: a coluna aceita nulo de propósito — a entrega continua no histórico quando o
+motoboy é apagado. São duas palavras, na ordem “verbo + vazio”.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O pedido não pode ser apagado porque tem itens. Qual
+declaração muda isso, apagando os itens junto?</p>
+<label><input type="radio" name="q1"> <code>on delete restrict</code> na FK de <code>itens_pedido</code></label>
+<label><input type="radio" name="q1"> <code>on delete cascade</code> na FK de <code>itens_pedido</code></label>
+<label><input type="radio" name="q1"> <code>on update cascade</code> na FK de <code>itens_pedido</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que <code>on delete set null</code> pode falhar com
+<code>violates not-null constraint</code>?</p>
+<label><input type="radio" name="q2"> porque o banco não aceita <code>set null</code> em tabela com
+índice</label>
+<label><input type="radio" name="q2"> porque a FK precisa ser <code>deferrable</code> para esvaziar a
+coluna</label>
+<label><input type="radio" name="q2"> porque a coluna do filho foi declarada <code>not null</code> e o
+banco não pode gravar o vazio</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que <code>deferrable initially deferred</code>
+faz?</p>
+<label><input type="radio" name="q3"> adia a conferência da FK para o fim da transação, sem desligar a
+regra</label>
+<label><input type="radio" name="q3"> desliga a FK enquanto a transação estiver aberta</label>
+<label><input type="radio" name="q3"> faz a FK ser conferida só na criação da tabela</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>A chave estrangeira liga duas tabelas por um valor. O lado do pai precisa ser chave (PK ou
+<code>unique</code>); o lado do filho guarda a referência e deve ter índice, porque o banco confere a
+existência do pai a cada escrita. Sem índice na coluna do filho, apagar o pai vira varredura completa — e
+o plano mostra esse custo na linha <code>Trigger for constraint</code>.</p>
+
+<p>No <code>on delete</code> você escolhe o comportamento: recusar (<code>no action</code> ou
+<code>restrict</code>), apagar em cascata ou esvaziar a coluna (<code>set null</code>). A escolha fica no
+esquema, aparece em <code>pg_constraint.confdeltype</code> e vale para todo mundo que usar a tabela.
+<code>deferrable initially deferred</code> empurra a conferência para o <code>commit</code> e resolve
+ordens de operação que passam por um estado intermediário inválido — mantendo a garantia ligada do começo
+ao fim. Na próxima aula, o banco começa a fazer contas no seu lugar: colunas geradas e identidade.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

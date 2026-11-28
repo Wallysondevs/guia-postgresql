@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tipos | Guia PostgreSQL</title>
+<meta name="description" content="A tabela dos tipos do PostgreSQL: tamanho, faixa e quando usar cada um, mais as conversões com :: e cast e as armadilhas de float, numeric, varchar e timestamptz.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Tipos</span></h1>
+<p class="intro">A Ana foi criar a tabela de despesas da padaria e travou na primeira decisão: o valor do
+gasto é número ou texto? A resposta muda o resultado da soma, o arredondamento e a mensagem de erro que
+ela vai ver depois. Esta página é a tabela dos tipos, com tamanho, faixa e o uso de cada um, mais as
+conversões e as armadilhas que fazem o valor “certo” virar centavo errado.</p>
+
+<div class="note">
+<strong>Como usar esta página</strong>
+<ul>
+  <li>Vai criar uma coluna e não sabe o tipo? Seções 2 e 4.</li>
+  <li>Precisa do tamanho ou da faixa exata? As duas tabelas da seção 4.</li>
+  <li>Erro de conversão na hora do <code>insert</code>? Seção 6.</li>
+  <li>Quer ver a diferença entre <code>numeric</code> e <code>float8</code>? Seção 5.</li>
+  <li>Quer praticar dois minutos? As caixas da seção 7 rodam no painel.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página</h2>
+
+<p>Todo valor guardado no PostgreSQL tem um tipo, e o tipo é uma promessa: “aqui só entra número com duas
+casas”, “aqui só entra texto”, “aqui só entra data com hora e fuso”. Quando o valor não cumpre a
+promessa, o banco recusa — e é essa recusa que protege a padaria de ter “dezoito reais e cinquenta” e
+<code>18.5</code> convivendo na mesma coluna.</p>
+
+<p>Esta página cobre três coisas: a lista dos tipos com tamanho e faixa, a escolha do tipo certo para
+cada uso comum e as conversões. Ela não substitui a aula
+<a href="tipos-de-dados.html">Tipos de dados</a>, que conta a história com calma, nem
+<a href="erro-de-tipo.html">Erro de tipo</a>, que ensina a ler a mensagem de erro. As duas são leitura
+de aprendizado; esta é consulta rápida.</p>
+
+<p>Há um motivo prático para o banco ser chato com tipo: é ele que faz a conta certa. Uma coluna
+<code>numeric</code> soma sem perder centavo, ordena por grandeza e recusa “dezoito e cinquenta” com
+vírgula. Uma coluna <code>text</code> aceita qualquer coisa, inclusive erro de digitação, e devolve
+ordem alfabética onde você queria ordem de preço. Escolher o tipo é a primeira validação do sistema, e a
+mais barata: ela acontece antes de o dado entrar, sem código nenhum.</p>
+
+<p>Duas convenções. O PostgreSQL aceita apelidos: <code>int</code> e <code>integer</code> são o mesmo
+tipo, <code>float8</code> e <code>double precision</code> também. Nesta página, uso a forma curta e cito
+a longa entre parênteses. E “tamanho” aqui é o espaço em disco, não o número de dígitos que você vê:
+<code>numeric(8,2)</code> não ocupa 8 bytes, e sim um número variável que depende dos dígitos
+guardados.</p>
+
+<h2>2. O essencial em dez linhas</h2>
+
+<ol>
+  <li>Dinheiro é <code>numeric(p,2)</code>. Nunca <code>float</code>.</li>
+  <li>Contador, quantidade e id são <code>integer</code>; se puder crescer muito, <code>bigint</code>.</li>
+  <li>Nome, e-mail, endereço e qualquer texto livre são <code>text</code>.</li>
+  <li>Data de calendário é <code>date</code>; momento com hora e fuso é <code>timestamptz</code>.</li>
+  <li>Sim ou não é <code>boolean</code>, não texto <code>'sim'</code>.</li>
+  <li>Identificador único moderno é <code>uuid</code>; número automático é <code>identity</code>.</li>
+  <li>Texto estruturado, quando for o caso, é <code>jsonb</code> — não <code>json</code>.</li>
+  <li>Converter é <code>valor::tipo</code> ou <code>cast(valor as tipo)</code>.</li>
+  <li>Vírgula decimal não converte: use ponto no literal.</li>
+  <li>Na dúvida entre <code>varchar(50)</code> e <code>text</code>, use <code>text</code>.</li>
+</ol>
+
+<p>Repare que a lista não tem “dinheiro”. O PostgreSQL tem um tipo <code>money</code>, e a
+recomendação prática é não usá-lo: ele depende da configuração regional do servidor para mostrar o
+símbolo e o separador, e converter dele para número dá trabalho. <code>numeric(10,2)</code> guarda
+centavos com exatidão e não tem opinião sobre a moeda — a formatação fica com a aplicação, que é quem
+sabe se o valor é em real, dólar ou euro.</p>
+
+<p>O teste que resolve a maioria das dúvidas: “eu vou somar, ordenar por grandeza ou comparar com
+margem?”. Se sim, é número — e, se for dinheiro, <code>numeric</code>. “Eu vou mostrar na tela e
+comparar por igualdade?”. Então é texto. “Eu vou calcular diferença de dias, filtrar por período,
+agendar?”. É data ou <code>timestamptz</code>. Escolher o tipo já responde metade das consultas que você
+vai escrever depois.</p>
+
+<h2>3. Anatomia de um tipo</h2>
+
+<p>Um tipo não é só um nome: ele tem precisão, faixa e regras de conversão. Estes seis termos aparecem
+nas mensagens de erro e nas definições de tabela.</p>
+
+<dl class="anatomy">
+<dt>tipo</dt>
+<dd>O nome que promete o que cabe na coluna: <code>integer</code>, <code>text</code>,
+<code>numeric</code>, <code>timestamptz</code>.</dd>
+<dt>precisão</dt>
+<dd>Quantos dígitos no total o número guarda. Em <code>numeric(8,2)</code>, são 8.</dd>
+<dt>escala</dt>
+<dd>Quantos desses dígitos ficam depois da vírgula. Em <code>numeric(8,2)</code>, são 2 — e o resto é
+arredondado.</dd>
+<dt>faixa</dt>
+<dd>O menor e o maior valor aceito. <code>smallint</code> vai até 32767; <code>integer</code>, até
+2147483647.</dd>
+<dt>literal</dt>
+<dd>O valor escrito na consulta. <code>'18.50'</code> é literal de texto que pode virar número;
+<code>'18,50'</code> não vira.</dd>
+<dt>cast</dt>
+<dd>A conversão explícita de um valor para outro tipo, escrita com <code>::</code> ou com
+<code>cast()</code>.</dd>
+</dl>
+
+<p>Vale saber onde consultar o tipo de uma coluna que já existe, porque a memória falha. No
+<code>psql</code>, <code>\d produtos</code> mostra a coluna <code>preco</code> como
+<code>numeric</code>, e é o caminho mais rápido. Em SQL puro, a vista de sistema
+<code>information_schema.columns</code> tem <code>data_type</code>, <code>numeric_precision</code> e
+<code>character_maximum_length</code> — os três números que definem a promessa. Nenhum dos dois precisa
+que você lembre a definição original da tabela.</p>
+
+<p>Uma armadilha de vocabulário: em <code>numeric(8,2)</code>, o primeiro número é a precisão total (8
+dígitos) e o segundo é a escala (2 casas decimais). Então o maior valor que cabe é
+<code>999999.99</code> — seis dígitos antes da vírgula e dois depois. Quem lê “8,2” como “8 dígitos
+antes e 2 depois” cria uma coluna que aceita menos do que precisa e descobre no primeiro preço de
+milhão.</p>
+
+<h2>4. O que se usa todo dia</h2>
+
+<p>A primeira tabela é a dos números. Ela responde “quanto cabe” e “quando usar”. Repare que
+<code>float</code> aparece com um aviso: é o tipo certo para medida científica, e o tipo errado para
+dinheiro.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Tipos numéricos: tamanho, faixa e uso</caption>
+<thead><tr><th>Tipo</th><th>Tamanho</th><th>Faixa ou precisão</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>smallint</code> (int2)</td><td>2 bytes</td><td>-32768 a 32767</td><td>contador pequeno, nota de 0 a 5</td></tr>
+<tr><td><code>integer</code> (int4)</td><td>4 bytes</td><td>-2147483648 a 2147483647</td><td>o padrão para id, quantidade, estoque</td></tr>
+<tr><td><code>bigint</code> (int8)</td><td>8 bytes</td><td>±9,2 quintilhões</td><td>contadores que crescem sem parar, somas grandes</td></tr>
+<tr><td><code>numeric(p,s)</code></td><td>variável</td><td>precisão exata; até 131072 dígitos antes e 16383 depois</td><td>dinheiro, preço, qualquer conta que não pode arredondar sozinha</td></tr>
+<tr><td><code>real</code> (float4)</td><td>4 bytes</td><td>cerca de 6 dígitos decimais</td><td>medida aproximada: temperatura, peso, coordenada</td></tr>
+<tr><td><code>double precision</code> (float8)</td><td>8 bytes</td><td>cerca de 15 dígitos decimais</td><td>cálculo científico, estatística</td></tr>
+<tr><td><code>serial</code> / <code>identity</code></td><td>4 bytes</td><td>integer + sequência</td><td>id automático (prefira <code>identity</code>)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A segunda tabela cobre texto, data e os tipos “de recado”. Ela é a que resolve a dúvida na hora de
+montar o <code>create table</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Texto, data e os outros tipos do dia a dia</caption>
+<thead><tr><th>Tipo</th><th>Tamanho</th><th>O que guarda</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>text</code></td><td>variável</td><td>texto de qualquer tamanho</td><td>o padrão para nome, e-mail, observação</td></tr>
+<tr><td><code>varchar(n)</code></td><td>variável</td><td>texto com limite de <em>n</em> caracteres</td><td>quando o limite é regra do negócio, não do banco</td></tr>
+<tr><td><code>char(n)</code></td><td>fixo</td><td>exatamente <em>n</em> caracteres, preenchido com espaço</td><td>quase nunca; código de tamanho fixo definido por outro sistema</td></tr>
+<tr><td><code>date</code></td><td>4 bytes</td><td>dia, mês e ano, sem hora</td><td>data de validade, aniversário, dia da venda</td></tr>
+<tr><td><code>timestamp</code></td><td>8 bytes</td><td>data e hora sem fuso</td><td>hora “de parede”, quando o fuso não importa</td></tr>
+<tr><td><code>timestamptz</code></td><td>8 bytes</td><td>data e hora com fuso, guardado em UTC</td><td>o padrão para “quando aconteceu”</td></tr>
+<tr><td><code>interval</code></td><td>16 bytes</td><td>duração: 5 dias, 2 horas</td><td>diferença entre datas, prazo de entrega</td></tr>
+<tr><td><code>boolean</code></td><td>1 byte</td><td><code>true</code>, <code>false</code> ou nulo</td><td>pago, ativo, disponível</td></tr>
+<tr><td><code>uuid</code></td><td>16 bytes</td><td>identificador de 128 bits</td><td>id gerado fora do banco, chave pública</td></tr>
+<tr><td><code>jsonb</code></td><td>variável</td><td>JSON em formato binário, indexável</td><td>dado sem esquema fixo, resposta de API</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Sobre o id automático, uma recomendação de estilo que vale cedo: prefira
+<code>generated always as identity</code> a <code>serial</code>. O <code>serial</code> é um atalho
+antigo que cria uma sequência e um valor padrão; o <code>identity</code> é padrão SQL, aparece na
+definição da coluna e deixa claro que o número é do banco, não seu. Os dois funcionam, e migrar depois é
+chato — então escolha o moderno na primeira tabela.</p>
+
+<p>Uma nota sobre <code>char(n)</code>, que parece inofensivo e não é: ele completa o valor com espaços
+até o tamanho <em>n</em>. Se você guardar <code>'abc'</code> em <code>char(6)</code> e concatenar com
+outra coisa, os espaços aparecem no meio do texto. O <code>length()</code> ignora os espaços à direita e
+devolve 3, mas a comparação com <code>'abc'</code> pode falhar por causa deles. Por isso o conselho
+moderno é: <code>text</code> sempre, e limite de tamanho com <code>varchar(n)</code> só quando o limite
+for uma regra que você quer que o banco faça cumprir.</p>
+
+<h2>5. Os detalhes que confundem</h2>
+
+<p>A primeira confusão é entre <code>numeric</code> e <code>float8</code>. Os dois guardam casas
+decimais, mas o <code>float</code> guarda em binário e não consegue representar exatamente 0,1 — como
+você não consegue escrever 1/3 em decimal sem cortar. A soma de dois décimos mostra a diferença na
+hora:</p>
+
+<pre class="term">loja=# select 0.1::float8 + 0.2::float8 as flt, 0.1::numeric + 0.2::numeric as num;
+                flt | num
+--------------------+----
+0.30000000000000004 | 0.3
+(1 row)</pre>
+
+<p>Em uma coluna de dinheiro, esse <code>0.00000000000000004</code> vira centavo perdido depois de
+algumas somas, e o fechamento de caixa não bate. Por isso: dinheiro sempre <code>numeric</code>. E há um
+efeito colateral no arredondamento — a função <code>round</code> com duas casas só existe para
+<code>numeric</code>. Com <code>float8</code>, o PostgreSQL responde que a função não existe:</p>
+
+<pre class="term">loja=# select round(8.825::float8, 2);
+ERROR:  function round(double precision, integer) does not exist
+DETAIL:  No function of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.</pre>
+
+<p>A mensagem é literal: não existe <code>round</code> que aceite <code>double precision</code> e
+<code>integer</code>. O conserto é converter o valor para <code>numeric</code> antes de arredondar, ou
+usar <code>to_char</code> para formatar. É um dos poucos lugares em que o tipo aparece na mensagem de
+erro com o nome interno — <code>double precision</code> em vez de <code>float8</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Conversões: o que converte sozinho e o que precisa de cast</caption>
+<thead><tr><th>De</th><th>Para</th><th>Como</th><th>Observação</th></tr></thead>
+<tbody>
+<tr><td>literal <code>'18.50'</code></td><td><code>numeric</code></td><td>sozinho, no <code>insert</code></td><td>o literal desconhecido assume o tipo da coluna</td></tr>
+<tr><td><code>text</code></td><td><code>integer</code></td><td><code>'10'::int</code></td><td>espaços em volta são ignorados; vírgula não</td></tr>
+<tr><td><code>integer</code></td><td><code>numeric</code></td><td>sozinho</td><td>sempre cabe: numeric é maior</td></tr>
+<tr><td><code>numeric</code></td><td><code>integer</code></td><td><code>valor::int</code></td><td>arredonda, não trunca</td></tr>
+<tr><td><code>numeric</code></td><td><code>text</code></td><td><code>valor::text</code></td><td>bom para concatenar</td></tr>
+<tr><td><code>timestamp</code></td><td><code>date</code></td><td><code>valor::date</code></td><td>descarta a hora</td></tr>
+<tr><td><code>date</code></td><td><code>text</code></td><td><code>to_char(valor, 'DD/MM/YYYY')</code></td><td>formata como você quiser</td></tr>
+<tr><td><code>integer</code></td><td><code>text</code></td><td><code>valor::text</code></td><td>cuidado ao comparar depois</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O <code>::</code> é só açúcar para <code>cast()</code>: <code>'10'::int</code> e
+<code>cast('10' as int)</code> fazem a mesma coisa. A diferença aparece quando o tipo tem espaço no nome
+— <code>'10'::double precision</code> funciona, mas <code>cast('10' as double precision)</code> é mais
+legível. E há uma regra que confunde: texto não vira número sozinho em comparação. <code>1 = '1'</code>
+funciona porque o <code>'1'</code> é literal desconhecido, mas <code>1 = '1'::text</code> falha com
+<code>operator does not exist: integer = text</code>. O banco não adivinha: quando os dois lados já têm
+tipo, eles precisam combinar.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Armadilhas de tipo e o conserto</caption>
+<thead><tr><th>Sintoma</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>invalid input syntax for type numeric: "18,50"</code></td><td>vírgula decimal</td><td>troque por ponto no literal ou converta com <code>replace</code></td></tr>
+<tr><td>soma de dinheiro com centavo sobrando</td><td>coluna <code>float</code></td><td>use <code>numeric</code></td></tr>
+<tr><td><code>value too long for type character varying(3)</code></td><td><code>varchar(n)</code> curto</td><td>aumente <code>n</code> ou use <code>text</code></td></tr>
+<tr><td><code>integer out of range</code></td><td>soma passou de 2,1 bilhões</td><td><code>bigint</code> ou <code>sum(x::bigint)</code></td></tr>
+<tr><td>hora adiantada ou atrasada em 3 horas</td><td><code>timestamp</code> no lugar de <code>timestamptz</code></td><td>use <code>timestamptz</code> e converta com <code>at time zone</code></td></tr>
+<tr><td>espaço estranho no texto</td><td><code>char(n)</code> preenchendo</td><td>use <code>text</code></td></tr>
+<tr><td><code>operator does not exist: integer = text</code></td><td>comparação entre tipos diferentes</td><td>converta um dos lados</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas dessas armadilhas merecem um parágrafo. A do fuso: <code>timestamp</code> guarda a hora que você
+digitou, sem saber de que lugar do mundo ela é; <code>timestamptz</code> converte para UTC ao guardar e
+converte de volta para o fuso da sessão ao mostrar. Se a Ana registra “09:15” em São Paulo e o servidor
+está em UTC, um <code>timestamp</code> mostra 09:15 para sempre, enquanto o <code>timestamptz</code>
+mostra 12:15 para quem olha de Londres. Para “quando aconteceu”, use <code>timestamptz</code>.</p>
+
+<p>A do estouro: <code>sum()</code> de uma coluna <code>integer</code> devolve <code>bigint</code> no
+PostgreSQL, então a soma raramente estoura. Mas <code>integer + integer</code> estoura, e a mensagem
+<code>integer out of range</code> aparece em contador de visitas, não em preço. Quando o número cresce
+sem paradeiro, nasça com <code>bigint</code>.</p>
+
+<p>Uma última confusão, agora de texto: acento e maiúscula mudam a ordenação. O PostgreSQL usa uma
+regra de comparação (colação) definida na criação do banco; no padrão <code>C.UTF-8</code>, a ordem é
+por byte, e “Ávila” pode aparecer depois de “Zebra”. Se a padaria precisa da lista de clientes em ordem
+alfabética de verdade, a colação entra na conversa — e o teste é sempre olhar a saída, não confiar na
+intuição. Para busca que ignora maiúscula, existe <code>ilike</code> e o índice adequado; para ordenar
+com regra de idioma, <code>collate</code>.</p>
+
+<h2>6. Erros e mensagens</h2>
+
+<p>As mensagens de tipo têm um padrão: dizem o tipo esperado e o valor recebido. Aprender a ler as três
+primeiras palavras resolve o caso.</p>
+
+<p><code>invalid input syntax for type numeric: "18,50"</code> quer dizer “esse texto não é um número
+válido para o tipo numeric”. O problema é a vírgula. O conserto pode ser no dado de entrada — trocar
+vírgula por ponto antes de enviar — ou na consulta, com <code>replace(valor, ',', '.')::numeric</code>
+quando a origem é um arquivo brasileiro.</p>
+
+<p><code>value too long for type character varying(3)</code> é limite de tamanho: a coluna aceita 3
+caracteres e o valor tem mais. Note que o PostgreSQL conta <em>caracteres</em>, não bytes — “Pão” tem 3
+caracteres, mesmo com acento. O conserto é aumentar o limite ou trocar por <code>text</code>, e a
+segunda opção é quase sempre a certa.</p>
+
+<p>Um hábito que economiza tempo: quando o erro de tipo aparecer num <code>insert</code> que você
+copiou de outro lugar, confira a definição da tabela antes de mexer no valor. Nove em cada dez vezes o
+valor está certo e a coluna é que foi criada com o tipo errado — <code>varchar(20)</code> para um
+e-mail, <code>integer</code> para um telefone com nono dígito, <code>timestamp</code> para um horário que
+precisa de fuso. Consertar o esquema resolve o problema para sempre; consertar o valor, só até o próximo
+cadastro.</p>
+
+<p><code>smallint out of range</code> e <code>integer out of range</code> são a faixa da tabela da seção
+4 sendo furada. O número não cabe no tipo, ponto. Se o valor é legítimo, o tipo está pequeno; se não é,
+o problema está na conta que o produziu. E <code>operator does not exist: integer = text</code> é
+comparação entre tipos que não conversam: converta um dos lados com <code>::</code> e o erro
+desaparece.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa é a decisão de dinheiro. O código inicial cria a coluna como <code>text</code> e
+grava <code>'18,50'</code> — o valor aparece bonito na tela e não soma. Troque o tipo para
+<code>numeric(8,2)</code> e o literal para ponto.</p>
+
+<div class="trypg" data-goal="valor:select valor from despesas where descricao = 'Bolo'=18.50">
+  <p class="try-task">A tabela <code>despesas</code> guarda o valor como texto, e a soma da padaria não
+  fecha. Crie a coluna como <code>numeric(8,2)</code> e grave o bolo por <code>18.50</code>.</p>
+<pre class="sql">create table despesas (
+  descricao text not null,
+  valor text not null
+);
+insert into despesas
+  (descricao, valor)
+values ('Bolo', '18,50');</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+</pre>
+<pre class="solucao">create table despesas (
+  descricao text not null,
+  valor numeric(8,2) not null
+);
+insert into despesas
+  (descricao, valor)
+values ('Bolo', 18.50);</pre>
+</div>
+
+<p>Depois do conserto, <code>select valor from despesas</code> devolve <code>18.50</code> como número:
+dá para somar, multiplicar por quantidade e comparar com <code>&gt;</code>. A diferença parece pequena na
+tela e é enorme na conta.</p>
+
+<p>A segunda caixa é o limite de tamanho. A Ana quis guardar “Pão francês” numa coluna
+<code>varchar(3)</code> — o suficiente para “Pão”, não para o nome inteiro. O <code>insert</code> falha
+e a tabela fica vazia. Troque o tipo por <code>text</code>.</p>
+
+<div class="trypg" data-goal="valor:select length(nome) from apelidos=11;;texto:INSERT 0 1">
+  <p class="try-task">Crie a tabela de apelidos de forma que “Pão francês” caiba na coluna e entre na
+  tabela.</p>
+<pre class="sql">create table apelidos (
+  nome varchar(3) not null
+);
+insert into apelidos (nome)
+values ('Pão francês');</pre>
+<pre class="out">
+CREATE TABLE
+ERROR:  value too long for type character varying(3)
+</pre>
+<pre class="solucao">create table apelidos (
+  nome text not null
+);
+insert into apelidos (nome)
+values ('Pão francês');</pre>
+</div>
+
+<p>Repare que o erro não foi de digitação: o valor estava certo e a coluna era pequena. É a diferença
+entre um erro que se conserta no dado e um erro que se conserta no esquema — e, no segundo caso, o
+conserto costuma ser <code>text</code>.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>A história por trás dos tipos, com o banco da padaria, está em
+<a href="tipos-de-dados.html">Tipos de dados</a>. O erro de tipo no dia a dia — e como ler a mensagem —
+fica em <a href="erro-de-tipo.html">Erro de tipo</a>. Para a sintaxe de <code>create table</code> e das
+constraints, <a href="banco-e-tabelas.html">Banco, tabela, linha</a> e
+<a href="chave-primaria.html">Chave primária</a>.</p>
+
+<p>Quando o assunto for formatar e converter valores, <a href="ref-funcoes.html">Funções</a> tem as
+funções de texto, número e data. Para a linguagem dos comandos, <a href="ref-sql.html">A linguagem
+SQL</a>. E, quando a dúvida for “por que essa consulta ficou lenta”, o caminho é
+<a href="ref-indices.html">Índices</a> — o tipo da coluna muda o índice que faz sentido.</p>
+
+<h2>Resumo</h2>
+
+<p>Tipo é promessa. <code>integer</code> guarda até 2,1 bilhões; <code>bigint</code>, muito mais;
+<code>numeric(p,s)</code> guarda decimal exato e é o único tipo aceitável para dinheiro;
+<code>float8</code> é aproximado e serve para medida. <code>text</code> é o padrão para texto,
+<code>varchar(n)</code> só quando o limite é regra, e <code>char(n)</code> quase nunca. Para datas,
+<code>date</code> para o dia e <code>timestamptz</code> para o momento com fuso.</p>
+
+<p>Converter é <code>valor::tipo</code> ou <code>cast(valor as tipo)</code>, e o literal desconhecido se
+ajusta sozinho ao tipo da coluna. As armadilhas que mais aparecem: vírgula decimal, <code>float</code>
+no dinheiro, <code>varchar</code> curto, <code>timestamp</code> sem fuso e comparação entre tipos
+diferentes. Todas têm mensagem clara e conserto curto.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alta disponibilidade | Guia PostgreSQL</title>
+<meta name="description" content="Failover no PostgreSQL: quórum, split-brain, Patroni como ideia, promoção de réplica e o que acontece com quem está conectado quando o primário troca.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Alta <span class="hl">disponibilidade</span></h1>
+<p class="intro">Sábado, nove e vinte da manhã, fila na porta da padaria: o servidor do caixa parou. A
+Ana tinha uma réplica com os dados quase atualizados, mas ninguém sabia como transformá-la em primário,
+e passaram quarenta minutos até alguém decidir. Nesta aula ela monta o plano que faltava: o que é alta
+disponibilidade de verdade, quem tem o direito de dizer que o primário morreu, como a promoção acontece
+e o que acontece com as conexões que estavam abertas no momento da troca.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que alta disponibilidade é sobre tempo de volta, e não sobre nunca falhar.</li>
+  <li>O que é <em>failover</em> e o que é <em>failback</em>.</li>
+  <li>Por que quórum existe e o que é <em>split-brain</em> (dois primários ao mesmo tempo).</li>
+  <li>Como o próprio banco pode impedir dois primários, com um índice único parcial.</li>
+  <li>Como é uma promoção de réplica, passo a passo.</li>
+  <li>O que o Patroni faz, em três peças, e por que ele precisa de um consenso externo.</li>
+  <li>O que acontece com as conexões abertas na hora da troca.</li>
+  <li>O que alta disponibilidade <em>não</em> resolve — e continua sendo problema de backup.</li>
+</ul>
+</div>
+
+<h2>1. A cena: sábado, nove e vinte</h2>
+
+<p>O relógio do caixa congelou no meio de uma venda. A tela mostrou “conectando…” e ficou ali. O
+servidor tinha desligado por causa de uma fonte queimada. A réplica estava de pé, com os dados de dois
+segundos antes, e ninguém sabia o que fazer com ela.</p>
+
+<p>O primeiro pensamento foi ligar a réplica no lugar do primário. Parece simples: é o mesmo banco, com
+os mesmos arquivos. Mas quem garante que o primário não vai voltar daqui a dez minutos, ainda achando
+que é o dono do cluster? Se ele voltar e as duas máquinas aceitarem escrita, os dados divergem — e
+consertar isso é muito pior do que a queda original.</p>
+
+<p>O segundo pensamento foi esperar o servidor consertar. Quarenta minutos de fila, vendas perdidas e
+uma padaria que não conseguia fechar conta. Alta disponibilidade não é sobre o banco nunca cair; é sobre
+quanto tempo ele leva para voltar, e sobre quem decide isso sem depender de alguém atender o telefone.</p>
+
+<h2>2. Alta disponibilidade é tempo, não perfeição</h2>
+
+<p>Duas medidas organizam a conversa. O <strong>RTO</strong> (<em>recovery time objective</em>) é quanto
+tempo o sistema pode ficar fora — cinco minutos, meia hora, um dia. O <strong>RPO</strong>
+(<em>recovery point objective</em>) é quanta informação você aceita perder — zero, dois segundos, uma
+hora. A réplica em streaming dá um RPO de segundos; o tempo de volta depende de quem percebe a falha e
+quem promove a cópia.</p>
+
+<p>O ato de trocar o primário tem nome: <strong>failover</strong>. O ato de devolver o papel ao servidor
+original depois do conserto chama-se <strong>failback</strong>, e é onde muita gente se machuca — o
+antigo primário volta com dados mais velhos e precisa ser reconstruído como réplica, não “religado”.</p>
+
+<p>O exercício mais útil é escrever os dois números antes de comprar qualquer máquina. A Ana fez isso
+numa folha: o caixa pode ficar fora por cinco minutos no máximo, e perder até dois segundos de venda é
+aceitável — o que ela não aceita é perder a venda que o cliente já pagou. Com esses dois números na mão,
+a conversa deixa de ser “quero que não caia” e vira uma lista de decisões: quantas réplicas, qual
+endereço a aplicação usa, quem autoriza a promoção e como isso é ensaiado no domingo de manhã.</p>
+
+<p>Há três níveis de maturidade nessa história. O primeiro é manual: alguém percebe, alguém roda um
+comando. O segundo é assistido: uma ferramenta promove a réplica, mas um humano autoriza. O terceiro é
+automático: um gerente com quórum decide sozinho, em segundos. Cada degrau custa configuração e teste —
+e o terceiro só faz sentido depois que o primeiro foi ensaiado.</p>
+
+<h2>3. O cluster: três nós e um inventário</h2>
+
+<p>Antes de automatizar qualquer coisa, é preciso saber quem são os nós. Um cluster de banco costuma ter
+três máquinas: um primário e duas réplicas. Três não é número mágico, é o menor número que permite
+perder uma máquina e ainda ter maioria para decidir. Com duas, qualquer queda empata.</p>
+
+<p>O inventário pode viver numa tabela — a mesma ideia que você viu na aula de
+<a href="replicacao.html">Replicação</a>, agora com o papel de cada nó. O painel da Ana guarda nome,
+papel e estado, e é essa tabela que a automação lê para saber o que deveria estar rodando.</p>
+
+<div class="trypg" data-goal="existe:tabela:cluster_nos;;conta:select * from cluster_nos=3;;valor:select count(*) from cluster_nos where papel = 'replica'=2">
+  <p class="try-task">O inventário só tem o primário. Registre os outros dois nós — <code>padaria-2</code>
+  e <code>padaria-3</code> — ambos como <code>replica</code>, e confira que a tabela fica com três
+  linhas.</p>
+<pre class="sql">create table cluster_nos (
+  nome text primary key,
+  papel text not null,
+  estado text not null
+    default 'up'
+);
+insert into cluster_nos values
+  ('padaria-1', 'primario');
+select * from cluster_nos;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+nome      | papel    | estado
+----------+----------+-------
+padaria-1 | primario | up
+(1 row)
+</pre>
+<pre class="solucao">create table cluster_nos (
+  nome text primary key,
+  papel text not null,
+  estado text not null
+    default 'up'
+);
+insert into cluster_nos values
+  ('padaria-1', 'primario'),
+  ('padaria-2', 'replica'),
+  ('padaria-3', 'replica');
+select * from cluster_nos;</pre>
+</div>
+
+<p>O resultado certo são três linhas: um <code>primario</code> e duas <code>replica</code>. O
+campo <code>estado</code> é o que o monitoramento atualiza: <code>up</code> quando o nó responde,
+<code>fora</code> quando não. Numa emergência, é essa coluna que diz quantos nós ainda estão de pé
+— e é dela que sai a conta do quórum.</p>
+
+<h2>4. Quórum: quem tem o direito de decidir</h2>
+
+<p>Quórum é maioria. Num cluster de três, dois nós formam maioria; num de cinco, três. A regra existe
+para impedir que duas metades do cluster tomem decisões diferentes ao mesmo tempo. Se a rede se parte no
+meio e cada lado tem metade dos nós, nenhum dos dois tem maioria — e nenhum promove nada. É melhor ficar
+fora do ar por um minuto do que ter dois primários aceitando escrita.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Quórum por tamanho de cluster</caption>
+<thead><tr><th>Nós</th><th>Maioria</th><th>Pode perder</th><th>Observação</th></tr></thead>
+<tbody>
+<tr><td>2</td><td>2</td><td>0</td><td>empate possível: não use dois</td></tr>
+<tr><td>3</td><td>2</td><td>1</td><td>o menor cluster que faz sentido</td></tr>
+<tr><td>5</td><td>3</td><td>2</td><td>tolera a queda de dois nós</td></tr>
+<tr><td>4</td><td>3</td><td>1</td><td>pior que 3: gasta um nó sem ganhar tolerância</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare na linha do quatro: com quatro nós, a maioria é três, então você só pode perder um — o mesmo
+que com três, gastando uma máquina a mais. Números pares são um mau negócio em quórum. Quando o cluster
+tem um número par de nós, a prática é acrescentar um <em>witness</em>: uma máquina leve que só vota, sem
+guardar dados.</p>
+
+<p>E o que acontece se, por acidente, dois nós se acharem primários? O banco não tem como saber — cada
+um está isolado no próprio disco. O que dá para fazer é impedir que um segundo primário entre numa
+mesma base de inventário, com uma regra simples e elegante: um índice único que só olha as linhas de
+primário.</p>
+
+<div class="trypg" data-goal="existe:indice:um_primario;;erro:duplicate key value violates unique constraint">
+  <p class="try-task">Crie o índice parcial que garante um único primário no cluster — e rode o
+  <code>INSERT</code> final para ver o banco recusar o segundo. O nome do índice tem de ser
+  <code>um_primario</code>.</p>
+<pre class="sql">create table cluster_nos (
+  nome text primary key,
+  papel text not null
+);
+insert into cluster_nos values
+  ('padaria-1', 'primario'),
+  ('padaria-2', 'replica'),
+  ('padaria-3', 'replica');
+insert into cluster_nos values
+  ('padaria-4', 'primario');
+select * from cluster_nos;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+INSERT 0 1
+nome      | papel
+----------+---------
+padaria-1 | primario
+padaria-2 | replica
+padaria-3 | replica
+padaria-4 | primario
+(4 rows)
+</pre>
+<pre class="solucao">create table cluster_nos (
+  nome text primary key,
+  papel text not null
+);
+insert into cluster_nos values
+  ('padaria-1', 'primario'),
+  ('padaria-2', 'replica'),
+  ('padaria-3', 'replica');
+create unique index um_primario
+  on cluster_nos (papel)
+  where papel = 'primario';
+insert into cluster_nos values
+  ('padaria-4', 'primario');
+select * from cluster_nos;</pre>
+</div>
+
+<p>O resultado da caixa é o retrato do problema: quatro linhas e <strong>dois</strong> nós dizendo
+<code>primario</code>. Nada no banco reclamou, porque nada no banco sabia da regra. Acrescente a linha do
+<code>create unique index</code> e o mesmo <code>insert</code> termina de outro jeito: <code>ERROR:
+duplicate key value violates unique constraint "um_primario"</code>, com o detalhe de que a chave
+<code>(papel)=(primario)</code> já existe. As réplicas continuam podendo ser quantas forem, porque o
+índice só vale para as linhas em que o <code>where</code> é verdadeiro.</p>
+
+<p>Essa é a trava de último recurso: mesmo que a automação erre, o banco não deixa nascer o segundo
+primário. Ela não impede o split-brain de verdade — dois servidores separados, cada um com seu
+disco, não compartilham índice nenhum. O que ela protege é o inventário, a fonte da verdade que o painel
+e o monitoramento leem. Ferramenta séria combina as duas coisas: quórum para decidir e uma trava assim
+onde o estado é registrado.</p>
+
+<h2>5. A promoção, passo a passo</h2>
+
+<p>Promover uma réplica é uma sequência curta, mas cheia de ordem. Primeiro, garantir que o antigo
+primário está mesmo fora — ou isolado, para não voltar falando. Segundo, escolher a réplica mais
+avançada, a que tem o LSN maior. Terceiro, promover: no PostgreSQL, isso é
+<code>select pg_promote();</code> na réplica, ou <code>pg_ctl promote</code> na máquina dela. Quarto,
+apontar a aplicação para o novo endereço. Quinto, reconstruir o antigo como réplica do novo.</p>
+
+<p>A promoção só existe onde há recuperação em andamento — ou seja, na réplica. Rode o comando no
+servidor errado e o PostgreSQL responde com a verdade nua:</p>
+
+<pre class="term">loja=# select pg_promote();
+ERROR:  recovery is not in progress
+HINT:  Recovery control functions can
+       only be executed during recovery.</pre>
+
+<p>Traduzindo: “a recuperação não está em andamento; funções de controle de recuperação só podem ser
+executadas durante a recuperação”. Não é um erro de sintaxe nem de permissão — é o banco dizendo que
+aquela máquina já é primária e não tem o que promover. Mensagens assim economizam meia hora de
+telefone: se o comando falha desse jeito no servidor que você achava que era réplica, descubra por quê
+antes de continuar.</p>
+
+<div class="trypg" data-goal="valor:select nome from cluster_nos where papel = 'primario'=padaria-2;;valor:select count(*) from cluster_nos where papel = 'primario'=1">
+  <p class="try-task">O <code>padaria-1</code> morreu. Faça o failover no inventário: rebaixe o
+  <code>padaria-1</code> e promova o <code>padaria-2</code>. No fim, tem de existir exatamente um
+  primário.</p>
+<pre class="sql">create table cluster_nos (
+  nome text primary key,
+  papel text not null
+);
+insert into cluster_nos values
+  ('padaria-1', 'primario'),
+  ('padaria-2', 'replica'),
+  ('padaria-3', 'replica');
+select nome, papel from cluster_nos
+order by nome;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+nome      | papel
+----------+---------
+padaria-1 | primario
+padaria-2 | replica
+padaria-3 | replica
+(3 rows)
+</pre>
+<pre class="solucao">create table cluster_nos (
+  nome text primary key,
+  papel text not null
+);
+insert into cluster_nos values
+  ('padaria-1', 'primario'),
+  ('padaria-2', 'replica'),
+  ('padaria-3', 'replica');
+update cluster_nos
+set papel = 'replica'
+where nome = 'padaria-1';
+update cluster_nos
+set papel = 'primario'
+where nome = 'padaria-2';
+select nome, papel from cluster_nos
+order by nome;</pre>
+</div>
+
+<p>Repare na ordem dos dois <code>UPDATE</code>. Se você promover primeiro e rebaixar depois, existe um
+instante com dois primários — e, com o índice da seção anterior no lugar, o segundo comando falharia. Em
+produção, o correto é rebaixar (ou isolar) o antigo antes de promover o novo. A tabela de inventário
+mostra isso de forma crua: a promoção não é um botão, é uma troca de estados que precisa ser ordenada.</p>
+
+<p>Quem faz essa dança em segundos é o <strong>Patroni</strong>, e vale entender a ideia mesmo sem
+instalar nada. Ele tem três peças. Um agente em cada nó, que sabe promover e rebaixar a instância
+local. Um armazenamento de consenso — etcd, Consul, ZooKeeper — que guarda quem é o líder. E um
+<code>patronictl</code>, a ferramenta de linha de comando para ver o cluster e forçar um failover. O
+segredo é que o líder só age enquanto segura o cadeado no DCS; se perde o cadeado, ele se rebaixa
+sozinho.</p>
+
+<dl class="anatomy">
+<dt>RTO</dt>
+<dd>Quanto tempo o serviço pode ficar fora. É o número que a padaria sente na fila.</dd>
+<dt>RPO</dt>
+<dd>Quanta informação pode ser perdida. É medido em tempo de atraso da réplica.</dd>
+<dt>failover</dt>
+<dd>A troca de primário quando o original não responde.</dd>
+<dt>quórum</dt>
+<dd>A maioria dos nós, necessária para tomar decisões. Evita dois clusters decidindo sozinhos.</dd>
+<dt>split-brain</dt>
+<dd>Dois nós se achando primários ao mesmo tempo. O pior estado possível de um cluster.</dd>
+<dt>DCS</dt>
+<dd>O armazenamento de consenso (etcd, Consul) onde o líder do Patroni segura o cadeado.</dd>
+</dl>
+
+<h2>6. Quem estava conectado na hora</h2>
+
+<p>Ninguém pensa nisso até acontecer: no instante do failover, existem conexões abertas. Elas estão no
+servidor que morreu ou no que foi promovido. As que estavam no primário antigo simplesmente caem; as que
+estavam na réplica promovida continuam, mas o endereço que a aplicação usa precisa apontar para lá.</p>
+
+<pre class="term">loja=# insert into pedidos (cliente_id)
+loja-# values (1);
+FATAL:  terminating connection due to
+        administrator command
+server closed the connection unexpectedly</pre>
+
+<p>A transcrição acima é de um servidor real, no momento em que alguém derrubou as conexões para
+promover a réplica. As duas mensagens querem dizer a mesma coisa: a sessão morreu. O que estava dentro
+de uma transação foi desfeito; o que já tinha sido confirmado está no banco novo, desde que tenha
+chegado à réplica.</p>
+
+<p>É por isso que a aplicação precisa de três comportamentos: reconectar automaticamente, com um laço e
+um limite de tentativas; repetir a transação que falhou, com cuidado para não duplicar pedido; e não
+guardar estado em memória que se perca. O pool de conexões ajuda, mas também precisa saber que o
+endereço mudou — se ele aponta para um IP fixo do servidor morto, o failover não chega até a aplicação.
+Um nome DNS com TTL curto ou um endereço virtual resolve, e é parte do plano.</p>
+
+<p>Uma pergunta que sempre aparece: as transações confirmadas segundos antes da queda estão no novo
+primário? Depende de quanto a réplica tinha aplicado. Com replicação assíncrona, os últimos commits
+podem não ter chegado — é o RPO em ação. Com <code>synchronous_standby_names</code> configurado, o
+commit só terminava depois da confirmação, e a resposta é sim. Não existe almoço grátis: você escolhe
+entre latência e perda.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O failover funcionou e o caixa ficou fora por meia hora</p>
+<p>A réplica foi promovida em oito segundos. O sistema ficou fora por meia hora porque o pool de conexões
+apontava para o IP do servidor morto e ninguém tinha mudado o DNS. O banco fez a parte dele; o resto da
+cadeia, não. Failover só conta como concluído quando a aplicação volta a atender — e isso inclui DNS,
+balanceador, pool, cache e o processo que lê a configuração de conexão.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Dois primários por quarenta segundos</p>
+<p>O servidor caiu, foi promovido, e voltou sozinho quinze minutos depois, ainda com a configuração de
+primário. Durante quarenta segundos, duas máquinas aceitaram escrita. Quando o problema foi visto, já
+havia pedidos em bancos diferentes. O conserto definitivo é <em>fencing</em>: o nó que volta precisa ser
+impedido de assumir antes de ser reconstruído como réplica — desligar a máquina velha, revogar o cadeado
+no DCS, ou subir com um marcador que a impeça de aceitar conexões. Quórum e índice único ajudam; processo
+também.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A promoção escolheu a réplica mais atrasada</p>
+<p>Alguém promoveu “a réplica que estava mais perto” e perdeu os últimos vinte minutos de pedidos. A
+escolha certa é sempre a de maior LSN — a mais avançada —, e a ferramenta séria faz isso sozinha. Se as
+duas estiverem atrasadas, o failover ainda é melhor que ficar fora do ar, mas o RPO precisa estar escrito
+no plano e aceito por quem manda na padaria. Nada disso se decide no meio do incêndio.</p>
+</div>
+
+<h2>8. O que a alta disponibilidade não resolve</h2>
+
+<p>Este é o parágrafo que evita o desastre mais comum. A réplica copia tudo, inclusive os erros. Se
+alguém rodar <code>DROP TABLE pedidos</code> no primário e o comando chegar à réplica, as duas cópias
+ficam sem a tabela em segundos. Alta disponibilidade protege contra falha de máquina, não contra erro
+humano, corrupção lógica nem comando mal escrito.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Que problema cada ferramenta resolve</caption>
+<thead><tr><th>Problema</th><th>Failover resolve?</th><th>Quem resolve</th></tr></thead>
+<tbody>
+<tr><td>Servidor queimou</td><td>sim</td><td>réplica promovida</td></tr>
+<tr><td><code>DROP TABLE</code> por engano</td><td>não</td><td>backup e point-in-time recovery</td></tr>
+<tr><td>Dado corrompido por bug</td><td>não</td><td>backup, validação e correção no código</td></tr>
+<tr><td>Consulta lenta travando o caixa</td><td>não</td><td>índice, plano e limite de tempo</td></tr>
+<tr><td>Disco cheio</td><td>não</td><td>monitoramento e limpeza</td></tr>
+<tr><td>Rede partida entre os sites</td><td>depende</td><td>quórum e fencing</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Por isso o plano completo tem três camadas: réplica em streaming para a falha de máquina, backup com
+arquivamento de WAL para o erro humano, e monitoramento para as duas coisas antes que alguém reclame. A
+aula de <a href="point-in-time.html">Point-in-time</a> cobre a segunda; esta cobre a primeira; e a
+próxima cobre a terceira.</p>
+
+<p>Um último teste, o mais barato de todos: restaurar o backup numa máquina separada, de vez em quando,
+e conferir se os dados estão lá. Backup que nunca foi restaurado é uma pasta com arquivos e esperança.
+O mesmo vale para o failover: marque um sábado calmo, derrube o primário de propósito com o
+<code>pg_ctl stop</code>, cronometre a volta e anote o que quebrou. Ninguém descobre que o DNS tem TTL
+de uma hora no meio da fila da padaria.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer escrever a trava que impede o segundo primário, mas sem depender de uma ferramenta externa.
+O índice é <em>parcial</em>: ele só considera as linhas em que a condição do <code>where</code> é
+verdadeira. Assim, as réplicas podem ser quantas forem; primário, só um.</p>
+
+<p>O detalhe que confunde é o valor literal. A coluna <code>papel</code> é texto, então o valor precisa
+de aspas simples dentro do <code>where</code> — e o resto da linha é a condição do índice, não um filtro
+de consulta.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o índice</p>
+<div class="ex-code">create unique index um_primario
+  on cluster_nos (papel)
+  where papel = <input data-answer="'primario'">;</div>
+<p class="ex-dica">Dica: é o mesmo valor que aparece na coluna <code>papel</code> do nó que manda, com
+aspas simples em volta. Sem aspas, o banco procura uma coluna com esse nome e reclama.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Alta disponibilidade é um plano, não um produto. Ele começa por saber quantos nós existem, qual é o
+quórum e quem decide que o primário morreu. Termina com a aplicação reconectando no endereço novo e com
+um ensaio feito em horário calmo — porque failover nunca testado é só uma esperança bem configurada.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Para que serve o quórum num cluster de banco?</p>
+<label><input type="radio" name="q1"> para dividir as consultas entre os nós</label>
+<label><input type="radio" name="q1"> para garantir que só uma maioria tome decisões, evitando dois primários</label>
+<label><input type="radio" name="q1"> para aumentar a velocidade do <code>COMMIT</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que acontece com as conexões abertas no primário antigo durante o failover?</p>
+<label><input type="radio" name="q2"> são migradas automaticamente para o novo primário</label>
+<label><input type="radio" name="q2"> continuam funcionando, mas em modo somente leitura</label>
+<label><input type="radio" name="q2"> caem; a aplicação precisa reconectar e repetir o que estava em andamento</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Um <code>DROP TABLE</code> rodado por engano no primário é resolvido por…</p>
+<label><input type="radio" name="q3"> backup e point-in-time recovery, porque a réplica copia o erro também</label>
+<label><input type="radio" name="q3"> failover imediato para a réplica</label>
+<label><input type="radio" name="q3"> reinício do primário, que desfaz o último comando</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Failover é trocar o primário por uma réplica quando o original não responde. Para que a troca seja
+segura, o cluster precisa de quórum: maioria decide, minoria espera. Sem isso, dois nós podem se achar
+primários — o split-brain — e os dados divergem. Ferramentas como o Patroni automatizam a dança com três
+peças: agente em cada nó, um DCS de consenso guardando o cadeado do líder e um <code>patronictl</code>
+para operar.</p>
+
+<p>Na hora da troca, as conexões do primário antigo caem com <code>FATAL: terminating connection</code>,
+e a aplicação precisa reconectar, repetir a transação com cuidado e apontar para o endereço novo. E vale
+repetir o aviso: alta disponibilidade não desfaz erro humano. <code>DROP TABLE</code> chega à réplica em
+segundos; quem devolve a tabela é o backup com point-in-time, não o failover.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

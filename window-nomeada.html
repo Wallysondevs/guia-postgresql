@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Janela Nomeada | Guia PostgreSQL</title>
+<meta name="description" content="A cláusula WINDOW do PostgreSQL: dar nome a uma janela, reaproveitar a mesma partição em várias colunas e acrescentar ordem sem repetir a definição.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Janela <span class="hl">Nomeada</span></h1>
+<p class="intro">O relatório de preços da Ana já estava pronto quando ela resolveu acrescentar uma
+coluna: a posição de cada produto dentro da sua categoria. O SQL tinha três colunas de janela, cada
+uma repetindo o mesmo <code>partition by categoria</code>, e a coluna nova seria a quarta. Foi então
+que ela percebeu o problema: uma das cópias já estava diferente das outras, e o relatório mostrava
+porcentagens de 100% em todas as linhas. Nesta aula a Ana aprende a dar um nome à janela com a
+cláusula <code>WINDOW</code>, a usar <code>over w</code> em quantas colunas quiser, e a acrescentar
+ordenação a uma janela já nomeada sem copiar a definição de novo.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que a cláusula <code>WINDOW</code> faz e em que ponto do <code>SELECT</code> ela aparece.</li>
+  <li>Como escrever <code>window w as (partition by …)</code> e usá-la com <code>over w</code>.</li>
+  <li>Por que repetir a mesma definição em cada coluna é uma armadilha de manutenção.</li>
+  <li>Como acrescentar <code>order by</code> a uma janela nomeada — e o que não é permitido mudar.</li>
+  <li>Como usar duas janelas diferentes na mesma consulta.</li>
+  <li>Onde a janela não pode ser usada (no <code>WHERE</code>) e por quê.</li>
+  <li>Os erros de digitação e de posição que o PostgreSQL acusa com clareza.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o relatório que cresceu por cópia e cola</h2>
+
+<p>A Ana queria uma lista de produtos com três informações ao lado de cada linha: o total da
+categoria, quanto cada produto representa desse total e a posição dele na categoria. Como as três
+coisas olham para o mesmo conjunto de linhas — os produtos daquela categoria —, as três usam uma
+<em>janela</em>, que é esse recorte que a função enxerga enquanto calcula.</p>
+
+<p>O SQL que ela escreveu é este:</p>
+
+<pre class="file" data-file="relatorio.sql">select nome, categoria, preco,
+       sum(preco) over (partition by categoria) as total_cat,
+       round(100 * preco / sum(preco) over (partition by categoria), 1) as pct,
+       row_number() over (partition by categoria order by preco) as pos
+from produtos
+order by categoria, preco;</pre>
+
+<p>Funciona. O problema não é o resultado, é o texto: o mesmo pedaço
+<code>(partition by categoria)</code> aparece três vezes. Se amanhã a padaria quiser separar por
+categoria <em>e</em> por fornecedor, a mudança precisa ser feita em três lugares — e basta esquecer
+um para o relatório começar a mentir sem dar erro nenhum. Foi o que aconteceu na segunda versão: uma
+das cópias ganhou um <code>, preco</code> a mais e a porcentagem virou 100% em tudo.</p>
+
+<p>O PostgreSQL tem uma saída para isso: você pode dar um nome à janela, escrever a definição uma vez
+e mandar cada coluna usar o nome. A cláusula chama-se <code>WINDOW</code> e a leitura é literal —
+“janela <code>w</code> é tal recorte; use <code>w</code> aqui, ali e acolá”.</p>
+
+<h2>2. Uma janela é uma definição, não um argumento</h2>
+
+<p>Vale separar duas coisas que parecem uma só. O <code>over</code> é o <em>uso</em>: ele diz “calcule
+esta função sobre um recorte”. O que vem entre parênteses é a <em>definição</em> do recorte: por onde
+partir (<code>partition by</code>), em que ordem (<code>order by</code>) e, opcionalmente, qual pedaço
+da partição entra no cálculo (o <em>frame</em>, assunto de outra aula).</p>
+
+<p>Quando a definição é escrita dentro do <code>over</code>, ela vale só para aquela função. Se três
+colunas precisam do mesmo recorte, você escreve três vezes — e paga o preço em legibilidade e em
+manutenção. A janela nomeada separa a definição do uso: a definição fica na cláusula
+<code>WINDOW</code>, o uso fica em cada <code>over w</code>.</p>
+
+<dl class="anatomy">
+<dt>janela</dt>
+<dd>O recorte de linhas que uma função de janela enxerga enquanto calcula cada linha. É definido por
+partição, ordem e frame.</dd>
+<dt>partition by</dt>
+<dd>A coluna (ou colunas) que separam os grupos. Cada grupo é calculado sozinho, sem ver os
+outros.</dd>
+<dt>order by (na janela)</dt>
+<dd>A ordem dentro de cada partição. Muda o resultado de funções como <code>row_number</code> e
+<code>sum</code> acumulada.</dd>
+<dt>cláusula window</dt>
+<dd>O trecho do <code>SELECT</code> onde janelas ganham nome: <code>window w as (…)</code>. Vem
+depois do <code>FROM</code> e antes do <code>ORDER BY</code> final.</dd>
+<dt>over w</dt>
+<dd>O uso da janela nomeada: <code>sum(preco) over w</code>. O nome vale só dentro daquela
+consulta.</dd>
+</dl>
+
+<h2>3. A cláusula WINDOW, e onde ela mora</h2>
+
+<p>A ordem das cláusulas em um <code>SELECT</code> não é livre, e a <code>WINDOW</code> tem lugar
+marcado: depois do <code>FROM</code>, do <code>WHERE</code>, do <code>GROUP BY</code> e do
+<code>HAVING</code>; antes do <code>ORDER BY</code> final. É o mesmo lugar em que as janelas passam a
+existir — depois que as linhas foram filtradas e agrupadas.</p>
+
+<p>A caixa abaixo começa com o erro clássico de quem aprendeu o nome antes de aprender a defini-lo:
+usar <code>over w</code> sem ter escrito <code>window w as (…)</code>. Rode e leia a mensagem; depois
+acrescente a cláusula.</p>
+
+<div class="trypg" data-goal="texto:19.40">
+  <p class="try-task">A consulta usa <code>over w</code>, mas a janela <code>w</code> não foi definida.
+  Declare <code>w</code> como a partição por categoria e confira os totais.</p>
+<pre class="sql">select nome, categoria, preco,
+       sum(preco) over w as total_da_categoria
+from produtos
+order by categoria, preco;</pre>
+<pre class="out">
+ERROR:  window "w" does not exist
+LINE 2:        sum(preco) over w as total_da_categoria
+                               ^
+</pre>
+<pre class="solucao">select nome, categoria, preco,
+       sum(preco) over w as total_da_categoria
+from produtos
+window w as (partition by categoria)
+order by categoria, preco;</pre>
+</div>
+
+<pre class="term">loja=# select nome, categoria, preco,
+loja-#        sum(preco) over w as total_da_categoria
+loja-# from produtos
+loja-# order by categoria, preco;
+ERROR:  window "w" does not exist
+LINE 2:        sum(preco) over w as total_da_categoria
+                             ^
+loja=#</pre>
+
+<p>A mensagem é curta e não deixa dúvida: <code>window "w" does not exist</code>, com o caret embaixo
+do <code>w</code>. Não é erro de sintaxe nem de digitação — é o PostgreSQL dizendo que conhece a
+palavra, mas não aquele nome. Nomes de janela não precisam de aspas, não diferenciam maiúsculas de
+minúsculas quando escritos sem aspas e vivem só naquela consulta.</p>
+
+<pre class="term">nome            | categoria | preco | total_da_categoria
+----------------+-----------+-------+-------------------
+Café coado      | bebidas   |  6.00 |              15.90
+Suco de laranja | bebidas   |  9.90 |              15.90
+Pão francês     | padaria   |  0.90 |              19.40
+Bolo de fubá    | padaria   | 18.50 |              19.40
+(4 rows)</pre>
+
+<p>Repare também no que a consulta corrigida devolve: os dois produtos da padaria aparecem com
+<code>19.40</code> na coluna do total, e os dois de bebidas com <code>15.90</code>. O valor se repete
+em cada linha da partição porque a janela não “agrupa” as linhas — ela dá a cada linha uma visão do
+grupo inteiro. Essa diferença entre <code>group by</code> (que reduz) e janela (que informa) é o
+coração do assunto.</p>
+
+<h2>4. over w em quantas colunas você quiser</h2>
+
+<p>Com a janela nomeada, a consulta do relatório fica menor e, mais importante, fica com um único
+lugar onde a definição pode mudar. A caixa abaixo tem o problema real da Ana: as duas colunas
+deveriam olhar para a mesma partição, mas a segunda foi copiada e alterada por engano.</p>
+
+<div class="trypg" data-goal="texto:62.3">
+  <p class="try-task">A coluna <code>pct</code> está dando 100% em todas as linhas: a segunda janela
+  ficou com uma partição diferente da primeira. Use uma janela nomeada só, <code>w</code>, nas duas
+  colunas.</p>
+<pre class="sql">select nome, categoria, preco,
+       sum(preco) over (partition by categoria) as total_cat,
+       round(100 * preco / sum(preco) over (partition by categoria, preco), 1) as pct
+from produtos
+order by categoria, preco;</pre>
+<pre class="out">
+nome            | categoria | preco | total_cat |   pct
+----------------+-----------+-------+-----------+------
+Café coado      | bebidas   |  6.00 |     15.90 | 100.0
+Suco de laranja | bebidas   |  9.90 |     15.90 | 100.0
+Pão francês     | padaria   |  0.90 |     19.40 | 100.0
+Bolo de fubá    | padaria   | 18.50 |     19.40 | 100.0
+(4 rows)
+</pre>
+<pre class="solucao">select nome, categoria, preco,
+       sum(preco) over w as total_cat,
+       round(100 * preco / sum(preco) over w, 1) as pct
+from produtos
+window w as (partition by categoria)
+order by categoria, preco;</pre>
+</div>
+
+<p>Antes, cada linha era a única da sua “partição” — porque a partição incluía o preço — e por isso a
+porcentagem dava 100%. Depois, o suco de laranja aparece com <code>62.3</code> e o café com
+<code>37.7</code>, que somam 100% das bebidas. O pão francês, que custa noventa centavos, fica com
+<code>4.6</code> contra os <code>95.4</code> do bolo de fubá.</p>
+
+<p>Se a janela aparece uma vez só, nomear não traz nada — e polui a consulta com uma linha a mais.
+A regra prática é nomear a partir da segunda repetição. Com duas colunas que usam o mesmo recorte, o
+nome já paga o seu custo; com quatro, ele é a diferença entre um relatório que se mantém e um que
+começa a divergir sozinho. E, quando a partição muda, o lugar da mudança é um só.</p>
+
+<p>Esse tipo de erro é o argumento mais forte a favor do nome: quando a definição existe em um lugar
+só, ela não pode divergir de si mesma. É o mesmo raciocínio de variável em programação — e é
+exatamente por isso que o recurso existe na linguagem.</p>
+
+<h2>5. Acrescentar ordem a uma janela nomeada</h2>
+
+<p>Uma janela nomeada guarda a partição e, se você quiser, a ordem. Mas há um caso muito comum em que
+a partição é a mesma e a ordem muda de coluna para coluna. O PostgreSQL permite acrescentar
+<code>order by</code> na hora do uso, entre parênteses, junto do nome:</p>
+
+<pre class="file" data-file="acumulado.sql">select id, total,
+       sum(total) over w                as total_do_cliente,
+       sum(total) over (w order by id)  as acumulado
+from pedidos
+window w as (partition by cliente_id);</pre>
+
+<p>O que é permitido acrescentar é <code>order by</code> e o frame. O que <strong>não</strong> é
+permitido é trocar a partição: a partição já foi decidida na definição, e o PostgreSQL recusa com
+uma mensagem de erro em vez de aceitar em silêncio. Se você precisa de outra partição, o caminho é
+declarar outra janela com outro nome.</p>
+
+<div class="trypg" data-goal="texto:67.5">
+  <p class="try-task">A coluna <code>pct_acum</code> mostra 100% em todas as linhas porque a janela
+  <code>w</code> não tem ordem. Acrescente <code>order by feito_em</code> só nessa coluna, sem repetir
+  a partição.</p>
+<pre class="sql">select id, cliente_id, feito_em::date as dia, total,
+       sum(total) over w as total_cliente,
+       round(100 * sum(total) over w / sum(total) over w, 1) as pct_acum
+from pedidos
+window w as (partition by cliente_id)
+order by cliente_id, feito_em;</pre>
+<pre class="out">
+id | cliente_id | dia        | total | total_cliente | pct_acum
+---+------------+------------+-------+---------------+---------
+ 1 |          1 | 2026-11-20 | 24.90 |         36.90 |    100.0
+ 2 |          1 | 2026-11-22 | 12.00 |         36.90 |    100.0
+ 3 |          2 | 2026-11-23 | 37.00 |         37.00 |    100.0
+ 4 |          3 | 2026-11-25 |  9.90 |          9.90 |    100.0
+(4 rows)
+</pre>
+<pre class="solucao">select id, cliente_id, feito_em::date as dia, total,
+       sum(total) over w as total_cliente,
+       round(100 * sum(total) over (w order by feito_em) / sum(total) over w, 1) as pct_acum
+from pedidos
+window w as (partition by cliente_id)
+order by cliente_id, feito_em;</pre>
+</div>
+
+<p>A cliente Ana tem dois pedidos: 24,90 e 12,00, num total de 36,90. O primeiro representa
+<code>67.5</code>% do que ela já gastou até ali; o segundo fecha os 100%. Sem a ordenação, o
+acumulado é o total e a porcentagem é sempre 100 — o mesmo sintoma de antes, por outra causa.</p>
+
+<p>Vale entender por que a ordem muda o resultado. Quando a janela tem <code>order by</code>, o frame
+padrão passa a ser “do começo da partição até a linha atual”, e é isso que faz o <code>sum</code>
+acumular em vez de somar tudo. Quando não tem, o frame é a partição inteira. Esse comportamento é o
+assunto da aula de <em>frames</em>; aqui, basta saber que o <code>order by</code> que você acrescenta
+no uso tem esse efeito.</p>
+
+<h2>6. Duas janelas na mesma consulta</h2>
+
+<p>Nada impede declarar mais de uma janela. A separação é por vírgula, e cada nome vale para as
+colunas que o chamarem:</p>
+
+<pre class="file" data-file="duas-janelas.sql">select nome, categoria, preco,
+       sum(preco) over w_cat   as total_cat,
+       count(*) over w_cat     as itens_cat,
+       row_number() over w_pos as pos
+from produtos
+window w_cat as (partition by categoria),
+       w_pos as (partition by categoria order by preco)
+order by categoria, preco;</pre>
+
+<p>Nomear não muda o plano nem o custo: a consulta com a janela nomeada e a que repete a definição
+produzem exatamente o mesmo plano, porque o PostgreSQL resolve o nome antes de planejar. O ganho é
+todo de quem lê e de quem mantém o código. E há um efeito colateral bem-vindo: como a definição
+aparece uma vez só, fica fácil comparar duas janelas lado a lado e perceber que uma delas tem
+<code>order by</code> e a outra não.</p>
+
+<p>Repare que <code>w_cat</code> serve duas colunas e <code>w_pos</code> serve uma. Não há limite de
+quantas janelas declarar, e a ordem das declarações não importa — só a legibilidade. O que vale
+evitar é dar nomes crípticos: <code>w</code>, <code>w1</code>, <code>w2</code> funcionam, mas daqui a
+três meses ninguém lembra o que era cada um. <code>w_cat</code> e <code>w_pos</code> contam a
+intenção.</p>
+
+<h2>7. O que a janela nomeada não resolve</h2>
+
+<p>Três limites que aparecem no primeiro dia de uso. O primeiro: o nome vale só para aquela consulta.
+Não existe “janela global” nem janela salva no banco; se outra consulta precisa do mesmo recorte, ela
+declara de novo. Isso é proposital — janela é parte da consulta, não do esquema.</p>
+
+<p>O segundo: você não pode usar uma função de janela no <code>WHERE</code>. A razão é a ordem em que
+o PostgreSQL executa as coisas: o <code>WHERE</code> filtra linhas antes de as janelas existirem, e
+não dá para filtrar por algo que ainda não foi calculado. Para “só a primeira linha de cada
+categoria”, o caminho é calcular a janela numa subconsulta e filtrar fora dela — que é exatamente o
+assunto da próxima aula.</p>
+
+<p>O terceiro: a cláusula <code>WINDOW</code> não pode vir antes do <code>FROM</code>. Parece bobagem,
+mas é o erro de quem vem de outra linguagem e tenta declarar tudo no topo. A ordem é
+<code>SELECT … FROM … WHERE … GROUP BY … HAVING … WINDOW … ORDER BY … LIMIT</code>, e o nome só passa
+a existir na cláusula <code>WINDOW</code> para baixo.</p>
+
+<h2>8. Os tropeços de digitação</h2>
+
+<p>Quatro coisas dão errado com frequência, e todas têm mensagem clara. A primeira é usar um nome que
+não foi declarado — <code>window "w" does not exist</code> — e a causa quase sempre é um
+<code>window</code> que ficou depois do <code>order by</code>, fora do lugar.</p>
+
+<p>A segunda é declarar a mesma janela duas vezes: <code>window w as (…), w as (…)</code> é recusado,
+porque dois objetos com o mesmo nome na mesma consulta não fazem sentido. A terceira é tentar
+redefinir a partição no uso, escrevendo <code>over (w partition by outra_coluna)</code>: o PostgreSQL
+aceita acrescentar ordem, não trocar partição. A quarta é esquecer a vírgula entre duas declarações
+dentro do <code>window</code>, o que produz um erro de sintaxe no meio da lista.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde cada pedaço da janela é escrito</caption>
+<thead><tr><th>Pedaço</th><th>Onde vai</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td>uso da janela</td><td>na lista de colunas, junto da função</td><td><code>sum(preco) over w</code></td></tr>
+<tr><td>definição com nome</td><td>cláusula <code>WINDOW</code>, depois do <code>FROM</code></td><td><code>window w as (partition by categoria)</code></td></tr>
+<tr><td>ordem acrescentada</td><td>no uso, entre parênteses</td><td><code>over (w order by preco)</code></td></tr>
+<tr><td>segunda janela</td><td>mesma cláusula, separada por vírgula</td><td><code>window w_cat as (…), w_pos as (…)</code></td></tr>
+<tr><td>filtro por janela</td><td>fora da consulta, numa subconsulta</td><td><code>select * from (…) x where pos = 1</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma dica de leitura que economiza tempo: quando o erro fala em “window”, o problema está na
+declaração ou no nome; quando fala em “column”, o problema está na lista de colunas. As duas
+mensagens não se misturam, e o PostgreSQL aponta o trecho exato com o caret.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os erros de janela nomeada e o conserto de cada um</caption>
+<thead><tr><th>O que aparece</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>window "w" does not exist</code></td><td>o nome foi usado sem declaração, ou a declaração ficou fora do lugar</td><td>acrescentar <code>window w as (…)</code> antes do <code>ORDER BY</code></td></tr>
+<tr><td>erro de sintaxe apontando a palavra <code>window</code></td><td>a cláusula foi escrita antes do <code>FROM</code> ou depois do <code>ORDER BY</code></td><td>mover para o lugar certo, entre o <code>FROM</code> e o <code>ORDER BY</code></td></tr>
+<tr><td>erro dizendo que a janela já está definida</td><td>o mesmo nome declarado duas vezes na cláusula</td><td>usar um nome para cada recorte</td></tr>
+<tr><td>porcentagem de 100% em todas as linhas</td><td>a partição inclui a coluna que está sendo dividida</td><td>tirar a coluna extra da partição</td></tr>
+<tr><td>acumulado igual ao total</td><td>falta <code>order by</code> na janela usada pelo acumulado</td><td><code>over (w order by …)</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A coluna nova que quebrou as antigas</p>
+<p>A Ana acrescentou a posição do produto na categoria e a coluna saiu certa — mas as porcentagens
+antigas mudaram de valor. A causa era uma cópia da janela com uma partição diferente, que passou
+despercebida porque o resultado continuava “parecendo” número. Depois de nomear a janela e usá-la nas
+três colunas, a alteração passou a ser de uma linha só, e o relatório voltou a bater com a
+calculadora.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“A janela não existe” em outra consulta</p>
+<p>Ela copiou apenas o trecho <code>over w</code> para um relatório novo e levou o erro
+<code>window "w" does not exist</code>. O nome não atravessa consultas: cada <code>SELECT</code>
+declara as suas janelas. O conserto é copiar a cláusula <code>WINDOW</code> junto, ou escrever a
+definição direto no <code>over</code> quando ela é usada uma vez só.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O acumulado que virou total</p>
+<p>Numa lista de pedidos por cliente, a coluna “acumulado” mostrava o mesmo número em todas as linhas
+do cliente. O motivo: a janela estava nomeada com a partição, mas sem ordem, e a ordem não foi
+acrescentada no uso. Com <code>over (w order by feito_em)</code>, o primeiro pedido passou a mostrar
+só a sua parte do total — e a diferença entre “total do cliente” e “acumulado até aqui” ficou
+visível na tela.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que a cláusula <code>WINDOW</code> permite?</p>
+<label><input type="radio" name="q1"> guardar a janela no banco para usar em outras consultas</label>
+<label><input type="radio" name="q1"> dar nome a uma janela para reaproveitá-la em várias colunas da mesma consulta</label>
+<label><input type="radio" name="q1"> filtrar as linhas antes de calcular a janela</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>over (w order by preco)</code> faz?</p>
+<label><input type="radio" name="q2"> troca a partição da janela <code>w</code> por <code>preco</code></label>
+<label><input type="radio" name="q2"> declara uma janela nova chamada <code>w</code></label>
+<label><input type="radio" name="q2"> usa a janela <code>w</code> acrescentando a ordenação por <code>preco</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que não dá para escrever
+<code>where row_number() over w = 1</code>?</p>
+<label><input type="radio" name="q3"> porque o <code>WHERE</code> roda antes de as janelas serem calculadas</label>
+<label><input type="radio" name="q3"> porque <code>row_number</code> não aceita <code>WHERE</code></label>
+<label><input type="radio" name="q3"> porque a janela precisa de <code>partition by</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco,
+       sum(preco) over <input data-answer="w"> as total_cat
+from produtos
+window w as (partition by categoria);</div>
+<p class="ex-dica">Dica: o nome escolhido na cláusula <code>window</code> é o que vai depois do
+<code>over</code>, sem parênteses. Se você escrever <code>over (w)</code>, também funciona — mas o
+jeito curto é o que se usa no dia a dia.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Uma janela é o recorte de linhas que a função enxerga enquanto calcula cada linha: partição, ordem
+e frame. Escrever esse recorte dentro de cada <code>over</code> funciona, mas repete a mesma
+definição várias vezes — e cópias divergem. A cláusula <code>WINDOW</code> resolve isso dando um nome
+à definição, que passa a ser usada como <code>over w</code> em quantas colunas você quiser. Ela vem
+depois do <code>FROM</code>, do <code>WHERE</code> e do <code>GROUP BY</code>, e antes do
+<code>ORDER BY</code> final.</p>
+
+<p>No uso, dá para acrescentar <code>order by</code> e o frame entre parênteses —
+<code>over (w order by preco)</code> —, mas não dá para trocar a partição: para outro recorte, outra
+janela com outro nome. O nome vale só naquela consulta, e funções de janela não entram no
+<code>WHERE</code>, porque o filtro acontece antes de elas existirem. Guarde os dois sintomas: se a
+porcentagem dá 100% em tudo, alguma partição está errada; se o acumulado mostra o total em todas as
+linhas, falta a ordem.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

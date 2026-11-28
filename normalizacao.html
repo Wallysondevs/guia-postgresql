@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Normalização | Guia PostgreSQL</title>
+<meta name="description" content="Normalização na prática: primeira, segunda e terceira forma normal contadas na padaria, o que se ganha com cada uma e o preço que se paga em junções.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Normalização</span>: cada fato no seu lugar</h1>
+<p class="intro">A planilha que a Ana usou para abrir a padaria tinha uma linha por pedido, com o nome da
+cliente, a cidade dela, o produto, o preço e a quantidade — tudo em colunas lado a lado. Funcionava até o
+dia em que a Ana se mudou e ela precisou corrigir a cidade em quarenta linhas, e esqueceu duas. Esta aula
+é sobre esse esquecimento: o que acontece quando o mesmo fato mora em vários lugares, e como o banco pode
+impedir que ele se contradiga.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é normalizar, sem fórmula decorada.</li>
+  <li>Primeira forma normal: um valor por célula, uma tabela por assunto.</li>
+  <li>Segunda forma normal: quando a chave tem duas colunas e o dado só depende de uma.</li>
+  <li>Terceira forma normal: o dado que depende de outro dado, não da chave.</li>
+  <li>O que se ganha (uma versão de cada fato, constraints, junções honestas) e o que se paga.</li>
+  <li>Como reconhecer uma tabela “gorda” olhando o esquema, sem precisar de teoria.</li>
+  <li>Por que <code>total</code> e <code>preco_unitario</code> são conversa de outra aula.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a planilha que virou tabela</h2>
+
+<p>A tabela da Ana se chamava <code>vendas</code> e tinha estas colunas: <code>pedido</code>,
+<code>cliente</code>, <code>cidade</code>, <code>produto</code>, <code>preco</code>,
+<code>quantidade</code>. Cada linha era um item vendido. O pedido 1 aparecia duas vezes — uma por produto —
+e o nome da cliente aparecia em todas as linhas dos pedidos dela.</p>
+
+<p>Enquanto era planilha, ninguém se incomodava. No banco, o problema aparece em três formas concretas.
+Primeiro: a cidade da Ana está gravada quatro vezes; mudou uma, as outras três envelhecem. Segundo: o
+preço do pão está em cada linha de venda; quando o preço sobe, as linhas antigas precisam continuar com o
+preço antigo, e alguém vai errar isso. Terceiro: não dá para guardar uma cliente que ainda não comprou
+nada, porque sem pedido não há linha.</p>
+
+<p>Normalizar é reorganizar os fatos para que cada um tenha <strong>um</strong> lugar. Não é uma regra
+estética: é a diferença entre corrigir um dado e corrigir quarenta. As três formas normais que você vai
+ver são, na prática, três perguntas que se faz a uma tabela — e três respostas que eliminam os problemas
+acima.</p>
+
+<h2>2. O que é normalizar, na prática</h2>
+
+<p>A ideia central é simples: uma tabela deve guardar fatos sobre <em>uma</em> coisa, e cada fato deve
+aparecer uma vez. O que identifica a linha é a chave; tudo o que está na linha precisa ser descrição
+daquele identificador, e não de outra coisa que passou por ali.</p>
+
+<p>Quando você normaliza, os assuntos viram tabelas: <code>clientes</code> guarda o que é da cliente,
+<code>produtos</code> guarda o que é do produto, <code>pedidos</code> guarda o que é do pedido e
+<code>itens_pedido</code> guarda a ligação entre pedido e produto, com a quantidade. A cidade da Ana passa
+a existir uma vez só. O nome do pão também. E a cliente sem pedido passa a caber no banco.</p>
+
+<p>O preço é um caso especial que vale antecipar: existem <em>dois</em> preços. O preço de tabela, que é
+do produto e muda quando a Ana quiser; e o preço praticado naquela venda, que é do item e nunca muda,
+porque é história. Normalizar não significa jogar os dois no mesmo lugar — significa saber qual é qual. A
+aula de desnormalização volta a esse ponto com o total do pedido.</p>
+
+<h2>3. Primeira forma normal: um valor por célula</h2>
+
+<p>A primeira forma normal pede duas coisas óbvias e uma nem tanto. Óbvias: cada célula guarda um valor só,
+e cada tabela tem uma chave. A nem tanto: não pode haver grupo repetido — nada de
+<code>telefone1</code>, <code>telefone2</code>, <code>telefone3</code>, porque a cliente com quatro
+telefones não cabe e a consulta “telefone da Ana” vira um <code>or</code> de três colunas.</p>
+
+<p>A violação mais comum é a lista dentro de um campo: <code>'9999-1111, 9999-2222'</code> numa coluna de
+texto. Parece organizado, e é uma armadilha: não dá para contar, não dá para indexar de verdade, não dá
+para garantir formato e a vírgula vira separador até o dia em que alguém digitar uma vírgula no meio do
+valor.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select count(*) from telefones=2;;texto:INSERT 0 1">
+  <p class="try-task">Crie a cliente com os telefones numa lista e tente contar os telefones numa tabela
+  que não existe. Depois separe em duas tabelas: uma cliente, vários telefones.</p>
+<pre class="sql">create table clientes (
+  id int primary key,
+  nome text not null,
+  telefones text not null
+);
+insert into clientes values
+  (1, 'Ana',
+   '9999-1111, 9999-2222');
+select count(*) from telefones;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+ERROR:  relation "telefones" does not exist
+LINE 1: select count(*) from telefones
+                             ^
+</pre>
+<pre class="solucao">create table clientes (
+  id int primary key,
+  nome text not null
+);
+create table telefones (
+  id int generated always
+    as identity primary key,
+  cliente_id int not null
+    references clientes (id),
+  numero text not null
+);
+insert into clientes
+values (1, 'Ana');
+insert into telefones
+  (cliente_id, numero)
+values (1, '9999-1111');
+insert into telefones
+  (cliente_id, numero)
+values (1, '9999-2222');
+select count(*) from telefones;</pre>
+</div>
+
+<p>A tabela nova tem uma linha por telefone, e a ligação com a cliente é feita por chave estrangeira — o
+assunto da aula anterior, aplicado aqui. Contar virou <code>select count(*)</code>. Procurar um telefone
+virou <code>where numero = '9999-2222'</code>, com índice. E a cliente pode ter zero telefone, o que antes
+era impossível: a coluna era <code>not null</code>.</p>
+
+<p>Duas notas para não exagerar. A primeira: nem todo texto com vírgula é lista — “Rua das Flores, 123” é
+um endereço, e isso é um valor só. A segunda: “um valor por célula” não proíbe colunas compostas na
+leitura; você pode juntar nome e sobrenome com <code>||</code> na consulta. O que a tabela não pode é
+guardar o composto.</p>
+
+<h2>4. Segunda forma normal: a chave tem duas colunas</h2>
+
+<p>A segunda forma normal só interessa quando a chave primária é composta. No item do pedido, a chave é o
+par <code>(pedido_id, produto_id)</code>: um produto aparece uma vez em cada pedido. Tudo o que está na
+linha precisa depender <strong>do par inteiro</strong> — e o nome do produto depende só do
+<code>produto_id</code>.</p>
+
+<p>Não é teoria: é a receita para o dado divergir. Se o nome do produto está gravado em cada item, basta
+uma linha antiga com o nome errado — “Pão frances” sem cedilha, no exemplo da padaria — para o relatório
+mostrar dois produtos onde existe um.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select count(*) from produtos=2;;texto:INSERT 0 3">
+  <p class="try-task">Grave o nome do produto dentro do item e insira o mesmo produto com dois nomes
+  diferentes. Depois tire o nome daqui e crie a tabela de produtos, referenciada pelo id.</p>
+<pre class="sql">create table itens (
+  pedido_id int not null,
+  produto_id int not null,
+  nome_produto text not null,
+  quantidade int not null,
+  primary key
+    (pedido_id, produto_id)
+);
+insert into itens values
+  (1, 1, 'Pão francês', 2),
+  (2, 1, 'Pão frances', 3),
+  (1, 2, 'Café coado', 1);
+select count(*) from produtos;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+ERROR:  relation "produtos" does not exist
+LINE 1: select count(*) from produtos
+                             ^
+</pre>
+<pre class="solucao">create table produtos (
+  id int primary key,
+  nome text not null
+);
+create table itens (
+  pedido_id int not null,
+  produto_id int not null
+    references produtos (id),
+  quantidade int not null,
+  primary key
+    (pedido_id, produto_id)
+);
+insert into produtos values
+  (1, 'Pão francês'),
+  (2, 'Café coado');
+insert into itens values
+  (1, 1, 2), (2, 1, 3),
+  (1, 2, 1);
+select count(*) from produtos;</pre>
+</div>
+
+<p>A tabela <code>itens</code> ficou com três colunas, e todas dependem do par: a quantidade é do par
+(dois pães no pedido 1), e o produto é identificado pelo <code>produto_id</code>, que agora aponta para uma
+linha única em <code>produtos</code>. Se o nome mudar, muda em um lugar. O typo não tem onde nascer.</p>
+
+<dl class="anatomy">
+<dt>primary key</dt>
+<dd>declara a chave da tabela: o que identifica uma linha e não pode repetir.</dd>
+<dt>(pedido_id, produto_id)</dt>
+<dd>a chave composta: o par inteiro, não cada coluna sozinha.</dd>
+<dt>not null implícito</dt>
+<dd>coluna de chave primária nunca aceita nulo — não é preciso escrever.</dd>
+<dt>índice único</dt>
+<dd>o banco cria sozinho para garantir a unicidade do par.</dd>
+<dt>dependência total</dt>
+<dd>o que a segunda forma normal exige: cada coluna descreve o par, não metade dele.</dd>
+</dl>
+
+<p>O nome “segunda forma normal” assusta mais do que o conteúdo. Traduzindo: <em>se a chave tem duas
+colunas e uma coluna da tabela só depende de uma delas, essa coluna está no lugar errado</em>. Ela pertence
+à tabela que tem aquela coluna como chave. É só isso.</p>
+
+<h2>5. Terceira forma normal: o dado que depende de outro dado</h2>
+
+<p>A terceira forma normal cuida de outro desvio: a coluna que não depende da chave, mas de outra coluna
+que não é chave. Na tabela de pedidos da Ana havia <code>cliente</code> e <code>cidade</code>. A cidade não
+é do pedido: é da cliente. Ela chegou ali por transitividade — pedido aponta para cliente, cliente mora na
+cidade.</p>
+
+<p>Enquanto ninguém muda de cidade, ninguém percebe. Quando a Ana se mudou, o <code>update</code> acertou
+uma linha e esqueceu as outras, e o banco passou a ter duas versões da mesma verdade.</p>
+
+<pre class="term">loja=# select cliente,
+loja-#   string_agg(distinct cidade, ' / ')
+loja-#     as cidades
+loja-# from pedidos group by cliente;
+ cliente |       cidades
+---------+-----------------------
+ Ana     | Osasco / São Paulo
+ Bia     | Campinas
+(2 rows)</pre>
+
+<p>Essa é a fotografia da anomalia: a Ana aparece morando em duas cidades ao mesmo tempo. Nenhum
+<code>check</code> pega isso, porque cada linha está internamente correta. O problema não é o valor, é o
+lugar onde ele mora.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select cidade from clientes where nome = 'Ana'=Osasco">
+  <p class="try-task">Reproduza a mudança de cidade na tabela gorda, corrigindo só um pedido. Depois separe
+  a cliente em sua própria tabela e faça a mesma mudança — agora em um lugar só.</p>
+<pre class="sql">create table pedidos (
+  id int primary key,
+  cliente text not null,
+  cidade text not null,
+  total numeric(8,2) not null
+);
+insert into pedidos values
+  (1, 'Ana', 'São Paulo', 24.90),
+  (2, 'Ana', 'São Paulo', 12.00),
+  (3, 'Bia', 'Campinas', 37.00);
+update pedidos
+  set cidade = 'Osasco'
+  where id = 1;
+select count(*) from clientes;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+UPDATE 1
+ERROR:  relation "clientes" does not exist
+LINE 1: select count(*) from clientes
+                             ^
+</pre>
+<pre class="solucao">create table clientes (
+  id int primary key,
+  nome text not null,
+  cidade text not null
+);
+create table pedidos (
+  id int primary key,
+  cliente_id int not null
+    references clientes (id),
+  total numeric(8,2) not null
+);
+insert into clientes values
+  (1, 'Ana', 'São Paulo'),
+  (2, 'Bia', 'Campinas');
+insert into pedidos values
+  (1, 1, 24.90), (2, 1, 12.00),
+  (3, 2, 37.00);
+update clientes
+  set cidade = 'Osasco'
+  where id = 1;
+select cidade from clientes
+  where nome = 'Ana';</pre>
+</div>
+
+<p>Na versão normalizada, a mudança é um <code>update</code> em uma linha, e a consulta devolve
+<code>Osasco</code> uma vez. Todos os pedidos da Ana passam a mostrar a cidade nova automaticamente,
+porque eles não guardam cidade — guardam a chave da cliente.</p>
+
+<p>O mesmo raciocínio vale para qualquer coluna que seja “informação de outra tabela”. Cidade da cliente,
+nome do produto, categoria do produto: todas são candidatas a sair. E vale para o caminho inverso: se você
+tem <code>cep</code> e <code>rua</code> e <code>bairro</code> na mesma tabela, e a rua sempre acompanha o
+CEP, a terceira forma normal sugere uma tabela de CEPs. Na prática muita gente para antes disso, e está
+tudo bem — é uma decisão, não um pecado.</p>
+
+<h2>6. O que se ganha e o que se paga</h2>
+
+<p>O ganho maior é a <strong>verdade única</strong>. Cada fato tem um endereço, e um <code>update</code>
+resolve o mundo inteiro. Isso permite que o banco garanta coisas que, na tabela gorda, eram só esperança:
+com <code>cliente_id</code> apontando para <code>clientes</code>, é impossível existir pedido de cliente
+inexistente; com <code>unique</code> no e-mail, é impossível cadastrar a mesma cliente duas vezes.</p>
+
+<p>Há ganhos secundários que aparecem no dia a dia. O banco fica menor, porque o nome da cliente não se
+repete em cada pedido. A alteração de esquema fica mais barata, porque uma coluna nova de cliente é uma
+coluna numa tabela só. E as consultas ficam mais honestas: para saber a cidade de quem comprou, você
+pergunta para a tabela de clientes, não para a de pedidos.</p>
+
+<pre class="term">loja=# select p.id, c.nome, c.cidade, p.total
+loja-# from pedidos p
+loja-#   join clientes c
+loja-#     on c.id = p.cliente_id
+loja-# order by p.id;
+ id | nome | cidade   | total
+----+------+----------+-------
+  1 | Ana  | Osasco   | 24.90
+  2 | Ana  | Osasco   | 12.00
+  3 | Bia  | Campinas | 37.00
+(3 rows)</pre>
+
+<p>O preço aparece aqui: para ver a cidade, você precisa do <code>join</code>. Uma consulta que era
+<code>select * from pedidos</code> virou uma consulta com duas tabelas. Em troca, a cidade está certa em
+todas as linhas — o que a tabela gorda não conseguia garantir nem com boa vontade.</p>
+
+<p>O outro custo é o <code>insert</code> em duas etapas: para gravar um pedido de uma cliente nova, primeiro
+a cliente, depois o pedido, numa transação. E o time precisa saber que existem mais tabelas — em esquema
+normalizado, o mapa é maior. Nada disso é problema quando o desenho é claro; tudo isso é problema quando a
+equipe não sabe onde cada coisa mora.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A coluna “observações” que virou lista</p>
+<p>Uma importação de fornecedor trouxe os contatos numa única coluna: <code>'João 11 9999-1111; Maria 11
+9999-2222'</code>. A Ana precisou ligar para a Maria e não conseguiu filtrar. A primeira forma normal
+resolveu com duas tabelas: <code>fornecedores</code> e <code>contatos</code>, cada contato com nome,
+telefone e o <code>fornecedor_id</code>. O trabalho foi de uma tarde; a alternativa era conviver com
+<code>like '%Maria%'</code> para sempre.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O “nome do produto” dentro da nota</p>
+<p>A tabela de itens da nota guardava o nome do produto. Quando o fornecedor mudou a descrição do pão
+integral, os relatórios antigos passaram a misturar dois nomes para o mesmo código. A Ana separou o nome na
+tabela de produtos — mas manteve uma coluna <code>descricao_na_nota</code> no item, de propósito: a nota
+impressa precisa mostrar o nome que estava valendo no dia da venda. Guardar história é diferente de
+repetir dado por preguiça.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A tabela nova que ninguém sabia usar</p>
+<p>Depois de normalizar, a Ana criou <code>clientes</code> e apagou <code>cliente</code> de
+<code>pedidos</code>. Um relatório antigo quebrou com <code>column "cliente" does not exist</code>, e
+alguém reclamou que “antes era mais simples”. A saída não foi voltar atrás: foi reescrever a consulta com
+<code>join</code>. Normalização é mudança de endereço — as consultas antigas precisam do endereço novo, e
+um <code>view</code> com o nome velho resolve a transição sem enganar ninguém.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar</h2>
+
+<p>A primeira resume as três perguntas de hoje; a segunda é um teste rápido para descobrir se uma tabela
+está acumulando assuntos que não são dela.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três formas normais em uma frase cada</caption>
+<thead><tr><th>Forma</th><th>Pergunta</th><th>Sintoma na tabela</th><th>Saída</th></tr></thead>
+<tbody>
+<tr><td>1FN</td><td>cada célula tem um valor só?</td><td>lista com vírgula, <code>telefone1</code> e <code>telefone2</code></td><td>tabela filha com uma linha por valor</td></tr>
+<tr><td>2FN</td><td>cada coluna depende da chave inteira?</td><td>nome do produto numa tabela cuja chave é o par pedido e produto</td><td>tabela do produto, referenciada pelo id</td></tr>
+<tr><td>3FN</td><td>alguma coluna depende de outra que não é chave?</td><td>cidade da cliente na tabela de pedidos</td><td>tabela da cliente, referenciada pelo id</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Sinais de que uma tabela está “gorda”</caption>
+<thead><tr><th>Sinal</th><th>O que costuma significar</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td>nome do cliente repetido em cada linha</td><td>1FN ou 3FN violada</td><td>tabela de clientes com <code>cliente_id</code></td></tr>
+<tr><td>colunas <code>valor1</code>, <code>valor2</code>, <code>valor3</code></td><td>grupo repetido</td><td>tabela filha com uma linha por valor</td></tr>
+<tr><td>coluna cujo nome é <code>total</code> ou <code>soma</code></td><td>valor derivado</td><td>coluna gerada ou conta na consulta</td></tr>
+<tr><td>texto com <code>;</code> ou <code>,</code> separando itens</td><td>lista dentro da célula</td><td>tabela filha; o texto vira uma linha por item</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que dois dos quatro sinais apontam para o mesmo remédio: uma tabela filha. É o movimento
+principal da normalização — transformar coluna repetida em linha, e linha em tabela com chave
+estrangeira.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer guardar os endereços de entrega e percebeu que a tabela de pedidos estava crescendo para os
+lados: rua, número, bairro, cidade. Isso é 3FN: o endereço é da cliente, não do pedido. Mas há um detalhe
+que muda a resposta: a cliente pode pedir entrega em endereço diferente do cadastro. Aí o endereço passa a
+ser um assunto próprio, com tabela própria, e o pedido aponta para o endereço escolhido.</p>
+
+<p>É assim que se decide na vida real: não pela regra, mas por quem é o dono do fato. Se o endereço é único
+por cliente, ele mora na tabela de clientes. Se a cliente tem vários, ele vira tabela. Se o pedido pode usar
+um endereço que não é do cadastro, o endereço é do pedido — e o cadastro de clientes volta a ter um endereço
+padrão. Três desenhos diferentes, todos normalizados, cada um servindo a um negócio.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a chave do item de pedido</p>
+<div class="ex-code">create table itens (
+  pedido_id int not null
+    references pedidos (id),
+  produto_id int not null
+    references produtos (id),
+  quantidade int not null,
+  primary key <input data-answer="(pedido_id, produto_id)">
+);</div>
+<p class="ex-dica">Dica: a chave é o par, não cada coluna. Escreva os dois nomes entre parênteses, separados
+por vírgula e espaço — do jeito que a tabela aceita.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. A tabela de pedidos guarda <code>cliente</code> e
+<code>cidade</code>. Qual forma normal isso viola?</p>
+<label><input type="radio" name="q1"> a primeira, porque a cidade é uma lista</label>
+<label><input type="radio" name="q1"> a terceira, porque a cidade depende da cliente, não do
+pedido</label>
+<label><input type="radio" name="q1"> nenhuma: cidade e cliente são do pedido também</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Numa tabela cuja chave é <code>(pedido_id,
+produto_id)</code>, guardar <code>nome_produto</code> viola qual forma?</p>
+<label><input type="radio" name="q2"> a primeira, porque o nome é longo demais</label>
+<label><input type="radio" name="q2"> a terceira, porque o nome depende do pedido</label>
+<label><input type="radio" name="q2"> a segunda, porque o nome depende só de <code>produto_id</code>, metade
+da chave</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual é o preço de normalizar?</p>
+<label><input type="radio" name="q3"> mais tabelas e mais <code>join</code> nas consultas, em troca de cada
+fato existir uma vez só</label>
+<label><input type="radio" name="q3"> consultas mais lentas em qualquer caso, sem ganho</label>
+<label><input type="radio" name="q3"> perder a possibilidade de usar chave estrangeira</label>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Normalizar é dar um endereço para cada fato. A primeira forma normal tira as listas de dentro das
+células; a segunda tira da tabela o que depende só de parte da chave; a terceira tira o que depende de
+outra coluna que não é chave. As três usam o mesmo movimento: transformar dado repetido em referência.</p>
+
+<p>O ganho é a verdade única — um <code>update</code> acerta tudo, as constraints passam a valer de
+verdade, e o banco fica menor. O custo é o <code>join</code>, o <code>insert</code> em duas etapas e um mapa
+maior para a equipe aprender. Na maioria dos sistemas, o ganho compensa com folga; mas existe um lugar
+legítimo para repetir dado, e é justamente onde o dado é <em>história</em>: o preço praticado, o nome na
+nota, o total no fechamento. É esse lugar que a próxima aula explora.</p>
+
+<h2>Resumo</h2>
+
+<p>As três formas normais são três perguntas. Um valor por célula (1FN) elimina lista dentro de campo e
+coluna numerada. Dependência total da chave (2FN) só aparece quando a chave é composta e alguma coluna
+descreve só metade dela. Dependência transitiva (3FN) é a coluna que descreve outra coluna: cidade da
+cliente dentro do pedido, nome do produto dentro do item da nota.</p>
+
+<p>Na padaria, normalizar significou separar <code>clientes</code>, <code>produtos</code>,
+<code>pedidos</code> e <code>itens</code>, com chaves estrangeiras ligando as pontas. A cliente sem pedido
+passou a caber no banco, o typo no nome do produto deixou de ter onde nascer e a mudança de cidade virou um
+<code>update</code> de uma linha. A conta chegou na forma de <code>join</code> — e vale a pena.</p>
+
+<p>Nem todo dado repetido é erro, porém. Preço praticado, descrição na nota e total fechado são história, e
+história não se reescreve. Guardar esses valores é uma decisão consciente, com um nome próprio:
+desnormalização.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

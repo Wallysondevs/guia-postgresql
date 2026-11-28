@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JSONB na prática | Guia PostgreSQL</title>
+<meta name="description" content="Projeto de JSONB na padaria: guardar os itens variáveis de um pedido, consultar com ->> e @>, criar um índice GIN e comparar com a tabela relacional.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>JSONB na <span class="hl">prática</span></h1>
+<p class="intro">A Ana vende pão, café, bolo e suco — e cada um tem detalhes que os outros não têm. O pão
+é por quilo, o café tem tamanho, o bolo tem recheio, o suco tem polpa ou não. Na tabela relacional, cada
+detalhe novo vira uma coluna nova, vazia para quase todos os produtos. Neste projeto ela guarda esses
+detalhes num campo <code>jsonb</code>, aprende a consultar dentro dele, cria um índice GIN e compara os
+dois caminhos com honestidade: um não substitui o outro.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é <code>jsonb</code> e por que ele não é a mesma coisa que <code>json</code>.</li>
+  <li>Como gravar um pedido inteiro, com itens de formatos diferentes, numa coluna só.</li>
+  <li>Os operadores <code>-&gt;</code> e <code>-&gt;&gt;</code>: objeto e texto.</li>
+  <li>Como transformar um array JSON em linhas com <code>jsonb_array_elements</code>.</li>
+  <li>Como filtrar com <code>@&gt;</code> e por que o <code>?</code> engana.</li>
+  <li>Como criar um índice GIN e comprovar que o plano usa o índice.</li>
+  <li>Quando usar <code>jsonb</code> e quando insistir na tabela relacional.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>O resultado é uma tabela de pedidos com uma coluna <code>itens</code> do tipo <code>jsonb</code>. Dentro
+dela, cada pedido carrega a sua própria lista de itens, com os campos que aquele pedido tiver — sem coluna
+sobrando, sem <code>NULL</code> em toda linha, sem migração a cada tipo novo de produto.</p>
+
+<p>Em cima dessa tabela, três habilidades. Primeiro, ler o que está dentro: pegar o nome do primeiro item,
+a quantidade, o preço. Segundo, consultar de verdade: listar um item por linha, filtrar os pedidos que têm
+determinado item, contar quantos itens cada pedido tem. Terceiro, indexar: criar um índice GIN na coluna e
+ver o planejador escolher esse índice em vez de varrer a tabela inteira.</p>
+
+<p>No fim, a comparação que separa quem usa JSONB por moda de quem usa por necessidade. A tabela
+<code>itens_pedido</code>, que já existe no banco da padaria, continua sendo o lugar certo para preço,
+quantidade e chave estrangeira. O <code>jsonb</code> entra nos detalhes que variam. O projeto mostra os
+dois lado a lado, com números.</p>
+
+<p>O painel desta página roda PostgreSQL de verdade, então tudo funciona de ponta a ponta: não há
+transcrição pela metade. Cada caixa começa com o banco da padaria recriado, e é por isso que cada uma
+cria a sua própria tabela <code>pedidos_json</code> antes de consultar.</p>
+
+<h2>2. O problema da padaria</h2>
+
+<p>O caderno de pedidos da Ana é uma tabela comum: número do pedido, produto, quantidade, preço. Funciona
+enquanto todo produto é igual. Quando ela começa a vender cesta de café da manhã, o problema aparece: a
+cesta tem pão, tem bolo, tem suco, e cada um pode ter uma observação diferente — “sem açúcar”, “bem
+passado”, “com polpa”. Onde guardar isso?</p>
+
+<p>A primeira ideia é acrescentar colunas: <code>observacao_pao</code>, <code>observacao_bolo</code>,
+<code>tamanho_cafe</code>, <code>recheio_bolo</code>. Duas semanas depois surge o pão de fermentação
+natural, com “horas de fermentação”, e a tabela ganha mais uma coluna. Um mês depois, metade das colunas
+está vazia em 90% das linhas, e cada tipo novo de produto exige uma migração — aquele trabalho de parar o
+sistema, alterar a tabela e torcer para nada quebrar.</p>
+
+<p>O outro extremo também é ruim: jogar tudo numa coluna de texto livre. Aí o dado existe e não serve
+para nada — não dá para filtrar “todos os pedidos com bolo”, não dá para somar preço, não dá para indexar.
+Texto é para ler; dado é para consultar.</p>
+
+<p>O <code>jsonb</code> fica no meio: guarda uma estrutura de chaves e valores dentro de uma coluna, e o
+banco entende essa estrutura. Dá para perguntar “o item tem a chave <code>recheio</code>?”, “algum item é
+bolo?”, “quanto custa o primeiro item?”. E dá para indexar. É a gaveta de detalhes que a tabela relacional
+não comporta.</p>
+
+<h2>3. Antes de começar: json, jsonb e a tabela de sempre</h2>
+
+<p>O PostgreSQL tem dois tipos para JSON. O <code>json</code> guarda o texto exatamente como você mandou:
+espaços, ordem das chaves, repetição. O <code>jsonb</code> guarda uma versão binária, normalizada: as
+chaves são ordenadas, os espaços somem, as chaves repetidas ficam só com a última. Em troca, o
+<code>jsonb</code> é muito mais rápido para consultar e é o único que aceita índice GIN.</p>
+
+<pre class="term">loja=# select '{"b":1,"a":2}'::jsonb;
+   jsonb
+------------
+ {"a":2,"b":1}
+(1 row)</pre>
+
+<p>Repare: entrou <code>b</code> antes de <code>a</code>, saiu <code>a</code> antes de <code>b</code>. O
+<code>jsonb</code> não promete manter a ordem das chaves, porque ordem de chave não é informação. Já a
+ordem de um <em>array</em> é informação, e essa ele mantém — o primeiro item da lista continua primeiro.
+Guardar a ordem das chaves é o único motivo real para escolher <code>json</code> em vez de
+<code>jsonb</code>, e é um motivo raro.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Tipo</th><th>Guarda</th><th>Aceita índice</th><th>Quando usar</th></tr>
+<tr><td><code>jsonb</code></td><td>estrutura normalizada</td><td>GIN</td><td>quase sempre: consulta e filtro</td></tr>
+<tr><td><code>json</code></td><td>texto original, com espaços e ordem</td><td>não</td><td>guardar o documento como chegou, para auditar</td></tr>
+<tr><td><code>text</code></td><td>texto qualquer</td><td>B-tree</td><td>não é para dado estruturado</td></tr>
+</table>
+</div>
+
+<p>E a tabela relacional? Continua sendo a escolha certa para o que é igual em todo pedido: número, data,
+cliente, total. Esses campos têm tipo fixo, chave estrangeira e índice comum. O <code>jsonb</code> não
+substitui isso; ele cobre o que varia. Um pedido bem modelado tem as duas coisas: colunas para o previsível,
+uma coluna <code>jsonb</code> para o resto.</p>
+
+<p>Uma analogia que a Ana entendeu na hora: a nota fiscal tem campos fixos — número, data, valor — e um
+“observações” no fim. O <code>jsonb</code> é o campo de observações, com a diferença de que ele é
+consultável e indexável. Ninguém coloca o valor total nas observações; ninguém coloca o recheio do bolo
+numa coluna fixa.</p>
+
+<h2>4. Passo 1 — guardar o pedido</h2>
+
+<p>A tabela tem duas colunas: <code>id</code> e <code>itens</code>. O tipo da segunda é a decisão do dia.
+Com <code>text</code>, o banco aceita qualquer coisa e não entende nada: os operadores de JSON nem existem
+para esse tipo. Com <code>jsonb</code>, o banco valida a estrutura na hora da gravação e passa a oferecer
+os operadores.</p>
+
+<div class="trypg" data-goal="valor:select itens -&gt; 0 -&gt;&gt; 'produto' from pedidos_json where id = 1=Pão francês;;valor:select count(*) from pedidos_json=2">
+  <p class="try-task">A coluna <code>itens</code> está como <code>text</code>, e a consulta reclama do
+  operador. Troque o tipo para <code>jsonb</code> e guarde também o segundo pedido.</p>
+<pre class="sql">create table pedidos_json (
+  id int primary key,
+  itens text not null
+);
+
+insert into pedidos_json values
+  (1, '[
+    {"produto":"Pão francês",
+     "qtd":10,"preco":0.90}
+  ]');
+
+select itens -&gt; 0 -&gt;&gt; 'produto'
+  as primeiro
+from pedidos_json;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+ERROR:  operator does not exist: text -&gt; integer
+DETAIL:  No operator of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 1: select itens -&gt; 0 -&gt;&gt; 'produto'
+                     ^
+</pre>
+<pre class="solucao">create table pedidos_json (
+  id int primary key,
+  itens jsonb not null
+);
+
+insert into pedidos_json values
+  (1, '[
+    {"produto":"Pão francês",
+     "qtd":10,"preco":0.90},
+    {"produto":"Bolo de fubá",
+     "qtd":1,"preco":18.50}
+  ]'),
+  (2, '[
+    {"produto":"Café coado",
+     "qtd":2,"preco":6.00}
+  ]');
+
+select itens -&gt; 0 -&gt;&gt; 'produto'
+  as primeiro
+from pedidos_json
+where id = 1;</pre>
+</div>
+
+<p>Rode como está e leia o erro. Ele é curto e específico:
+<code>operator does not exist: text -&gt; integer</code>. Traduzindo: o banco conhece o operador
+<code>-&gt;</code> para JSON, mas você pediu para usá-lo num texto, e texto não tem “primeiro elemento”. O
+conserto é uma palavra na definição da tabela.</p>
+
+<p>Depois do conserto, a consulta devolve <code>Pão francês</code>. O caminho foi: <code>-&gt;</code> com o
+número <code>0</code> pega o primeiro elemento do array, e <code>-&gt;&gt;</code> com a chave
+<code>produto</code> pega o valor como texto. O primeiro operador devolve JSON; o segundo devolve texto.
+Essa diferença é a origem de metade dos erros de quem começa, e a seção 5 mostra como escolher.</p>
+
+<p>Duas coisas para observar no formato do JSON. O array abre com colchete e cada item é um objeto entre
+chaves, com pares <code>"chave": valor</code>. As chaves vão entre aspas duplas — aspas simples são do SQL,
+aspas duplas são do JSON. E o preço ficou como número, não como texto: <code>0.90</code> sem aspas, para
+poder ser somado depois. Se você gravar <code>"0.90"</code> entre aspas, ele vira texto e a soma reclama.</p>
+
+<dl class="anatomy">
+<dt>jsonb</dt>
+<dd>O tipo binário do JSON no PostgreSQL: normalizado, consultável e indexável.</dd>
+<dt>objeto</dt>
+<dd>Um conjunto de pares chave-valor, entre chaves: <code>{"qtd": 10}</code>.</dd>
+<dt>array</dt>
+<dd>Uma lista ordenada, entre colchetes: <code>[{...}, {...}]</code>. A ordem é preservada.</dd>
+<dt>operador</dt>
+<dd>O símbolo que consulta dentro do JSON: <code>-&gt;</code>, <code>-&gt;&gt;</code>,
+<code>@&gt;</code>, <code>?</code>.</dd>
+<dt>caminho</dt>
+<dd>A sequência de passos até um valor: primeiro o item 0, depois a chave <code>produto</code>.</dd>
+</dl>
+
+<h2>5. Passo 2 — consultar dentro do JSON</h2>
+
+<p>Guardar é metade. A outra metade é tirar informação. Duas perguntas práticas da padaria: “quais itens
+deste pedido?” e “quais pedidos têm um item com quantidade 1?”. A primeira pede uma linha por item; a
+segunda pede um filtro de conteúdo.</p>
+
+<p>Para a primeira, existe uma função que transforma um array JSON em linhas:
+<code>jsonb_array_elements</code>. Ela entra no <code>FROM</code> como se fosse uma tabela, e cada elemento
+do array vira uma linha. É o mesmo raciocínio de um join, com a diferença de que a “tabela” é o conteúdo de
+uma coluna.</p>
+
+<div class="trypg" data-goal="texto:Bolo de fubá;;texto:Café coado">
+  <p class="try-task">A consulta atual tira o produto do array e recebe vazio, porque o array não tem a
+  chave <code>produto</code>. Liste um item por linha e mostre só o pedido que tem item de quantidade 1.</p>
+<pre class="sql">create table pedidos_json (
+  id int primary key,
+  itens jsonb not null
+);
+
+insert into pedidos_json values
+  (1, '[
+    {"produto":"Pão francês",
+     "qtd":10},
+    {"produto":"Bolo de fubá",
+     "qtd":1}
+  ]'),
+  (2, '[
+    {"produto":"Café coado",
+     "qtd":2}
+  ]');
+
+select id,
+  itens -&gt;&gt; 'produto' as nome
+from pedidos_json;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+id | nome
+---+-----
+ 1 |
+ 2 |
+(2 rows)
+</pre>
+<pre class="solucao">create table pedidos_json (
+  id int primary key,
+  itens jsonb not null
+);
+
+insert into pedidos_json values
+  (1, '[
+    {"produto":"Pão francês",
+     "qtd":10},
+    {"produto":"Bolo de fubá",
+     "qtd":1}
+  ]'),
+  (2, '[
+    {"produto":"Café coado",
+     "qtd":2}
+  ]');
+
+select p.id,
+  item -&gt;&gt; 'produto' as nome,
+  item -&gt;&gt; 'qtd' as qtd
+from pedidos_json p,
+  jsonb_array_elements(p.itens)
+    as item
+order by 1, 2;
+
+select id
+from pedidos_json
+where itens @&gt; '[{"qtd":1}]';</pre>
+</div>
+
+<p>Compare as duas saídas. A primeira tem duas linhas — uma por pedido — e a coluna <code>nome</code> vazia,
+porque <code>itens</code> é um array, e array não tem chave <code>produto</code>. A segunda tem três linhas,
+uma por item, com o nome certo em cada uma. A diferença é a função no <code>FROM</code>: ela abriu o array.</p>
+
+<p>O filtro do fim usa <code>@&gt;</code>, que quer dizer “contém”. Ele pergunta se o JSON da coluna contém
+o JSON do lado direito. Como o lado direito é um array com um objeto, a pergunta é “existe algum item com
+a chave <code>qtd</code> igual a 1?”. A resposta é o pedido 1. Existe também o <code>?</code>, que pergunta
+se uma chave aparece no nível de cima do objeto — e é aí que ele engana, como o cenário da seção 8 mostra.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Operador</th><th>Pergunta</th><th>Devolve</th></tr>
+<tr><td><code>-&gt; 'chave'</code></td><td>qual é o valor desta chave?</td><td>JSON (com aspas, se for texto)</td></tr>
+<tr><td><code>-&gt;&gt; 'chave'</code></td><td>qual é o valor desta chave?</td><td>texto puro, sem aspas</td></tr>
+<tr><td><code>-&gt; 0</code></td><td>qual é o primeiro item do array?</td><td>JSON</td></tr>
+<tr><td><code>@&gt;</code></td><td>o JSON contém este pedaço?</td><td>verdadeiro ou falso</td></tr>
+<tr><td><code>?</code></td><td>esta chave existe no nível de cima?</td><td>verdadeiro ou falso</td></tr>
+<tr><td><code>jsonb_typeof</code></td><td>que tipo é este valor?</td><td>object, array, string, number…</td></tr>
+</table>
+</div>
+
+<p>Uma armadilha de tipo que vale citar agora: <code>-&gt;&gt;</code> devolve texto, sempre. Se você comparar
+com um número, o banco reclama; se quiser somar, converta com <code>::numeric</code>. E quando o valor não
+existe, <code>-&gt;&gt;</code> devolve <code>NULL</code>, não zero — o que estraga a soma do mesmo jeito que
+o <code>NULL</code> estraga qualquer conta.</p>
+
+<h2>6. Passo 3 — o índice GIN</h2>
+
+<p>A consulta com <code>@&gt;</code> funciona, mas em tabela grande ela varre tudo. Para acelerar, o
+PostgreSQL oferece o índice GIN, feito para procurar dentro de estruturas compostas: ele guarda, para cada
+chave e cada valor, a lista de linhas onde aquilo aparece. É um índice de “dicionário”, não de “página”.</p>
+
+<div class="trypg" data-goal="existe:indice:pedidos_json_gin;;texto:Bitmap Index Scan">
+  <p class="try-task">Existe um índice B-tree em <code>id</code>, que não ajuda no filtro por conteúdo.
+  Crie o índice GIN em <code>itens</code> e rode o plano de novo: ele precisa mostrar
+  <code>Bitmap Index Scan</code>.</p>
+<pre class="sql">create table pedidos_json (
+  id int primary key,
+  itens jsonb not null
+);
+
+insert into pedidos_json values
+  (1, '[
+    {"produto":"Bolo de fubá",
+     "qtd":1}
+  ]');
+
+create index pedidos_json_id_idx
+  on pedidos_json (id);
+
+set enable_seqscan = off;
+
+explain
+select * from pedidos_json
+where itens @&gt; '[{"qtd":1}]';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+CREATE INDEX
+SET
+QUERY PLAN
+-----------------------------------------------------------
+Seq Scan on pedidos_json  (cost=0.00..1.01 rows=1 width=36)
+  Disabled: true
+  Filter: (itens @&gt; '[{"qtd": 1}]'::jsonb)
+(3 rows)
+</pre>
+<pre class="solucao">create table pedidos_json (
+  id int primary key,
+  itens jsonb not null
+);
+
+insert into pedidos_json values
+  (1, '[
+    {"produto":"Bolo de fubá",
+     "qtd":1}
+  ]');
+
+create index pedidos_json_gin
+  on pedidos_json
+  using gin (itens);
+
+set enable_seqscan = off;
+
+explain
+select * from pedidos_json
+where itens @&gt; '[{"qtd":1}]';</pre>
+</div>
+
+<p>O plano antes e depois conta a história. Antes, <code>Seq Scan on pedidos_json</code>: o banco lê a
+tabela inteira e testa o filtro linha por linha. Depois, <code>Bitmap Index Scan on pedidos_json_gin</code>,
+seguido de <code>Bitmap Heap Scan</code>: o índice encontra as linhas candidatas e a tabela só é visitada
+nessas linhas. A diferença cresce com o tamanho da tabela: quanto mais linhas, mais caro fica varrer tudo.</p>
+
+<p>O <code>set enable_seqscan = off</code> merece explicação, porque é um comando de laboratório. Com uma
+linha só na tabela, o planejador prefere varrer tudo — é mais barato do que abrir o índice. Para ver o
+índice em ação num exemplo pequeno, você desliga a varredura naquela sessão. O plano acusa o truque: embaixo do
+<code>Seq Scan</code> aparece <code>Disabled: true</code>, avisando que aquela varredura está desligada por
+ordem sua. Em produção, não se deixa isso ligado: o planejador costuma acertar, e forçar índice em toda
+consulta é receita de lentidão.</p>
+
+<p>O GIN tem um custo. Ele ocupa mais espaço que um B-tree e deixa o <code>insert</code> um pouco mais
+lento, porque cada item novo precisa ser indexado em cada chave. Em troca, transforma uma busca por
+conteúdo em uma busca de índice. Para a padaria, que grava dezenas de pedidos por dia e consulta muito,
+o negócio é claro.</p>
+
+<dl class="anatomy">
+<dt>GIN</dt>
+<dd>O tipo de índice para estruturas compostas: arrays, <code>jsonb</code>, busca textual. Guarda chaves e
+os lugares onde elas aparecem.</dd>
+<dt>bitmap</dt>
+<dd>O mapa de linhas candidatas que o índice devolve antes de visitar a tabela.</dd>
+<dt>plano</dt>
+<dd>A descrição do caminho que o banco escolheu. O <code>explain</code> mostra o plano sem executar.</dd>
+<dt>seletividade</dt>
+<dd>Quanta linha o filtro descarta. Filtro que casa com quase tudo não ganha nada com índice.</dd>
+<dt>operador de índice</dt>
+<dd>O símbolo que o índice sabe usar. O GIN de <code>jsonb</code> atende <code>@&gt;</code> e
+<code>?</code>, mas não <code>-&gt;&gt;</code>.</dd>
+</dl>
+
+<h2>7. Conferindo o que ficou gravado</h2>
+
+<p>Depois de criar a tabela e o índice, vale olhar a estrutura com o <code>\d</code>. A saída abaixo é a
+real do painel: mostra o tipo da coluna e, no fim, a lista de índices. É assim que você confirma que o GIN
+existe de verdade, e não só no seu rosto.</p>
+
+<pre class="term">loja=# \d pedidos_json
+Table "public.pedidos_json"
+Column | Type    | Nullable | Default
+-------+---------+----------+--------
+id     | integer | NO       |
+itens  | jsonb   | NO       |
+(2 rows)
+Indexes:
+    "pedidos_json_gin"
+    "pedidos_json_pkey"
+Constraints:
+    pedidos_json_pkey PRIMARY KEY (id)</pre>
+
+<p>Três coisas para ler nessa saída. A coluna <code>itens</code> é <code>jsonb</code>, como planejado. A
+chave primária aparece como constraint e como índice — toda chave primária ganha um índice sozinha. E o
+<code>pedidos_json_gin</code> está lá, criado por você.</p>
+
+<p>Outra conferência útil é o tamanho do que você guardou. <code>pg_column_size(itens)</code> devolve
+quantos bytes aquele JSON ocupa; <code>jsonb_array_length(itens)</code> devolve quantos itens o array tem.
+Com as duas, dá para achar o pedido gigante que entrou por engano e o pedido vazio que não devia existir.</p>
+
+<p>E a conferência de fundo, a mais importante: os números continuam batendo. Uma consulta que soma
+<code>(item -&gt;&gt; 'preco')::numeric</code> vezes <code>(item -&gt;&gt; 'qtd')::int</code> e compara com
+a coluna <code>total</code> do pedido denuncia, em uma linha, qualquer JSON mal preenchido. Se a soma
+divergir, o problema está nos dados, não na consulta.</p>
+
+<h2>8. Quando não funciona</h2>
+
+<p>Os tropeços do JSONB são poucos e têm mensagens claras. O primeiro é o JSON inválido na hora de gravar.
+O banco não tenta adivinhar: ele recusa a linha inteira.</p>
+
+<pre class="term">loja=# select '{"a":}'::jsonb;
+ERROR:  invalid input syntax for type json
+DETAIL:  Expected JSON value, but found "}".
+LINE 1: select '{"a":}'::jsonb
+               ^</pre>
+
+<p>A mensagem aponta o caractere exato. A causa quase sempre é uma vírgula sobrando, uma aspa que não
+fechou ou uma chave sem valor. Vale lembrar que o SQL usa aspas simples para delimitar o texto e o JSON usa
+aspas duplas para as chaves; trocar as duas é o erro número um de quem copia exemplo da internet.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Sintoma</th><th>Causa</th><th>O que fazer</th></tr>
+<tr><td><code>operator does not exist: text -&gt; integer</code></td><td>a coluna é texto, não jsonb</td><td>troque o tipo para <code>jsonb</code></td></tr>
+<tr><td><code>invalid input syntax for type json</code></td><td>JSON mal formado</td><td>confira vírgulas, aspas e chaves</td></tr>
+<tr><td>a consulta devolve <code>NULL</code></td><td>a chave não existe naquele nível</td><td>use <code>jsonb_typeof</code> para ver o que é</td></tr>
+<tr><td><code>?</code> devolve falso sempre</td><td>a chave está dentro de um array, não no topo</td><td>abra com <code>jsonb_array_elements</code></td></tr>
+<tr><td>o plano continua com <code>Seq Scan</code></td><td>não há índice GIN, ou o operador não usa índice</td><td>crie o GIN e filtre com <code>@&gt;</code></td></tr>
+</table>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O <code>?</code> que nunca acha nada</p>
+<p>A Ana quis achar os pedidos que tinham a chave <code>produto</code> e escreveu
+<code>where itens ? 'produto'</code>. Deu falso em todas as linhas. O motivo: <code>?</code> olha o nível de
+cima, e o nível de cima é um <em>array</em>, não um objeto com a chave <code>produto</code>. Para achar
+dentro do array, o caminho é <code>@&gt;</code> com um pedaço de JSON ou <code>jsonb_array_elements</code>.
+O operador não estava errado; a pergunta estava no nível errado.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A comparação de texto que parou de funcionar</p>
+<p>Para comparar dois pedidos, ela gravava <code>itens::text</code> numa coluna e comparava as strings. Um
+dia, um pedido com as mesmas chaves em ordem diferente deixou de bater. O <code>jsonb</code> ordena as
+chaves e remove espaços — dois JSON equivalentes podem virar o mesmo texto, mas o processo de conversão não
+é uma ferramenta de comparação. O certo é comparar com <code>@&gt;</code> nos dois sentidos, ou extrair os
+campos que interessam e comparar campo por campo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice criado que ninguém usa</p>
+<p>Ela criou o GIN, rodou a consulta e o plano continuou em <code>Seq Scan</code>. Duas causas comuns: a
+tabela tinha dez linhas (varrer é mais barato, e o planejador está certo) ou o filtro usava
+<code>-&gt;&gt;</code> em vez de <code>@&gt;</code> — e o GIN de <code>jsonb</code> não atende
+<code>-&gt;&gt;</code>. Índice não adivinha intenção: cada tipo de índice atende certos operadores, e o
+<code>explain</code> é quem conta a verdade.</p>
+</div>
+
+<h2>9. O que ficou de aprendizado</h2>
+
+<p>O JSONB resolveu o problema certo: os detalhes que variam. A Ana mantém <code>pedidos</code> e
+<code>itens_pedido</code> para o que é dinheiro e quantidade, com chave estrangeira garantindo que ninguém
+apague um produto usado; e mantém a coluna <code>jsonb</code> para o que é descrição, opção e observação.
+Quando a pergunta é “quanto vendi”, ela olha as colunas. Quando a pergunta é “quais pedidos têm bolo com
+recheio de goiabada”, ela olha o JSON.</p>
+
+<p>A regra prática que ela adotou: se o campo vai ser somado, comparado ou usado em relatório toda semana,
+vira coluna. Se o campo é uma característica do produto que muda de tipo para tipo, vai para o
+<code>jsonb</code>. E se você perceber que passa o dia extraindo o mesmo campo do JSON com
+<code>-&gt;&gt;</code>, esse campo está pedindo uma coluna própria — ou uma coluna gerada, que o PostgreSQL
+calcula sozinho a partir do JSON.</p>
+
+<p>Para treinar sozinho: guarde um pedido com três itens de tipos diferentes e escreva a consulta que
+devolve o total do pedido somando o JSON. Depois, acrescente um item e veja o total mudar sem tocar no
+esquema. Por último, crie um índice GIN com <code>jsonb_path_ops</code> e compare o tamanho com o índice
+padrão no <code>\d</code>.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual é a diferença entre <code>json</code> e
+<code>jsonb</code>?</p>
+<label><input type="radio" name="q1"> o <code>json</code> é mais rápido e aceita índice GIN</label>
+<label><input type="radio" name="q1"> o <code>jsonb</code> guarda a estrutura normalizada e aceita índice GIN</label>
+<label><input type="radio" name="q1"> os dois são iguais, só mudam de nome</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>jsonb_array_elements</code> faz?</p>
+<label><input type="radio" name="q2"> soma os valores de um array JSON</label>
+<label><input type="radio" name="q2"> transforma um objeto em texto</label>
+<label><input type="radio" name="q2"> transforma cada elemento de um array JSON em uma linha</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que o plano pode continuar em <code>Seq Scan</code>
+mesmo com o índice GIN criado?</p>
+<label><input type="radio" name="q3"> porque a tabela é pequena, ou porque o filtro usa um operador que o GIN não atende</label>
+<label><input type="radio" name="q3"> porque índices GIN só funcionam em tabelas com mais de mil linhas</label>
+<label><input type="radio" name="q3"> porque o <code>jsonb</code> não pode ser indexado</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<p>Para listar um item por linha, é preciso abrir o array. Complete a função que falta:</p>
+<div class="ex-code">select p.id, item ->> 'produto'
+from pedidos_json p,
+  <input data-answer="jsonb_array_elements(p.itens)"> as item;</div>
+<p class="ex-dica">Dica: é a função que transforma um array JSON em linhas. Ela recebe a coluna e devolve
+uma tabela — por isso entra no <code>FROM</code>, com um apelido.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>JSONB é uma coluna que guarda estrutura e aceita consulta. O tipo <code>jsonb</code> normaliza o
+conteúdo — ordena chaves, remove espaços — e por isso é o único dos dois que aceita índice GIN. Para ler,
+usa-se <code>-&gt;</code> quando se quer JSON e <code>-&gt;&gt;</code> quando se quer texto; para abrir um
+array em linhas, <code>jsonb_array_elements</code> no <code>FROM</code>; para filtrar por conteúdo,
+<code>@&gt;</code>, que o índice GIN atende.</p>
+
+<p>A comparação com a tabela relacional fecha o projeto. Colunas fixas para o que é dinheiro, quantidade e
+relacionamento; <code>jsonb</code> para o que varia de produto para produto. Índice GIN quando a pergunta é
+por conteúdo, e <code>explain</code> sempre, porque é ele que mostra se o índice está sendo usado ou se é
+só enfeite no <code>\d</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

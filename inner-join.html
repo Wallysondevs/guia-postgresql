@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>INNER JOIN | Guia PostgreSQL</title>
+<meta name="description" content="O INNER JOIN na prática: juntar pedidos e clientes pela chave estrangeira, dar apelido às tabelas, ler o ON e entender por que quem não tem par fica de fora.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O <span class="hl">INNER JOIN</span></h1>
+<p class="intro">A Ana tem a tabela de pedidos e a tabela de clientes, cada uma na sua gaveta. Na hora de
+mostrar o relatório, porém, o pedido 3 aparece com o número <code>2</code> no lugar do nome — o
+<code>cliente_id</code> — e ninguém sabe de quem é. Nesta aula ela aprende a <em>juntar</em> as duas
+tabelas pela chave que já existe entre elas, a dar apelido para cada lado e a entender por que o
+<code>INNER JOIN</code> só traz quem tem par dos dois lados.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que os dados ficam separados em tabelas e como a chave estrangeira faz a ponte.</li>
+  <li>Escrever o primeiro <code>join … on</code> e ler a resposta.</li>
+  <li>Dar apelido às tabelas e por que isso evita o erro de coluna ambígua.</li>
+  <li>O que o <code>INNER JOIN</code> traz e o que deixa de fora.</li>
+  <li>As três formas de escrever a mesma junção: <code>join</code>, <code>inner join</code> e <code>using</code>.</li>
+  <li>Os cinco erros que fazem um join devolver linha demais, linha de menos ou erro.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o pedido sem nome</h2>
+
+<p>O relatório que a Ana precisa entregar todo fim de semana tem quatro colunas: número do pedido, nome do
+cliente, data e total. Ela abre a tabela <code>pedidos</code>, pede tudo e recebe isto:</p>
+
+<pre class="term">loja=# select id, cliente_id, total
+loja-# from pedidos order by id;
+ id | cliente_id | total
+----+------------+-------
+  1 |          1 | 24.90
+  2 |          1 | 12.00
+  3 |          2 | 37.00
+  4 |          3 |  9.90
+(4 rows)</pre>
+
+<p>Falta o nome. O número <code>2</code> na coluna <code>cliente_id</code> quer dizer “quem fez o pedido 3 é
+o cliente 2”, e essa informação está em outra tabela. Para o relatório ficar legível, alguém precisa ir na
+tabela <code>clientes</code>, achar a linha de <code>id = 2</code> e trazer o nome de lá — quatro vezes, uma
+por pedido. Fazer isso na mão é o que a Ana faz hoje numa planilha. O banco faz isso numa linha de SQL, e o
+nome dessa operação é <strong>join</strong>.</p>
+
+<p>A imagem que ajuda é a da comanda e da ficha do cliente. A comanda do pedido não repete o endereço, o
+telefone e o nome: ela só escreve o número da ficha. Na hora de entregar, o atendente pega a comanda, olha o
+número e busca a ficha correspondente. A comanda é a tabela <code>pedidos</code>; a ficha é a tabela
+<code>clientes</code>; o número escrito na comanda é o <code>cliente_id</code>; e o ato de buscar a ficha é o
+join.</p>
+
+<p>A ponte está escrita no próprio banco, e você pode vê-la com <code>\d pedidos</code>: além das
+colunas, a última seção da saída mostra <code>FOREIGN KEY (cliente_id) REFERENCES clientes(id)</code>. Isso
+diz duas coisas. A primeira é que todo <code>cliente_id</code> gravado em <code>pedidos</code> precisa
+existir em <code>clientes</code>. A segunda é que o banco mantém um índice nessa coluna — é ele que faz o
+join de quatro pedidos ser instantâneo e o de quatro milhões também.</p>
+
+<p>Se o atendente não achar a ficha, o pedido fica sem entrega — e é exatamente isso que vai acontecer
+quando aparecer um <code>cliente_id</code> que não existe do outro lado. Guarde essa imagem: o join é uma
+busca de ficha por número, repetida para cada comanda da pilha.</p>
+
+<h2>2. Por que os dados moram em tabelas separadas</h2>
+
+<p>Poderia ser tudo numa tabela só, com o nome do cliente repetido em cada pedido. Funcionaria e seria
+péssimo: no dia em que a Ana mudasse o telefone da Bia, teria de mudar em todas as linhas de pedido — e
+esqueceria uma. Repetir dado é convidar a contradição. A solução é guardar cada fato uma vez só e ligar as
+tabelas por um número, que é o que o banco chama de <strong>chave estrangeira</strong>.</p>
+
+<p>Quem garante que o número escrito na comanda existe na tabela de clientes é a constraint
+<code>references</code>. O banco recusa um <code>cliente_id = 99</code> se não houver cliente 99. É por isso
+que, no banco da padaria, todo pedido tem um cliente — e é por isso que o join de pedidos com clientes nunca
+devolve linha “sem ficha”. Quando você vir uma linha com buraco num join, o motivo é outro: falta de par do
+lado que ficou de fora, o que é o assunto da próxima aula.</p>
+
+<dl class="anatomy">
+<dt>join</dt>
+<dd>A operação que combina linhas de duas tabelas usando uma condição. Sem condição, o resultado é o produto
+cartesiano — todas as combinações possíveis.</dd>
+<dt>on</dt>
+<dd>A condição da junção: qual coluna de um lado casa com qual coluna do outro. É o coração do comando.</dd>
+<dt>chave estrangeira</dt>
+<dd>A coluna que aponta para o <code>id</code> de outra tabela, com a garantia de que o valor existe lá.</dd>
+<dt>alias</dt>
+<dd>O apelido curto da tabela na consulta: <code>from clientes c</code>. Vale até o fim do comando.</dd>
+<dt>coluna qualificada</dt>
+<dd>A coluna escrita com o apelido na frente: <code>c.nome</code>. Necessária quando dois lados têm coluna
+com o mesmo nome.</dd>
+</dl>
+
+<p>Repare que o join não “cola” as tabelas no disco: ele monta o resultado na hora da consulta. As tabelas
+continuam separadas, cada uma com suas linhas. O que existe é uma regra de combinação aplicada linha por
+linha — e é essa regra que você escreve depois do <code>on</code>.</p>
+
+<h2>3. O primeiro join</h2>
+
+<p>O comando tem três pedaços: o <code>select</code> com as colunas dos dois lados, o <code>from</code> com a
+primeira tabela e o <code>join</code> com a segunda, ligado pelo <code>on</code>. A caixa começa com o erro
+clássico de quem está com pressa: as duas tabelas no <code>from</code>, separadas por vírgula, sem condição
+nenhuma.</p>
+
+<div class="trypg" data-goal="texto:comprador;;texto:Bia">
+  <p class="try-task">A consulta devolve 12 linhas — todas as combinações de 4 pedidos com 3 clientes.
+  Conserte: junte <code>pedidos</code> com <code>clientes</code> pela chave estrangeira e mostre o nome como
+  <code>comprador</code>.</p>
+<pre class="sql">select p.id, p.total, c.nome
+from pedidos p, clientes c;</pre>
+<pre class="out">
+id | total | nome
+---+-------+-----
+ 1 | 24.90 | Ana
+ 1 | 24.90 | Bia
+ 1 | 24.90 | Caio
+ 2 | 12.00 | Ana
+ 2 | 12.00 | Bia
+ 2 | 12.00 | Caio
+ 3 | 37.00 | Ana
+ 3 | 37.00 | Bia
+ 3 | 37.00 | Caio
+ 4 |  9.90 | Ana
+ 4 |  9.90 | Bia
+ 4 |  9.90 | Caio
+(12 rows)
+</pre>
+<pre class="solucao">select p.id as pedido,
+       c.nome as comprador,
+       p.total
+from pedidos p
+join clientes c on c.id = p.cliente_id
+order by p.id;</pre>
+</div>
+
+<p>Com o <code>on</code> no lugar, o banco percorre os pedidos e, para cada um, busca a linha de
+<code>clientes</code> cujo <code>id</code> é igual ao <code>cliente_id</code> daquele pedido. O resultado tem
+quatro linhas — uma por pedido — e cada uma carrega o nome certo. O apelido <code>p</code> e o
+<code>c</code> existem para encurtar a escrita e para deixar claro de que lado vem cada coluna.</p>
+
+<p>A condição pode ser escrita dos dois jeitos: <code>on c.id = p.cliente_id</code> ou
+<code>on p.cliente_id = c.id</code>. O banco não se importa com a ordem; quem lê se importa. O hábito que
+pega bem é colocar primeiro a tabela do <code>join</code> e depois a do <code>from</code>, porque a leitura
+natural fica “o cliente cujo id é o cliente_id do pedido”.</p>
+
+<p>Note também o <code>order by p.id</code> no fim. Sem ele, a ordem das linhas não é garantida: o banco pode
+devolver na ordem que for mais barata, e a tabela do relatório sai diferente a cada execução. Ordenar é
+barato em quatro linhas e obrigatório em relatório que alguém vai imprimir.</p>
+
+<h2>4. Apelido, e o erro de coluna ambígua</h2>
+
+<p>O apelido não é enfeite: é o que permite escrever <code>c.nome</code> quando as duas tabelas têm uma coluna
+chamada <code>id</code>. Se você pedir só <code>id</code>, o banco não sabe de qual lado vem e recusa a
+consulta inteira. A caixa começa exatamente nesse erro — e o conserto é dar nome aos bois.</p>
+
+<div class="trypg" data-goal="texto:cliente;;texto:pedido">
+  <p class="try-task">Rode como está e leia o erro <code>column reference "id" is ambiguous</code>. Depois
+  qualifique as colunas com apelidos de tabela e nomeie as saídas como <code>cliente</code> e
+  <code>pedido</code>.</p>
+<pre class="sql">select nome, id
+from clientes
+join pedidos
+  on pedidos.cliente_id
+   = clientes.id;</pre>
+<pre class="out">
+ERROR:  column reference "id" is ambiguous
+LINE 1: select nome, id
+                     ^
+</pre>
+<pre class="solucao">select c.nome as cliente,
+       p.id as pedido
+from clientes c
+join pedidos p on p.cliente_id = c.id
+order by p.id;</pre>
+</div>
+
+<p>A mensagem <code>column reference "id" is ambiguous</code> tem tradução direta: “existe mais de uma coluna
+chamada <code>id</code> na consulta e eu não sei qual você quer”. O caret aponta para o <code>id</code> do
+<code>select</code>, não para o <code>on</code> — detalhe que engana muita gente, porque o problema está na
+lista de colunas e não na condição. Dar apelido às tabelas e qualificar cada coluna resolve de uma vez.</p>
+
+<p>O <code>as</code> antes do nome da coluna muda o cabeçalho da resposta. Sem ele, uma expressão como
+<code>count(*)</code> aparece com o nome <code>count</code>, que é feio num relatório; com
+<code>as vendas</code>, aparece <code>vendas</code>. O <code>as</code> é opcional na sintaxe
+(<code>c.nome cliente</code> funciona), mas escrever é melhor: deixa claro que ali houve uma decisão, e não
+um espaço a mais.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três formas de escrever a mesma junção</caption>
+<thead><tr><th>Forma</th><th>Como fica</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>join … on</code></td><td><code>from pedidos p join clientes c on c.id = p.cliente_id</code></td><td>o padrão do dia a dia; a condição fica explícita</td></tr>
+<tr><td><code>inner join … on</code></td><td><code>from pedidos p inner join clientes c on …</code></td><td>quando você quer deixar escrito que quem não tem par fica fora</td></tr>
+<tr><td><code>join … using</code></td><td><code>from pedidos join clientes using (id)</code></td><td>só quando a coluna tem o mesmo nome dos dois lados; aqui não serve</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O <code>using</code> merece um aviso: ele exige que a coluna tenha o <strong>mesmo nome</strong> nas duas
+tabelas. No banco da padaria, <code>pedidos.cliente_id</code> e <code>clientes.id</code> têm nomes
+diferentes, então <code>using (id)</code> não acha a ponte — ele tentaria casar <code>pedidos.id</code> com
+<code>clientes.id</code>, que é outra pergunta. É por isso que o <code>on</code> é o caminho geral: ele diz a
+condição, não depende de nomes iguais.</p>
+
+<h2>5. O que entra e o que fica de fora</h2>
+
+<p>O <code>join</code> que você escreveu até aqui é, por baixo, um <code>inner join</code> — “inner” é o
+padrão. A regra dele é simples e implacável: <strong>só entram as linhas que têm par dos dois lados</strong>.
+Se um produto nunca foi vendido, ele não aparece no relatório de vendas; se um pedido tivesse um
+<code>cliente_id</code> inexistente, ele também sumiria (e não pode, por causa da chave estrangeira).</p>
+
+<p>A caixa abaixo mostra o fenômeno do lado dos produtos. Ela cadastra o pão de queijo, que ainda não foi
+vendido, e pede o relatório de vendas por produto. Repare no que acontece com ele quando a consulta é um
+<code>left join</code> e quando é um <code>inner</code>.</p>
+
+<div class="trypg" data-goal="texto:vendas;;texto:Pão francês">
+  <p class="try-task">Cadastre o pão de queijo (categoria <code>padaria</code>, preço <code>4.50</code>,
+  estoque <code>30</code>) e monte o relatório de vendas com <code>join</code>: nome do produto e a contagem
+  chamada <code>vendas</code>. Veja o pão de queijo desaparecer da lista.</p>
+<pre class="sql">insert into produtos
+  (nome, categoria,
+   preco, estoque)
+values
+  ('Pão de queijo',
+   'padaria', 4.50, 30);
+
+select p.nome, count(*)
+from produtos p
+left join itens_pedido i
+  on i.produto_id = p.id
+group by p.nome
+order by p.nome;</pre>
+<pre class="out">
+INSERT 0 1
+nome            | count
+----------------+------
+Bolo de fubá    |     2
+Café coado      |     1
+Pão de queijo   |     1
+Pão francês     |     1
+Suco de laranja |     2
+(5 rows)
+</pre>
+<pre class="solucao">insert into produtos
+  (nome, categoria,
+   preco, estoque)
+values
+  ('Pão de queijo',
+   'padaria', 4.50, 30);
+
+select p.nome as produto,
+       count(i.produto_id) as vendas
+from produtos p
+join itens_pedido i on i.produto_id = p.id
+group by p.nome
+order by p.nome;</pre>
+</div>
+
+<p>Duas coisas mudaram na resposta. A primeira é a quantidade de linhas: com <code>left join</code> eram
+cinco produtos, com <code>join</code> são quatro. O pão de queijo não tem nenhuma linha em
+<code>itens_pedido</code>, então não tem par, então não entra. A segunda é o número do pão de queijo: no
+<code>left join</code> com <code>count(*)</code> ele apareceria com <code>1</code>, porque a linha vazia do
+lado direito conta como uma linha. É o erro de contagem mais comum em relatório — e ele tem aula própria na
+próxima.</p>
+
+<p>Entender quem fica de fora é o que separa relatório certo de relatório enganoso. Se a pergunta é “o que
+vendi”, o <code>inner</code> está certo: produto sem venda não é venda. Se a pergunta é “o que eu tenho no
+catálogo e quanto cada um vendeu”, o <code>inner</code> está errado por definição — ele esconde justamente o
+produto que não vendeu, que costuma ser a informação mais importante da lista.</p>
+
+<h2>6. Filtrar e ordenar depois do join</h2>
+
+<p>O <code>where</code> entra depois de todas as junções e filtra o resultado combinado. Ele enxerga as
+colunas dos dois lados, desde que qualificadas. A ordem de escrita é sempre a mesma:
+<code>select</code>, <code>from</code>, <code>join</code>, <code>on</code>, <code>where</code>,
+<code>group by</code>, <code>having</code>, <code>order by</code>, <code>limit</code>. O banco não lê da
+esquerda para a direita como você; ele decide a ordem de execução por conta própria, mas a escrita tem
+formato fixo.</p>
+
+<p>Um exemplo com o banco da padaria: os pedidos entregues, com nome do cliente e total, do maior para o
+menor. O <code>where p.status = 'entregue'</code> filtra depois da junção; o <code>order by p.total desc</code>
+ordena o que sobrou. Se você filtrar por uma coluna da tabela da direita num <code>left join</code>, cuidado:
+o filtro no <code>where</code> transforma o <code>left</code> em <code>inner</code> sem avisar. É o assunto de
+uma aula inteira mais adiante, e a regra provisória é: filtro sobre o par vai no <code>on</code>; filtro sobre
+o resultado vai no <code>where</code>.</p>
+
+<p>Também vale saber que o join pode ser escrito com <code>where</code> em vez de <code>on</code> — a forma
+antiga, <code>from a, b where a.id = b.a_id</code>. O banco entende igual, e você vai encontrar isso em
+código de vinte anos atrás. Não use: separar a condição de junção do filtro é o que permite ler a consulta
+sem decifrar qual <code>where</code> faz o quê — e é o que permite trocar <code>inner</code> por
+<code>left</code> sem reescrever tudo.</p>
+
+<h2>7. Quando o join dá errado</h2>
+
+<p>Cinco erros concentram quase todo o sofrimento. O primeiro é esquecer o <code>on</code>: sem condição, o
+banco faz o produto cartesiano — 4 pedidos vezes 3 clientes dão 12 linhas, e o relatório multiplica. O
+segundo é escrever o <code>on</code> com a coluna errada: <code>on p.id = i.pedido_id</code> em vez de
+<code>on p.id = i.produto_id</code> casa coisas que não têm nada a ver e devolve linhas plausíveis, o que é
+pior do que um erro.</p>
+
+<p>O terceiro é a coluna ambígua, que você já viu: dois <code>id</code> na mesma consulta sem qualificação. O
+quarto é contar linhas depois do join sem pensar: um pedido com três itens aparece três vezes, e
+<code>count(*)</code> conta as três. O quinto é comparar tipos incompatíveis — <code>joins</code> entre
+<code>text</code> e <code>integer</code> funcionam só se o texto for numérico, e a mensagem é
+<code>operator does not exist: text = integer</code>, que assusta e tem conserto simples.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O join errado e o sintoma que ele produz</caption>
+<thead><tr><th>O que você escreveu</th><th>O que acontece</th><th>Como perceber</th></tr></thead>
+<tbody>
+<tr><td>sem <code>on</code></td><td>produto cartesiano: 4 × 3 = 12 linhas</td><td>o número de linhas é o produto dos dois lados</td></tr>
+<tr><td><code>on</code> com coluna trocada</td><td>linhas que casam por acidente</td><td>a contagem não bate com a tabela de origem</td></tr>
+<tr><td><code>id</code> sem apelido</td><td><code>column reference "id" is ambiguous</code></td><td>o erro aparece antes de qualquer linha</td></tr>
+<tr><td><code>count(*)</code> sobre join</td><td>conta itens, não pedidos</td><td>o total é maior que o número de pedidos</td></tr>
+<tr><td>tipos diferentes</td><td><code>operator does not exist</code></td><td>a mensagem cita os dois tipos</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Existe um sexto, mais sutil: juntar duas tabelas por uma coluna que não é chave e descobrir que o resultado
+tem mais linhas que as duas somadas. Isso acontece quando o valor se repete — por exemplo, juntar por
+<code>cidade</code> em vez de <code>id</code>. A consulta “funciona”, o número está errado e ninguém percebe
+até o relatório chegar na diretoria. A defesa é sempre a mesma: antes de confiar, conte as linhas dos dois
+lados e compare com o resultado.</p>
+
+<h2>8. O join por dentro, em uma frase</h2>
+
+<p>Para cada linha da tabela da esquerda, o banco procura as linhas da direita que satisfazem a condição. Se
+achar uma, sai uma linha combinada; se achar três, saem três; se não achar nenhuma, o <code>inner</code>
+descarta a linha da esquerda. É por isso que o resultado pode ter mais linhas que qualquer um dos lados: um
+pedido com três itens vira três linhas no join com <code>itens_pedido</code>.</p>
+
+<p>O banco não faz isso do jeito ingênuo quando as tabelas são grandes: ele escolhe entre percorrer a tabela
+menor e buscar na maior (nested loop, com índice), montar uma tabela de hash pela chave ou ordenar os dois
+lados e intercalar (merge join). A escolha aparece no <code>explain</code> e depende de estatísticas, índices e
+tamanho. Para quatro linhas, qualquer plano é instantâneo; para quatro milhões, a diferença é de minutos.</p>
+
+<pre class="term">loja=# \timing
+Timing is on.
+loja=# select count(*) from pedidos
+loja-#   join clientes c on c.id = cliente_id;
+ count
+-------
+     4
+(1 row)
+
+Time: 0.208 ms</pre>
+
+<p>O <code>\timing</code> é do <code>psql</code>, não do SQL: ele mede o tempo de cada comando e mostra no
+fim. Com quatro linhas, o número não diz nada sobre produção — serve para criar o hábito de medir antes de
+acusar o banco de lentidão.</p>
+
+<p>Duas consequências práticas. A primeira: coluna usada em <code>on</code> merece índice — e as chaves
+estrangeiras já vêm com um, criado pelo próprio banco. A segunda: filtre antes de juntar quando puder; um
+<code>where</code> que reduz a tabela da esquerda para dez linhas faz o join trabalhar dez vezes, não um
+milhão. O planejador costuma fazer isso sozinho, mas ver a consulta com o filtro explícito ajuda quem lê — e
+às vezes ajuda o plano também.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que perdeu o cliente novo</p>
+<p>A Ana cadastrou a Dora e estranhou: ela não aparecia no relatório de clientes com pedidos. A consulta era
+um <code>inner join</code> entre clientes e pedidos — e a Dora, sem pedido, não tem par. O relatório estava
+certo para a pergunta “quem comprou” e errado para a pergunta “quem é cliente”. A troca para
+<code>left join</code> resolve, e é a aula seguinte.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A soma que dobrou</p>
+<p>Um relatório de vendas por categoria juntava <code>pedidos</code> com <code>itens_pedido</code> e somava
+<code>total</code>. Como cada pedido com três itens aparecia três vezes, o total saiu o triplo. O conserto não
+foi no join, foi na conta: somar <code>i.quantidade * i.preco_unitario</code>, que é o valor do item, ou somar
+o total do pedido numa consulta sem o join dos itens.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O join que “não trazia nada”</p>
+<p>Alguém juntou <code>pedidos</code> com <code>clientes</code> por <code>on p.id = c.id</code> — trocou as
+colunas. Como os dois lados têm ids 1, 2 e 3, a consulta devolveu linhas plausíveis, com o nome errado em cada
+pedido. O erro só apareceu quando a Bia reclamou de um pedido que não era dela. A defesa é ler o
+<code>on</code> em voz alta: “o id do cliente é o cliente_id do pedido”.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>on</code> faz?</p>
+<label><input type="radio" name="q1"> escolhe quais colunas aparecem no resultado</label>
+<label><input type="radio" name="q1"> diz qual coluna de um lado casa com qual coluna do outro</label>
+<label><input type="radio" name="q1"> ordena as linhas do resultado</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Um produto sem nenhuma venda aparece num
+<code>inner join</code> entre <code>produtos</code> e <code>itens_pedido</code>?</p>
+<label><input type="radio" name="q2"> sim, com os campos vazios</label>
+<label><input type="radio" name="q2"> sim, com quantidade zero</label>
+<label><input type="radio" name="q2"> não: sem par do outro lado, a linha não entra</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>select nome, id from clientes join pedidos on
+…</code> dá erro?</p>
+<label><input type="radio" name="q3"> porque as duas tabelas têm uma coluna <code>id</code> e o banco não sabe
+qual você quer</label>
+<label><input type="radio" name="q3"> porque <code>nome</code> não existe em clientes</label>
+<label><input type="radio" name="q3"> porque o <code>join</code> exige <code>order by</code></label>
+</div>
+
+<div class="exercise">
+<h2>Exercício: o nome do cliente no pedido</h2>
+<p>Complete a condição do join que mostra cada pedido com o nome do cliente, usando apelidos de tabela:</p>
+<div class="ex-code">select p.id, c.nome, p.total
+from pedidos p
+join clientes c on c.id = p.<input data-answer="cliente_id"> 
+order by p.id;</div>
+<p class="ex-dica">Dica: o número que liga os dois lados é a chave estrangeira guardada na tabela de pedidos —
+aquela que aponta para <code>clientes.id</code>. Se você escrever <code>c.cliente_id</code>, a coluna não
+existe do lado do cliente e o banco reclama.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Join é busca de ficha por número, repetida para cada linha. Você escreve <code>from</code> com uma tabela,
+<code>join</code> com a outra e <code>on</code> com a condição que liga as duas — quase sempre a chave
+estrangeira apontando para o <code>id</code>. Apelidos curtos (<code>p</code>, <code>c</code>) evitam o erro
+de coluna ambígua e deixam a consulta legível.</p>
+
+<p>O <code>join</code> sozinho é um <code>inner join</code>: só entra quem tem par dos dois lados. Produto sem
+venda, cliente sem pedido e pedido sem item ficam de fora — e isso é certo quando a pergunta é “o que
+aconteceu” e errado quando a pergunta é “o que existe”. Quem resolve o segundo caso é o <code>left join</code>
+da próxima aula.</p>
+
+<p>Quatro hábitos fecham o assunto: qualifique as colunas, liste as colunas em vez de usar <code>*</code>,
+ordene o resultado e confira a contagem contra as tabelas de origem. E lembre que join multiplica linhas: se
+um lado tem três itens para o mesmo pedido, o resultado tem três linhas, e um <code>count(*)</code> distraído
+vai contar três pedidos onde existe um.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

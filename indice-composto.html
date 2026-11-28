@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Índice composto | Guia PostgreSQL</title>
+<meta name="description" content="Índice composto no PostgreSQL: a ordem das colunas, a regra do prefixo à esquerda, igualdade antes de faixa e o Index Only Scan que nem visita a tabela.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Índice composto</span></h1>
+<p class="intro">A consulta que mais roda no site da padaria tem duas condições: os pedidos de uma
+cliente e, dentro deles, os que são a partir de uma data. Dois índices de uma coluna cada não dão conta
+do recado sozinhos; um índice só, com as duas colunas na ordem certa, dá. Nesta aula a Ana aprende o
+que é um índice composto, por que a ordem das colunas decide se ele vai ser usado, o que é a “regra do
+prefixo à esquerda” e como uma consulta pode ser resolvida sem tocar na tabela.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Como criar um índice com mais de uma coluna.</li>
+  <li>Por que a ordem das colunas muda tudo — e a regra do prefixo à esquerda.</li>
+  <li>Por que igualdade vem antes de faixa.</li>
+  <li>O que é <code>Index Only Scan</code> e o que o <code>vacuum</code> tem a ver com ele.</li>
+  <li>Como decidir quantas colunas colocar, e quando usar <code>include</code>.</li>
+  <li>Quando um índice composto substitui dois índices simples.</li>
+  <li>Os erros mais comuns ao criar o primeiro índice composto.</li>
+</ul>
+</div>
+
+<h2>1. A cena: duas condições na mesma consulta</h2>
+
+<p>O atendimento da padaria usa uma tela que abre o histórico de uma cliente. A consulta pede os
+pedidos dela a partir de março:</p>
+
+<pre class="file" data-file="historico.sql">select * from pedidos_hist
+where cliente_id = 42
+  and feito_em &gt;= '2026-03-01';</pre>
+
+<p>Com um índice só em <code>cliente_id</code>, o banco acha os pedidos da cliente 42 e depois testa a
+data linha por linha. Com um índice só em <code>feito_em</code>, ele acha tudo o que é de março em
+diante e testa de quem é cada pedido. Nos dois casos, uma das condições vira filtro: só é aplicada
+depois que a linha foi lida. A consulta funciona, devolve o resultado certo, mas continua lendo mais do
+que precisava.</p>
+
+<p>Aí entra o índice composto: um único índice sobre as duas colunas, na ordem em que elas aparecem na
+pergunta. Com ele, o banco desce a árvore até a cliente 42 e já caminha pela faixa de datas dentro
+dela. As duas condições viram ponto de partida, e nenhuma precisa ser testada linha por linha.</p>
+
+<h2>2. Um índice, duas colunas</h2>
+
+<p>A sintaxe é a mesma de sempre, com uma vírgula a mais:</p>
+
+<pre class="file" data-file="indice-composto.sql">create index ph_cliente_data on pedidos_hist (cliente_id, feito_em);</pre>
+
+<p>A ordem entre parênteses não é decorativa: é a ordem de ordenação do índice. Ele guarda as entradas
+ordenadas primeiro por <code>cliente_id</code> e, dentro de cada cliente, por <code>feito_em</code>. A
+comparação é a da lista telefônica, que ordena por sobrenome e, entre os sobrenomes iguais, por nome:
+“Silva, Ana” vem antes de “Silva, Bruno”.</p>
+
+<p>Daí saem duas consequências práticas. A primeira: o índice serve para procurar pelo primeiro campo
+sozinho, e serve para procurar pelos dois. A segunda: ele não serve para procurar só pelo segundo
+campo, porque as datas estão espalhadas por todos os clientes — para achar “tudo o que é de março”, o
+banco teria que percorrer o índice inteiro, e percorrer o índice inteiro custa mais que ler a tabela.
+Essa é a regra do prefixo à esquerda, e ela merece uma seção só para ela.</p>
+
+<dl class="anatomy">
+<dt>índice composto</dt>
+<dd>Índice sobre duas ou mais colunas, guardadas na ordem em que foram declaradas.</dd>
+<dt>prefixo à esquerda</dt>
+<dd>As primeiras colunas do índice, na ordem. Uma consulta só aproveita o índice se usar esse começo
+— ou todo ele.</dd>
+<dt>index only scan</dt>
+<dd>Plano em que a consulta é resolvida só com o índice, sem visitar a tabela.</dd>
+<dt>include</dt>
+<dd>Colunas extras guardadas nas folhas do índice para permitir index only scan, sem participar da
+ordenação.</dd>
+<dt>vacuum</dt>
+<dd>Limpeza que marca páginas como visíveis para todos. Sem ela, o index only scan perde parte da
+vantagem.</dd>
+</dl>
+
+<h2>3. A regra do prefixo à esquerda</h2>
+
+<p>Um índice em <code>(cliente_id, feito_em)</code> atende três perguntas: “os pedidos da cliente 42”,
+“os pedidos da cliente 42 desde março” e “os pedidos da cliente 42, em ordem de data”. Não atende “os
+pedidos de março em diante, de qualquer cliente”. A tabela abaixo resume; o teste vem na caixa
+seguinte.</p>
+
+<div class="trypg" data-goal="texto:Index Cond: (cliente_id = 42)">
+  <p class="try-task">A caixa criou o índice na ordem invertida, <code>(feito_em, cliente_id)</code>,
+  e a busca pela cliente não o aproveita. Recrie o índice como <code>(cliente_id, feito_em)</code> e
+  veja a condição de índice aparecer no plano.</p>
+<pre class="sql">create table pedidos_hist (id serial primary key, cliente_id int, feito_em date, total numeric(10,2));
+insert into pedidos_hist (cliente_id, feito_em, total)
+select (g % 200) + 1, date '2026-01-01' + (g % 90), round((g % 50)::numeric + 0.90, 2)
+from generate_series(1, 2000) g;
+analyze pedidos_hist;
+
+create index ph_data_cliente on pedidos_hist (feito_em, cliente_id);
+analyze pedidos_hist;
+
+explain select * from pedidos_hist where cliente_id = 42;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2000
+ANALYZE
+CREATE INDEX
+ANALYZE
+QUERY PLAN
+-------------------------------------------------------------
+Seq Scan on pedidos_hist  (cost=0.00..38.00 rows=10 width=18)
+  Filter: (cliente_id = 42)
+(2 rows)
+</pre>
+<pre class="solucao">create table pedidos_hist (id serial primary key, cliente_id int, feito_em date, total numeric(10,2));
+insert into pedidos_hist (cliente_id, feito_em, total)
+select (g % 200) + 1, date '2026-01-01' + (g % 90), round((g % 50)::numeric + 0.90, 2)
+from generate_series(1, 2000) g;
+analyze pedidos_hist;
+
+create index ph_cliente_data on pedidos_hist (cliente_id, feito_em);
+analyze pedidos_hist;
+
+explain select * from pedidos_hist where cliente_id = 42;</pre>
+</div>
+
+<p>O que mudou não foi a quantidade de dados, foi a posição da coluna. No índice invertido, a data vem
+primeiro, e o planejador não tem como pular para “cliente 42” sem varrer todas as datas. No índice
+certo, <code>cliente_id</code> é o primeiro nível da árvore, e a busca desce direto até ele. É o
+mesmo esforço de criação, o mesmo tipo de estrutura, o mesmo comando — só a ordem dos campos muda o
+resultado.</p>
+
+<p>Para conferir um índice já criado, o <code>\d</code> é o caminho curto:</p>
+
+<pre class="term">loja=# \d pedidos_hist
+                  Table "public.pedidos_hist"
+Column     | Type    | Nullable | Default
+-----------+---------+----------+-----------------------------------------
+id         | integer | NO       | nextval('pedidos_hist_id_seq'::regclass)
+cliente_id | integer | YES      |
+feito_em   | date    | YES      |
+total      | numeric | YES      |
+(4 rows)
+Indexes:
+    "pedidos_hist_pkey"
+    "ph_cliente_data"
+Constraints:
+    pedidos_hist_pkey PRIMARY KEY (id)</pre>
+
+<p>Repare no que o <code>\d</code> <em>não</em> mostra: sobre quais colunas o
+<code>ph_cliente_data</code> foi criado. Para ver a ordem, o catálogo <code>pg_indexes</code> é o
+lugar — a coluna <code>indexdef</code> guarda o comando de criação, como
+<code>CREATE INDEX ph_cliente_data ON public.pedidos_hist USING btree (cliente_id, feito_em)</code>.
+Essa é a fonte da verdade quando a dúvida é “qual coluna vem primeiro?”.</p>
+
+
+<h2>4. Igualdade primeiro, faixa depois</h2>
+
+<p>Quando a consulta tem uma igualdade e uma faixa, a regra prática é colocar a igualdade na frente.
+O motivo é o mesmo da lista telefônica: você só consegue ler um trecho contínuo de datas se já estiver
+dentro de um cliente. Com <code>(cliente_id, feito_em)</code>, o banco fixa o cliente (igualdade) e
+caminha pela faixa de datas. Se a ordem fosse <code>(feito_em, cliente_id)</code>, a faixa de datas
+seria de todos os clientes, e o cliente viraria filtro.</p>
+
+<div class="trypg" data-goal="existe:indice:ph_cliente_data;;texto:Bitmap Index Scan">
+  <p class="try-task">O histórico da cliente 42 desde março varre duas mil linhas. Crie o índice
+  composto com o cliente primeiro, recalcule as estatísticas e confira o plano.</p>
+<pre class="sql">create table pedidos_hist (id serial primary key, cliente_id int, feito_em date, total numeric(10,2));
+insert into pedidos_hist (cliente_id, feito_em, total)
+select (g % 200) + 1, date '2026-01-01' + (g % 90), round((g % 50)::numeric + 0.90, 2)
+from generate_series(1, 2000) g;
+analyze pedidos_hist;
+
+explain select * from pedidos_hist
+where cliente_id = 42 and feito_em &gt;= '2026-03-01';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2000
+ANALYZE
+QUERY PLAN
+------------------------------------------------------------------
+Seq Scan on pedidos_hist  (cost=0.00..43.00 rows=3 width=18)
+  Filter: ((feito_em &gt;= '2026-03-01'::date) AND (cliente_id = 42))
+(2 rows)
+</pre>
+<pre class="solucao">create table pedidos_hist (id serial primary key, cliente_id int, feito_em date, total numeric(10,2));
+insert into pedidos_hist (cliente_id, feito_em, total)
+select (g % 200) + 1, date '2026-01-01' + (g % 90), round((g % 50)::numeric + 0.90, 2)
+from generate_series(1, 2000) g;
+analyze pedidos_hist;
+
+create index ph_cliente_data on pedidos_hist (cliente_id, feito_em);
+analyze pedidos_hist;
+
+explain select * from pedidos_hist
+where cliente_id = 42 and feito_em &gt;= '2026-03-01';</pre>
+</div>
+
+<p>No terminal, a mesma consulta mostra as duas condições no mesmo nó:</p>
+
+<pre class="term">loja=# explain select * from pedidos_hist
+loja-# where cliente_id = 42 and feito_em &gt;= '2026-03-01';
+                                     QUERY PLAN
+----------------------------------------------------------------------------------
+ Bitmap Heap Scan on pedidos_hist  (cost=4.31..12.03 rows=3 width=18)
+   Recheck Cond: ((cliente_id = 42) AND (feito_em &gt;= '2026-03-01'::date))
+   -&gt;  Bitmap Index Scan on ph_cliente_data  (cost=0.00..4.31 rows=3 width=0)
+         Index Cond: ((cliente_id = 42) AND (feito_em &gt;= '2026-03-01'::date))
+(4 rows)</pre>
+
+
+
+<p>Repare nas duas linhas de condição: uma para o cliente e uma para a data, no mesmo índice. É a
+diferença entre “achei as linhas pelo índice” e “li as linhas e depois testei”. Vale notar também que
+o plano escolhido foi <code>Bitmap Index Scan</code> mais <code>Bitmap Heap Scan</code>, e não
+<code>Index Scan</code>: para essa quantidade de linhas, ler as páginas em ordem física sai mais
+barato. Quem decide é o custo, como sempre.</p>
+
+<h2>5. O plano que não toca na tabela</h2>
+
+<p>Se o índice já tem as colunas que a consulta pede, o banco não precisa visitar a tabela para buscar
+o resto. Ele responde só com o índice. É o <code>Index Only Scan</code>, e ele costuma ser o plano mais
+barato que existe para leituras — desde que a tabela esteja “limpa” do ponto de vista do
+<code>vacuum</code>.</p>
+
+<div class="trypg" data-goal="texto:Index Only Scan">
+  <p class="try-task">A tela pede as datas de uma cliente e o plano ainda busca as linhas na tabela.
+  Peça apenas as colunas que estão no índice — <code>cliente_id</code> e <code>feito_em</code>, com
+  <code>order by feito_em</code> — e passe um <code>vacuum</code> antes do <code>explain</code>.</p>
+<pre class="sql">create table pedidos_hist (id serial primary key, cliente_id int, feito_em date, total numeric(10,2));
+insert into pedidos_hist (cliente_id, feito_em, total)
+select (g % 200) + 1, date '2026-01-01' + (g % 90), round((g % 50)::numeric + 0.90, 2)
+from generate_series(1, 2000) g;
+analyze pedidos_hist;
+create index ph_cliente_data on pedidos_hist (cliente_id, feito_em);
+analyze pedidos_hist;
+
+explain select * from pedidos_hist
+where cliente_id = 42 order by feito_em limit 5;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2000
+ANALYZE
+CREATE INDEX
+ANALYZE
+QUERY PLAN
+-----------------------------------------------------------------------------------------
+Limit  (cost=17.82..17.83 rows=5 width=18)
+  -&gt;  Sort  (cost=17.82..17.84 rows=10 width=18)
+        Sort Key: feito_em
+        -&gt;  Bitmap Heap Scan on pedidos_hist  (cost=4.36..17.65 rows=10 width=18)
+              Recheck Cond: (cliente_id = 42)
+              -&gt;  Bitmap Index Scan on ph_cliente_data  (cost=0.00..4.35 rows=10 width=0)
+                    Index Cond: (cliente_id = 42)
+(7 rows)
+</pre>
+<pre class="solucao">create table pedidos_hist (id serial primary key, cliente_id int, feito_em date, total numeric(10,2));
+insert into pedidos_hist (cliente_id, feito_em, total)
+select (g % 200) + 1, date '2026-01-01' + (g % 90), round((g % 50)::numeric + 0.90, 2)
+from generate_series(1, 2000) g;
+analyze pedidos_hist;
+create index ph_cliente_data on pedidos_hist (cliente_id, feito_em);
+analyze pedidos_hist;
+vacuum pedidos_hist;
+
+explain select cliente_id, feito_em from pedidos_hist
+where cliente_id = 42 order by feito_em limit 5;</pre>
+</div>
+
+<p>Três coisas mudaram de uma vez, e vale separar cada uma. Primeiro, o <code>select *</code> virou
+<code>select cliente_id, feito_em</code>: sem <code>total</code> e sem <code>id</code>, todas as
+colunas pedidas existem no índice. Segundo, o <code>order by feito_em</code> passou a ser atendido
+pela própria ordem do índice, sem <code>Sort</code>. Terceiro, o <code>vacuum</code> marcou as páginas
+como visíveis para todos — é essa marcação que o banco consulta para saber que pode responder sem ir
+à tabela.</p>
+
+<p>Na prática, isso quer dizer que <code>select *</code> é o inimigo do <code>Index Only Scan</code>.
+Quando você escreve <code>*</code>, pede todas as colunas, e aí o índice quase nunca cobre tudo. Pedir
+só o que a tela vai mostrar é bom para o banco e para a rede.</p>
+
+<h2>6. Quantas colunas colocar?</h2>
+
+<p>Um índice composto não é “quanto mais colunas, melhor”. Cada coluna ocupa espaço nas folhas e
+precisa ser atualizada a cada gravação. O critério é o uso: a primeira coluna deve ser a que aparece em
+igualdade nas consultas frequentes; a segunda, a que serve de faixa ou de ordenação dentro dela. Da
+terceira em diante, só se a consulta realmente filtrar por ela.</p>
+
+<p>Existe também um recurso que evita inflar a chave: o <code>include</code>. Ele guarda colunas nas
+folhas do índice sem colocá-las na ordenação — bom para cobrir uma consulta que precisa de uma coluna a
+mais no <code>select</code>.</p>
+
+<pre class="file" data-file="com-include.sql">create index ph_cliente_data on pedidos_hist (cliente_id, feito_em) include (total);</pre>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O índice <code>(cliente_id, feito_em)</code> diante de cada consulta</caption>
+<thead><tr><th>Condição</th><th>Usa?</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td><code>where cliente_id = 42</code></td><td>sim</td><td>usa o primeiro campo, o prefixo do índice</td></tr>
+<tr><td><code>where cliente_id = 42 and feito_em &gt;= '2026-03-01'</code></td><td>sim</td><td>igualdade no primeiro, faixa no segundo</td></tr>
+<tr><td><code>where cliente_id = 42 order by feito_em</code></td><td>sim</td><td>a ordem do índice já é essa</td></tr>
+<tr><td><code>where feito_em = '2026-03-01'</code></td><td>não</td><td>só o segundo campo: não é prefixo</td></tr>
+<tr><td><code>where feito_em &gt;= '2026-03-01'</code></td><td>não</td><td>a faixa está espalhada por todos os clientes</td></tr>
+<tr><td><code>where total &gt; 30</code></td><td>não</td><td>a coluna nem está na chave do índice</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>7. Dois índices simples ou um composto?</h2>
+
+<p>É a pergunta que fecha a conta. Dois índices, um em <code>cliente_id</code> e outro em
+<code>feito_em</code>, ocupam mais espaço e custam mais na escrita do que um composto só. Em troca,
+cada um serve consultas diferentes: o de <code>cliente_id</code> atende “pedidos da cliente 42”, e o
+de <code>feito_em</code> atende “pedidos de março”.</p>
+
+<p>Um composto em <code>(cliente_id, feito_em)</code> também atende “pedidos da cliente 42” — porque
+essa consulta usa o prefixo do índice. Ou seja, ele substitui o índice de <code>cliente_id</code> sem
+perda. Já o índice de <code>feito_em</code> continua necessário se houver relatórios por data de todos
+os clientes. A conta é: quantas consultas cada índice atende, e quantas linhas por segundo a tabela
+recebe.</p>
+
+<p>O PostgreSQL também consegue combinar dois índices simples numa mesma consulta, com o nó
+<code>BitmapAnd</code>: pega as posições de um, as do outro, e cruza. Funciona, mas não é de graça —
+cada índice é lido separadamente e as listas de posições são cruzadas em memória. Para uma consulta
+frequente com duas condições fixas, o composto costuma ser o melhor negócio.</p>
+
+<p>Há um caso em que o composto não resolve nada: quando a consulta filtra por uma coluna e ordena
+por outra que não está no índice. O banco até usa o índice para achar as linhas, mas precisa ordenar
+o resultado depois, e aí aparece o <code>Sort</code> no plano. Se a ordenação é parte da consulta
+frequente, a coluna de ordenação tem que entrar no índice, na posição certa — é o mesmo raciocínio da
+seção anterior.</p>
+
+<p>Uma dica de leitura de plano: quando o nó <code>Bitmap Index Scan</code> traz duas linhas de
+<code>Index Cond</code>, as duas condições foram resolvidas pelo índice. Quando uma delas aparece
+embaixo como <code>Filter</code>, ela foi testada linha por linha — e é sinal de que o índice não
+cobre a consulta inteira. Essa diferença, sozinha, explica boa parte dos “criei o índice e não
+adiantou”.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O histórico que trocou de índice</p>
+<p>A tela de histórico filtrava por cliente e ordenava por data. Havia um índice em
+<code>feito_em</code> e outro em <code>cliente_id</code>, e o plano mostrava um <code>Sort</code> no
+meio. Trocados os dois por um composto em <code>(cliente_id, feito_em)</code>, o <code>Sort</code>
+sumiu: a ordem já vinha da árvore. Um índice a menos, uma consulta mais rápida e uma importação mais
+leve.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice na ordem errada</p>
+<p>Alguém criou <code>(feito_em, cliente_id)</code> “porque a data é mais importante”. A busca por
+cliente parou de usar índice, e o tempo dobrou. O problema não era o índice existir, era a coluna do
+começo. Recriado como <code>(cliente_id, feito_em)</code>, voltou ao plano bom — o mesmo comando, com
+as colunas em outra ordem.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que precisava de uma coluna a mais</p>
+<p>O relatório de datas por cliente usava <code>select *</code>. O plano ia e voltava da tabela para
+cada linha. Trocado o <code>*</code> pelas colunas da tela e acrescentado um <code>vacuum</code>, o
+plano virou <code>Index Only Scan</code>: a resposta saiu inteira do índice, sem visitar a tabela.
+Quando era necessária uma coluna extra, o caminho foi <code>include (total)</code>, em vez de inchar a
+chave.</p>
+</div>
+
+<h2>9. Erros comuns com índice composto</h2>
+
+<p>Quase todo tropeço com índice composto cai em um dos casos abaixo. Vale reconhecer o sintoma antes
+de criar mais um índice.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Sintoma, causa e conserto</caption>
+<thead><tr><th>Sintoma</th><th>Causa provável</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td>o plano continua em <code>Seq Scan</code></td><td>a consulta só usa a segunda coluna do índice</td><td>trocar a ordem das colunas ou criar outro índice</td></tr>
+<tr><td>aparece <code>Sort</code> no plano</td><td>o <code>order by</code> não segue a ordem do índice</td><td>alinhar a ordem do <code>order by</code> com a do índice</td></tr>
+<tr><td>o plano busca a tabela linha a linha</td><td>o <code>select</code> pede colunas fora do índice</td><td>pedir só as colunas da tela ou usar <code>include</code></td></tr>
+<tr><td>a importação ficou mais lenta</td><td>índice demais para manter a cada linha</td><td>apagar os que nenhuma consulta usa</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O índice <code>(cliente_id, feito_em)</code> atende qual consulta?</p>
+<label><input type="radio" name="q1"> <code>where feito_em = '2026-03-01'</code>, de qualquer cliente</label>
+<label><input type="radio" name="q1"> <code>where cliente_id = 42 and feito_em &gt;= '2026-03-01'</code></label>
+<label><input type="radio" name="q1"> <code>where total &gt; 30</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que a igualdade costuma vir antes da faixa?</p>
+<label><input type="radio" name="q2"> porque colunas de texto sempre vêm primeiro</label>
+<label><input type="radio" name="q2"> porque o banco ordena as colunas sozinho ao criar o índice</label>
+<label><input type="radio" name="q2"> porque a faixa só pode ser lida em sequência dentro de um valor fixo da primeira coluna</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que faz o plano aparecer como <code>Index Only Scan</code>?</p>
+<label><input type="radio" name="q3"> a consulta pedir apenas colunas que estão no índice, com as páginas visíveis para o <code>vacuum</code></label>
+<label><input type="radio" name="q3"> o índice ser criado com <code>only</code> no nome</label>
+<label><input type="radio" name="q3"> a tabela ter menos de mil linhas</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">create index ph_cliente_data on pedidos_hist (cliente_id, <input data-answer="feito_em">);</div>
+<p class="ex-dica">Dica: é a segunda coluna do índice, a que guarda a data do pedido e permite ler a
+faixa dentro de um cliente.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Índice composto é um índice sobre várias colunas, guardadas na ordem declarada. A regra do prefixo à
+esquerda diz o que ele atende: as primeiras colunas, ou o conjunto todo — nunca só a segunda. Por isso
+a ordem importa tanto: igualdade primeiro, faixa e ordenação depois. Um índice
+<code>(cliente_id, feito_em)</code> substitui um índice só de <code>cliente_id</code> e ainda atende
+consulta por cliente e data, sem filtro linha a linha.</p>
+
+<p>Quando a consulta pede apenas colunas do índice, o plano vira <code>Index Only Scan</code> — sem
+visitar a tabela, desde que o <code>vacuum</code> tenha marcado as páginas. <code>select *</code> é o
+que mais atrapalha esse plano; <code>include</code> é o recurso para cobrir uma coluna a mais sem
+inchar a chave. E a conta final é sempre a mesma: menos índices, com as colunas na ordem certa, custam
+menos espaço e menos escrita. A próxima aula mostra como indexar só uma parte da tabela — e economizar
+ainda mais.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

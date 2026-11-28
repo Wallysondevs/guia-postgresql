@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arrays | Guia PostgreSQL</title>
+<meta name="description" content="Arrays no PostgreSQL: como declarar uma coluna text[], gravar, consultar com any e all, transformar em linhas com unnest e indexar com GIN.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Arrays</span></h1>
+<p class="intro">A Ana quer marcar cada receita com etiquetas: doce, salgado, sem glúten, vegano. Criar
+quatro colunas do tipo “sim ou não” resolve hoje e trava amanhã, quando aparecer a quinta etiqueta.
+Existe um jeito de guardar a lista inteira numa coluna só, ordenada e consultável: o array. Nesta aula
+você declara, grava, pergunta e indexa listas dentro do PostgreSQL.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Como declarar uma coluna <code>text[]</code> e gravar valores nela.</li>
+  <li>Por que o array começa no índice 1, não no zero.</li>
+  <li>Como perguntar “tem este elemento?” com <code>any</code> e <code>@&gt;</code>.</li>
+  <li>Como transformar uma lista em várias linhas com <code>unnest</code>.</li>
+  <li>Como criar um índice GIN e ver o plano parar de varrer a tabela.</li>
+  <li>Quando o array atrapalha e a tabela de ligação é a resposta certa.</li>
+</ul>
+</div>
+
+<h2>1. A cena: as etiquetas da vitrine</h2>
+
+<p>Na vitrine da padaria, cada receita tem uma plaquinha com etiquetas. O pão de queijo é “assado” e
+“sem glúten”; o bolo de fubá é “doce” e “assado”; o suco de laranja é só “bebida”. A quantidade de
+etiquetas muda de receita para receita, e aparece uma nova a cada mês.</p>
+
+<p>Se cada etiqueta virar uma coluna, a tabela de receitas ganha <code>doce</code>,
+<code>salgado</code>, <code>assado</code>, <code>vegano</code>, <code>sem_gluten</code> e por aí vai —
+quase todas vazias, e cada etiqueta nova exige mudar a tabela e o sistema. Se as etiquetas virarem uma
+lista guardada numa coluna só, a tabela não muda nunca mais.</p>
+
+<p>É exatamente para isso que serve o tipo array: uma coluna que guarda vários valores do mesmo tipo, em
+ordem, com tamanho variável. A coluna <code>tags text[]</code> guarda de zero a muitos textos, e o banco
+sabe contar, comparar e procurar dentro dela.</p>
+
+<h2>2. O que é um array (e o que ele não é)</h2>
+
+<p>Array é uma lista de valores do <strong>mesmo tipo</strong>, guardada numa coluna só. Não dá para
+misturar texto com número na mesma lista sem converter; o tipo do array é o tipo dos elementos mais os
+colchetes: <code>text[]</code>, <code>int[]</code>, <code>numeric[]</code>.</p>
+
+<p>Na escrita, o array é um texto entre chaves, com os itens separados por vírgula:
+<code>'{doce,assado}'</code>. Na leitura, o banco mostra a mesma forma: <code>{doce,assado}</code>. Essa
+é a primeira coisa que confunde quem vem de outras linguagens — não há aspas em volta dos itens, e a
+lista inteira é uma string quando você escreve à mão.</p>
+
+<p>Array também aceita <code>NULL</code> no meio: <code>'{doce,NULL}'</code> é uma lista de dois
+elementos, um deles nulo. Isso complica a vida e quase nunca vale a pena — se a lista precisa marcar
+ausência, prefira simplesmente não incluir o elemento. E matriz (duas dimensões) existe no tipo, mas é
+raro ter uso real: quando a estrutura é uma tabela de verdade, faça uma tabela de verdade.</p>
+
+<p>Ordem existe, mas não é garantia de nada. <code>'{doce,assado}'</code> e
+<code>'{assado,doce}'</code> são arrays diferentes para efeito de comparação de igualdade, ainda que
+contenham as mesmas etiquetas. Por isso, quando a pergunta é “tem esta etiqueta?”, use os operadores de
+contenção da seção 4, e não a igualdade.</p>
+
+<h2>3. Declarar e gravar</h2>
+
+<p>A declaração é a mesma de qualquer coluna, com colchetes depois do tipo. Vale dizer quantas dimensões
+o array tem: <code>text[]</code> é uma lista; <code>text[][]</code> seria uma matriz, que raramente vale
+a pena. E o <code>NOT NULL</code> continua valendo para a coluna — lista vazia
+(<code>'{}'</code>) não é a mesma coisa que <code>NULL</code>.</p>
+
+<div class="trypg" data-goal="conta:select * from receitas=3;;texto:bolo de fuba">
+  <p class="try-task">A tabela tem uma receita só. Grave mais duas — <code>bolo de fuba</code> com
+  <code>{doce,assado}</code> e <code>suco de laranja</code> com <code>{bebida}</code> — e mostre apenas
+  as receitas que têm a etiqueta <code>doce</code>, usando <code>any</code>.</p>
+<pre class="sql">create table receitas (
+  nome text primary key,
+  tags text[] not null
+);
+insert into receitas values
+  ('pao de queijo',
+   '{assado,doce}');
+select nome, tags from receitas;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+nome          | tags
+--------------+--------------
+pao de queijo | {assado,doce}
+(1 row)
+</pre>
+<pre class="solucao">create table receitas (
+  nome text primary key,
+  tags text[] not null
+);
+insert into receitas values
+  ('pao de queijo',
+   '{assado,doce}'),
+  ('bolo de fuba',
+   '{doce,assado}'),
+  ('suco de laranja',
+   '{bebida}');
+select nome, tags from receitas
+where 'doce' = any(tags)
+order by nome;</pre>
+</div>
+
+<p>Há duas formas de escrever o mesmo array. A literal, entre chaves, que você acabou de ver; e a do
+construtor <code>array[...]</code>, em que cada item é uma expressão separada por vírgula. O construtor é
+mais seguro quando o elemento pode conter vírgula ou aspas, porque o banco cuida da montagem:</p>
+
+<pre class="syntax">insert into receitas (nome, tags)
+values ('pao de queijo',
+        array['assado', 'doce']);</pre>
+
+<p>Com o construtor, <code>array['doce, amargo']</code> continua sendo um elemento só. Com a forma
+literal, uma vírgula dentro do texto exige aspas duplas em volta do item
+(<code>'{"doce, amargo",assado}'</code>) — e é aí que a maior parte dos erros de gravação de array
+acontece.</p>
+
+<p>O resultado traz duas linhas: <code>bolo de fuba</code> e <code>pao de queijo</code>. O suco não
+aparece porque <code>'doce' = any(tags)</code> pergunta “o texto <code>doce</code> é igual a algum
+elemento de <code>tags</code>?”. Note a ordem da frase: o valor solto vem primeiro, o array depois — é o
+contrário do que a intuição sugere, e é a fonte de metade dos erros de digitação desse operador.</p>
+
+<h2>4. Perguntar ao array</h2>
+
+<p>Existem duas famílias de pergunta. A primeira compara <em>um valor</em> com os elementos:
+<code>qualquer</code> é <code>any</code>, <code>todos</code> é <code>all</code>. A segunda compara
+<em>dois arrays</em>: contém, está contido, tem algo em comum.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os operadores de array que importam</caption>
+<thead><tr><th>Forma</th><th>Pergunta</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>= any(tags)</code></td><td>o valor é algum elemento?</td><td><code>'doce' = any(tags)</code></td></tr>
+<tr><td><code>= all(tags)</code></td><td>o valor é igual a todos?</td><td><code>'doce' = all(tags)</code></td></tr>
+<tr><td><code>@&gt;</code></td><td>o array contém estes elementos?</td><td><code>tags @&gt; array['doce']</code></td></tr>
+<tr><td><code>&lt;@</code></td><td>está contido neste outro?</td><td><code>tags &lt;@ array['doce','assado']</code></td></tr>
+<tr><td><code>&amp;&amp;</code></td><td>os dois têm algo em comum?</td><td><code>tags &amp;&amp; array['vegano']</code></td></tr>
+<tr><td><code>cardinality(tags)</code></td><td>quantos elementos?</td><td><code>cardinality(tags) = 2</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A diferença entre <code>= any</code> e <code>@&gt;</code> é sutil e vale a pena: <code>= any</code>
+compara um valor com cada elemento; <code>@&gt;</code> pergunta se o array da esquerda contém todos os
+elementos do array da direita. Para uma etiqueta só, os dois dão o mesmo resultado;
+<code>@&gt;</code> ganha quando a pergunta é “tem doce <em>e</em> assado?” —
+<code>tags @&gt; array['doce','assado']</code>.</p>
+
+<p>O <code>all</code> é o mais mal-entendido da lista. <code>'doce' = all(tags)</code> quer dizer que
+<strong>todos</strong> os elementos valem <code>doce</code> — ou seja, uma receita com as etiquetas
+<code>{doce,assado}</code> não passa, e uma com <code>{doce,doce}</code> passa. Quase nunca é o que se
+quer dizer.</p>
+
+<p>O <code>&amp;&amp;</code> merece um exemplo próprio, porque ele é o operador das buscas por
+“parecido”. A pergunta “quais receitas têm alguma etiqueta que o cliente evita?” vira
+<code>tags &amp;&amp; array['gluten','lactose']</code>: se houver pelo menos um elemento em comum, a linha
+entra no resultado. É o operador certo para filtro com lista de interesses, e é o que um índice GIN
+atende melhor — a seção 6 mostra o plano.</p>
+
+<p>E a escrita do array tem regras. Um texto solto não é um array de um elemento; o banco reclama na
+hora:</p>
+
+<pre class="term">loja=# select 'doce'::text[];
+ERROR:  malformed array literal: "doce"
+DETAIL:  Array value must start with "{"
+or dimension information.</pre>
+
+<p>“Literal de array malformado” e o detalhe explicando que o valor precisa começar com chave. Para um
+array de um elemento só, escreve-se <code>'{doce}'</code> — com chaves, mesmo que tenha um item apenas.
+É o erro mais comum de quem está começando, e ele aparece na hora de gravar, o que é uma sorte.</p>
+
+<h2>5. Posição, tamanho e unnest</h2>
+
+<p>Para ler um elemento, use colchetes com o índice — e aqui vem a diferença que pega todo mundo: o
+primeiro elemento é o <strong>índice 1</strong>, não zero. É herança do SQL, não descuido. Para o tamanho,
+há duas funções: <code>cardinality(tags)</code> conta os elementos totais, e
+<code>array_length(tags, 1)</code> conta o tamanho da primeira dimensão.</p>
+
+<pre class="term">loja=# select nome, tags[1] as primeiro,
+loja-#   cardinality(tags) as quantas
+loja-# from receitas order by nome;
+nome            | primeiro | quantas
+----------------+----------+--------
+bolo de fuba    | doce     |       2
+pao de queijo   | assado   |       2
+suco de laranja | bebida   |       1
+(3 rows)</pre>
+
+<p>Repare que <code>tags[1]</code> devolveu <code>doce</code> para o bolo, porque foi assim que gravamos,
+e <code>assado</code> para o pão de queijo. A posição é o que está guardado, não uma ordem alfabética: se
+a ordem importa para você, ordene na hora de gravar e documente isso, porque o banco não vai reordenar
+nada por conta própria.</p>
+
+<p>Índice que não existe devolve <code>NULL</code>, sem erro: <code>tags[9]</code> numa lista de dois é
+<code>NULL</code>. Isso é prático para evitar exceções e perigoso para esconder bug. Já para
+<strong>transformar a lista em linhas</strong> — uma linha por etiqueta — o caminho é
+<code>unnest</code>, que desmonta o array e devolve cada elemento como se fosse uma linha de tabela.</p>
+
+<div class="trypg" data-goal="texto:receitas">
+  <p class="try-task">A Ana quer saber quantas receitas têm cada etiqueta. Desmonte o array em linhas com
+  <code>unnest</code> e agrupe por etiqueta, mostrando a contagem numa coluna chamada
+  <code>receitas</code>.</p>
+<pre class="sql">create table receitas (
+  nome text primary key,
+  tags text[] not null
+);
+insert into receitas values
+  ('pao de queijo',
+   '{assado,doce}');
+select nome, tags from receitas
+order by nome;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+nome          | tags
+--------------+--------------
+pao de queijo | {assado,doce}
+(1 row)
+</pre>
+<pre class="solucao">create table receitas (
+  nome text primary key,
+  tags text[] not null
+);
+insert into receitas values
+  ('pao de queijo',
+   '{assado,doce}');
+select t.tag,
+       count(*) as receitas
+from receitas,
+     unnest(tags) as t(tag)
+group by t.tag
+order by t.tag;</pre>
+</div>
+
+<p>O caminho inverso do <code>unnest</code> é <code>array_agg</code>: ele junta as linhas de um grupo
+num array. É assim que se monta a lista de etiquetas de uma receita a partir de uma tabela de ligação:</p>
+
+<pre class="syntax">select r.nome,
+       array_agg(e.nome) as tags
+from receitas r
+join receita_etiqueta re
+  on re.receita_id = r.id
+join etiquetas e
+  on e.id = re.etiqueta_id
+group by r.nome;</pre>
+
+<p>Uma linha por receita, com a lista das etiquetas na última coluna. Guardar no array e montar com
+<code>array_agg</code> são as duas pontas da mesma moeda: a diferença é onde a relação mora — dentro da
+coluna ou numa tabela do meio.</p>
+
+<p>O <code>unnest(tags)</code> funciona como se fosse uma tabela ao lado da receita: para cada linha de
+<code>receitas</code>, ele produz uma linha por elemento do array. Isso é o que se chama de função que
+expande linhas, e é a ponte entre o mundo do array e o mundo relacional — depois do
+<code>unnest</code>, <code>group by</code>, <code>count</code> e <code>order by</code> funcionam
+normalmente.</p>
+
+<h2>6. Buscar rápido: o índice GIN</h2>
+
+<p>Sem índice, cada consulta que olha dentro do array precisa abrir a lista de cada linha e comparar
+elemento por elemento. Em tabela pequena, ninguém nota; em tabela grande, é o gargalo. O índice que
+resolve isso é o GIN, o mesmo tipo de índice usado para documentos — ele guarda cada elemento do array
+numa estrutura invertida, como o índice remissivo de um livro.</p>
+
+<div class="trypg" data-goal="texto:Bitmap Index Scan">
+  <p class="try-task">A tabela <code>fichas</code> tem vinte mil linhas com um array de etiquetas. Veja
+  o plano da busca pela etiqueta <code>c7</code> antes e depois: crie o índice
+  <code>fichas_tags</code> com <code>using gin (tags)</code> e rode o mesmo <code>EXPLAIN</code> no
+  fim.</p>
+<pre class="sql">create table fichas (
+  id int primary key,
+  tags text[] not null
+);
+insert into fichas
+select i,
+       array['c' || (i % 50)]
+from generate_series(1, 20000) as i;
+explain (costs off)
+select * from fichas
+where tags @&gt; array['c7'];</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 20000
+QUERY PLAN
+----------------------------------
+Seq Scan on fichas
+  Filter: (tags @&gt; '{c7}'::text[])
+(2 rows)
+</pre>
+<pre class="solucao">create table fichas (
+  id int primary key,
+  tags text[] not null
+);
+insert into fichas
+select i,
+       array['c' || (i % 50)]
+from generate_series(1, 20000) as i;
+create index fichas_tags
+  on fichas using gin (tags);
+explain (costs off)
+select * from fichas
+where tags @&gt; array['c7'];</pre>
+</div>
+
+<p>Antes, <em>Seq Scan</em>: o banco leu as vinte mil linhas. Depois, <em>Bitmap Index Scan</em> seguido
+de <em>Bitmap Heap Scan</em>: consultou o índice, montou o mapa das páginas e leu só as que importam. O
+GIN acelera <code>@&gt;</code>, <code>&amp;&amp;</code>, <code>= any</code> e <code>?</code>; não acelera
+<code>cardinality</code> nem comparação do array inteiro.</p>
+
+<p>Uma observação importante sobre o <code>any</code>. Quando você escreve
+<code>'doce' = any(tags)</code>, o banco avalia a condição linha por linha, e nenhum índice é usado. Para
+o índice GIN entrar em ação, a forma é <code>tags @&gt; array['doce']</code>, que é exatamente a mesma
+pergunta feita de outro jeito. É por isso que a caixa desta seção usa <code>@&gt;</code> e não
+<code>= any</code>: a pergunta é idêntica, o caminho é outro.</p>
+
+<p>O preço é na escrita: cada <code>INSERT</code> e <code>UPDATE</code> paga a manutenção de cada
+elemento no índice. Para carga grande, crie o índice depois da importação. E, se a maior parte das
+consultas for sobre uma etiqueta só, considere indexar com <code>gin (tags array_ops)</code> — que é o
+padrão — ou, no caso de documento, o <code>jsonb_path_ops</code>, bem menor.</p>
+
+<h2>7. Array ou tabela de ligação?</h2>
+
+<p>Array é cômodo, e cômodo demais engana. O critério é o mesmo da aula de
+<a href="json-e-jsonb.html">JSON e JSONB</a>: quem consulta o quê, e com que frequência. Etiqueta que só
+é exibida junto com a receita cabe no array. Etiqueta que é cadastrada, renomeada, tem cor e é usada em
+relatório por categoria merece tabela própria.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Array ou tabela de ligação</caption>
+<thead><tr><th>Pergunta</th><th>Array <code>text[]</code></th><th>Tabela de ligação</th></tr></thead>
+<tbody>
+<tr><td>Quantas etiquetas existem no total?</td><td>precisa de <code>unnest</code> em tudo</td><td>uma linha por etiqueta, direto</td></tr>
+<tr><td>Renomear uma etiqueta</td><td><code>UPDATE</code> em cada linha que a usa</td><td><code>UPDATE</code> em uma linha</td></tr>
+<tr><td>Etiqueta com cor e descrição</td><td>não cabe</td><td>colunas na tabela de etiquetas</td></tr>
+<tr><td>Ler a receita com suas etiquetas</td><td>uma consulta, sem <code>JOIN</code></td><td>exige <code>JOIN</code> ou agregação</td></tr>
+<tr><td>Gravar a receita nova</td><td>um <code>INSERT</code></td><td>vários <code>INSERT</code></td></tr>
+<tr><td>Garantir que a etiqueta existe</td><td>só com <code>CHECK</code> trabalhoso</td><td>chave estrangeira resolve</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Dá para colocar um pouco de disciplina no array com <code>CHECK</code>, e é barato: uma condição como
+<code>check (tags &lt;@ array['doce','assado','bebida'])</code> impede etiqueta fora do vocabulário, e
+<code>check (cardinality(tags) &lt;= 5)</code> impede a lista de crescer sem limite. O que o
+<code>CHECK</code> não faz é garantir que a etiqueta existe numa tabela de etiquetas — para isso, só com
+chave estrangeira, e chave estrangeira não aponta para dentro de array.</p>
+
+<p>O sinal clássico de que o array passou do ponto é a consulta que precisa de <code>unnest</code> toda
+vez que roda, ou o relatório que pergunta “quantas receitas doces?” e demora. Nesse ponto, criar a tabela
+<code>etiquetas</code> e a tabela <code>receita_etiqueta</code> não é burocracia: é devolver ao banco o
+trabalho de garantir e de indexar.</p>
+
+<dl class="anatomy">
+<dt>array</dt>
+<dd>Lista de valores do mesmo tipo guardada numa coluna só, com tamanho variável.</dd>
+<dt>elemento</dt>
+<dd>Cada item da lista. O primeiro é o índice 1, não zero.</dd>
+<dt>cardinality</dt>
+<dd>Quantos elementos o array tem. Lista vazia dá 0; <code>NULL</code> dá <code>NULL</code>.</dd>
+<dt>unnest</dt>
+<dd>Função que transforma um array em linhas, uma por elemento.</dd>
+<dt>GIN</dt>
+<dd>Índice invertido que guarda elemento por elemento e acelera <code>@&gt;</code> e <code>&amp;&amp;</code>.</dd>
+<dt>ligação</dt>
+<dd>Tabela do meio, com uma linha por par, para relação muitos-para-muitos.</dd>
+</dl>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A etiqueta mudou de nome e o array virou um problema</p>
+<p>“Sem glúten” passou a se chamar “sem gluten” por causa de um formulário que não aceitava acento. Na
+tabela de ligação, seria um <code>UPDATE</code> numa linha. No array, foi um <code>UPDATE</code> em cada
+receita, trocando um elemento dentro da lista — e três relatórios pararam de achar as receitas antigas,
+porque ninguém lembrou de rodar a migração nas duas grafias. Etiqueta que tem vida própria pede tabela
+própria.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O <code>@&gt;</code> não usou o índice</p>
+<p>A consulta <code>where tags @&gt; array['doce']</code> continuava lenta depois do índice GIN. O motivo era o modo de
+comparação padrão do tipo <code>text[]</code> contra a ordem de agrupamento do banco: em bases antigas,
+criadas com collation diferente, o índice pode não ser considerado. Recriar o índice declarando a
+collation certa, ou usar <code>tags @&gt; array['doce']::text[]</code> com o operador padrão, devolveu o
+plano com <em>Bitmap Index Scan</em>. Índice não usado é índice que não existe.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A lista vazia que não era <code>NULL</code></p>
+<p>O relatório contava receitas sem etiqueta com <code>where tags is null</code> e sempre dava zero. As
+receitas sem etiqueta estavam gravadas com <code>'{}'</code>, lista vazia, que
+<strong>não</strong> é <code>NULL</code>: <code>cardinality</code> devolve 0 e o <code>IS NULL</code> não
+vê nada. A correção foi decidir uma regra só — lista vazia sempre, <code>NULL</code> nunca — e escrever
+<code>NOT NULL</code> na coluna com <code>default '{}'</code>.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer uma consulta para o caixa: “quais receitas podem ser vendidas para quem não come glúten?”.
+A etiqueta está dentro da lista de cada receita, e a pergunta é sobre um valor só. O operador
+<code>any</code> compara o valor com cada elemento e para no primeiro que der certo.</p>
+
+<p>A ordem importa: primeiro o valor solto entre aspas, depois a palavra <code>any</code>, depois o
+array entre parênteses.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o filtro</p>
+<div class="ex-code">select nome
+from receitas
+where 'sem gluten' = <input data-answer="any"> (tags)
+order by nome;</div>
+<p class="ex-dica">Dica: são três letras, e a palavra quer dizer “algum”. O contrário dele, que exige que
+<em>todos</em> os elementos sejam iguais ao valor, é <code>all</code>.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Array guarda uma lista numa coluna só, com tipo único e tamanho variável. A escrita usa chaves
+(<code>'{doce,assado}'</code>), a leitura usa o índice a partir de 1, e as perguntas usam
+<code>= any</code>, <code>@&gt;</code>, <code>&amp;&amp;</code> e <code>cardinality</code>. O
+<code>unnest</code> transforma a lista em linhas, e o índice GIN faz a busca por elemento parar de varrer
+a tabela.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual é o índice do primeiro elemento de um array?</p>
+<label><input type="radio" name="q1"> 0</label>
+<label><input type="radio" name="q1"> 1</label>
+<label><input type="radio" name="q1"> depende da ordem de inserção</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>tags @&gt; array['doce','assado']</code> pergunta?</p>
+<label><input type="radio" name="q2"> se <code>tags</code> tem exatamente essas duas etiquetas</label>
+<label><input type="radio" name="q2"> se essas etiquetas existem soltas na tabela</label>
+<label><input type="radio" name="q2"> se <code>tags</code> contém as duas etiquetas, entre outras</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Para que serve o <code>unnest</code>?</p>
+<label><input type="radio" name="q3"> transformar os elementos do array em linhas, uma por elemento</label>
+<label><input type="radio" name="q3"> remover elementos repetidos do array</label>
+<label><input type="radio" name="q3"> criar um índice automático no array</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Declare com <code>tags text[] not null</code>; grave com chaves, <code>'{doce,assado}'</code>; leia com
+<code>tags[1]</code> (começa em 1) e <code>cardinality(tags)</code>. Pergunte com
+<code>'doce' = any(tags)</code> para um valor e <code>tags @&gt; array['doce','assado']</code> para
+vários; <code>&amp;&amp;</code> responde “têm algo em comum”. <code>unnest</code> vira linhas e é a porta
+para <code>group by</code>; o índice GIN vira <em>Bitmap Index Scan</em> e tira a varredura da tabela.</p>
+
+<p>E a decisão de modelagem segue a mesma régua da aula de documento: lista que só acompanha o registro
+pode ficar no array; etiqueta que tem nome, cor, vida própria e relatório pede tabela de ligação. O banco
+só garante o que você declara — e lista dentro de coluna não tem chave estrangeira.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

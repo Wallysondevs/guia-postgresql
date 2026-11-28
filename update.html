@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UPDATE | Guia PostgreSQL</title>
+<meta name="description" content="O UPDATE na prática: o SET que aceita conta, o WHERE que não pode faltar, a contagem de linhas afetadas, o update com FROM e os erros de check e unique.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O <span class="hl">UPDATE</span></h1>
+<p class="intro">A farinha subiu e a Ana precisa reajustar os preços da padaria em dez por cento. Ela já sabe
+ler o banco com <code>SELECT</code> e já cadastrou produto com <code>INSERT</code>; agora quer <em>mudar</em>
+o que está lá. O comando é o <code>UPDATE</code>, e ele tem uma cláusula que separa quem sabe usá-lo de quem
+já apagou a tabela inteira por acidente: o <code>WHERE</code>. Nesta aula a Ana reajusta só o que precisa,
+confere a contagem de linhas que o banco devolve, mexe numa tabela usando dados de outra e vê o banco recusar
+um valor impossível com a mensagem na mão.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>UPDATE</code> faz e a ordem das suas cláusulas.</li>
+  <li>Que o <code>SET</code> aceita conta, e não só um número digitado.</li>
+  <li>O que acontece quando o <code>WHERE</code> falta — e como não fazer isso.</li>
+  <li>Ler a contagem de linhas afetadas (<code>UPDATE n</code>) e o que ela revela.</li>
+  <li>Atualizar uma tabela com dados de outra, com <code>FROM</code>.</li>
+  <li>Reconhecer os erros de <em>check</em>, de unicidade e de chave estrangeira na hora de mudar dado.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o reajuste de terça</h2>
+
+<p>O fornecedor mandou o aviso: farinha e ovos subiram. A Ana fez a conta e decidiu reajustar em dez por cento
+tudo o que é feito na padaria — o pão francês e o bolo de fubá. O café e o suco vêm de fora e ficam como
+estão. No banco da loja, isso é uma frase curta: pegue os produtos da categoria <code>padaria</code> e
+multiplique o preço por 1,1.</p>
+
+<p>Antes de digitar, ela faz o que todo mundo deveria fazer: um <code>SELECT</code> com o mesmo filtro. “Me
+mostre os produtos da categoria padaria” devolve duas linhas — o pão e o bolo. É a conferência mais barata
+que existe: se o <code>SELECT</code> traz o que você espera, o <code>UPDATE</code> com o mesmo
+<code>WHERE</code> vai mexer exatamente nessas linhas. Se o <code>SELECT</code> traz o catálogo inteiro, o
+filtro está errado — e é melhor descobrir agora.</p>
+
+<p>O reajuste é um bom primeiro caso porque junta as três coisas que assustam quem começa: uma conta no valor
+novo, um filtro que precisa estar certo e um resultado que muda o dinheiro de verdade. Nada disso é
+irreversível — mas o susto de rodar sem filtro é grande o suficiente para virar hábito.</p>
+
+<h2>2. O UPDATE em uma frase</h2>
+
+<p>O <code>UPDATE</code> diz “mude o valor destas colunas, nestas linhas”. Ele não cria nada e não apaga nada:
+ele reescreve o conteúdo de linhas que já existem. A estrutura é sempre a mesma — a tabela, a lista de
+colunas com os valores novos, e a condição que escolhe as linhas.</p>
+
+<dl class="anatomy">
+<dt>update produtos</dt>
+<dd>A tabela que vai ser alterada. Uma por comando; para mexer em duas, são dois comandos.</dd>
+<dt>set preco = …</dt>
+<dd>A lista de colunas e seus valores novos. Várias colunas se separam por vírgula.</dd>
+<dt>where categoria = 'padaria'</dt>
+<dd>O filtro: só as linhas em que a condição é verdadeira são tocadas. Sem ele, todas são.</dd>
+<dt>from</dt>
+<dd>Uma segunda tabela de onde vêm valores para o cálculo. Opcional, e o assunto da seção 6.</dd>
+<dt>returning</dt>
+<dd>Devolve as linhas alteradas como resultado do comando. Tem aula própria, mais adiante.</dd>
+<dt>UPDATE n</dt>
+<dd>A resposta do banco: quantas linhas foram alteradas. É a sua conferência imediata.</dd>
+</dl>
+
+<p>A ordem das cláusulas não é livre: <code>UPDATE</code>, depois <code>SET</code>, depois
+<code>FROM</code> (se houver), depois <code>WHERE</code>. Trocar <code>SET</code> e <code>WHERE</code> dá
+erro de sintaxe, e o caret aponta para a palavra fora de lugar. É a mesma lógica do <code>SELECT</code>:
+uma gramática curta, repetida em todo comando.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As cláusulas do UPDATE, na ordem em que aparecem</caption>
+<thead><tr><th>Cláusula</th><th>O que faz</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>update</code></td><td>diz qual tabela muda</td><td><code>update produtos</code></td></tr>
+<tr><td><code>set</code></td><td>diz qual coluna recebe qual valor</td><td><code>set preco = 1.00</code></td></tr>
+<tr><td><code>from</code></td><td>traz valores de outra tabela</td><td><code>from itens_pedido i</code></td></tr>
+<tr><td><code>where</code></td><td>escolhe as linhas</td><td><code>where categoria = 'padaria'</code></td></tr>
+<tr><td><code>returning</code></td><td>devolve as linhas alteradas</td><td><code>returning id, preco</code></td></tr>
+<tr><td><code>;</code></td><td>fecha o comando</td><td><code>;</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>3. O SET aceita conta, não só valor digitado</h2>
+
+<p>Quem vem de planilha pensa em “digitar o preço novo em cada célula”. No SQL é diferente: o lado direito do
+<code>SET</code> é uma <em>expressão</em>, calculada linha por linha, com o valor antigo disponível. Escrever
+<code>set preco = preco * 1.1</code> quer dizer “o preço novo é o preço velho vezes 1,1”, e o banco faz essa
+conta para cada linha que o <code>WHERE</code> escolher.</p>
+
+<p>Isso tem uma consequência prática enorme: reajustar dez por cento é um comando, independentemente de a
+tabela ter quatro linhas ou quatro milhões. E tem uma consequência perigosa: rodar o mesmo comando duas vezes
+aplica o reajuste duas vezes. O valor ficou 21% maior e ninguém percebeu, porque a conta é sempre relativa.
+Quando o reajuste é “o preço passa a ser 1,00”, o comando é absoluto e repetir não faz mal; quando é “mais
+dez por cento”, repetir é um problema. Guarde essa diferença: ela volta nos cenários do fim da aula.</p>
+
+<p>A conta também aceita arredondamento. O preço é <code>numeric(8,2)</code>, então o banco guarda duas casas
+— mas a multiplicação pode produzir mais. <code>round(preco * 1.1, 2)</code> deixa explícito o que você quer.
+Sem o <code>round</code>, o PostgreSQL arredonda ao gravar; com ele, você decide a regra e quem lê o código
+entende a intenção.</p>
+
+<h2>4. O WHERE: o que acontece sem ele</h2>
+
+<p>O <code>WHERE</code> é opcional para o banco e obrigatório na sua cabeça. Sem ele, o comando vale para
+todas as linhas da tabela — inclusive as que você não queria. É o acidente mais famoso do SQL, e ele não vem
+com aviso: o banco responde educadamente <code>UPDATE 4</code> e a vida segue com o catálogo inteiro
+reajustado.</p>
+
+<p>Com o banco da padaria são quatro linhas e o estrago é reversível. Numa tabela de produção com um milhão de
+pedidos, o mesmo comando reescreve um milhão de linhas, gera um milhão de versões novas no disco, segura
+locks e enche os logs de replicação. O comando é o mesmo; a escala é que muda tudo.</p>
+
+<p>Há dois hábitos que reduzem o risco a quase zero. O primeiro é escrever o <code>WHERE</code> antes do
+<code>SET</code>: comece a frase pensando em quais linhas, e o resto vem depois. O segundo é testar com
+<code>SELECT</code> antes — mesmo filtro, mesmas colunas — e só então trocar o <code>SELECT</code> pelo
+<code>UPDATE</code>. Custa dez segundos e evita o tipo de erro que aparece no relatório do mês seguinte.</p>
+
+<h2>5. A contagem de linhas: <code>UPDATE n</code></h2>
+
+<p>Depois de rodar um <code>UPDATE</code>, o banco responde com uma linha curta: <code>UPDATE 2</code>. Esse
+número é a quantidade de linhas que o comando alterou — não as que ele olhou, as que ele mudou. Se o valor
+novo for igual ao antigo, a linha ainda conta (o banco não compara conteúdo por você). Se o
+<code>WHERE</code> não casar com nada, a resposta é <code>UPDATE 0</code>, e isso não é erro: é informação.
+Zero linhas significa que o filtro está errado, que o dado já estava assim ou que você está no banco
+errado.</p>
+
+<p>A caixa abaixo começa com o reajuste sem filtro, do jeito que dá errado. Rode, olhe a contagem e o total do
+catálogo; depois acrescente o filtro da categoria e rode de novo. A meta exige <code>UPDATE 2</code> e a soma
+dos preços em 37,24.</p>
+
+<div class="trypg" data-goal="texto:UPDATE 2;;valor:select sum(preco) from produtos=37.24">
+  <p class="try-task">Reajuste em 10% <strong>apenas</strong> os produtos da categoria
+  <code>padaria</code>. O painel tem de responder <code>UPDATE 2</code> e a soma dos preços do catálogo tem de
+  ficar em 37,24.</p>
+<pre class="sql">update produtos
+set preco = round(preco * 1.1, 2);</pre>
+<pre class="out">
+UPDATE 4
+</pre>
+<pre class="solucao">update produtos
+set preco = round(preco * 1.1, 2)
+where categoria = 'padaria';</pre>
+</div>
+
+<p>Sem o <code>WHERE</code>, a resposta é <code>UPDATE 4</code> e a soma dos preços sobe para 38,83 — o café
+foi de 6,00 para 6,60 e o suco de 9,90 para 10,89 sem que ninguém tivesse pedido. Com o filtro, a resposta é
+<code>UPDATE 2</code>: o pão foi de 0,90 para 0,99 e o bolo de 18,50 para 20,35, e a soma fica em 37,24.</p>
+
+<p>Repare que a contagem também serve de teste automatizado. Se um script espera <code>UPDATE 1</code> e
+recebe <code>UPDATE 0</code>, alguma coisa mudou antes dele rodar — o registro já foi processado, o filtro
+deixou de casar, a ordem mudou. Muita gente ignora esse número; ele é o primeiro sinal de que o dado não está
+onde você pensa.</p>
+
+<h2>6. UPDATE com FROM: usando outra tabela</h2>
+
+<p>Nem todo valor novo está na própria tabela. Um caso clássico da padaria: baixar do estoque a quantidade
+vendida. A quantidade está em <code>itens_pedido</code>; o estoque está em <code>produtos</code>. O
+<code>FROM</code> permite juntar as duas na hora de atualizar, e a condição de junção entra no
+<code>WHERE</code>.</p>
+
+<p>A sintaxe é <code>update alvo set coluna = expressão from outra_tabela where condição</code>. As letras
+depois do nome da tabela são apelidos (<code>p</code> e <code>i</code>), e eles existem para você não
+ambiguar nomes de coluna. Sem apelido, o banco não sabe se <code>quantidade</code> é a do item ou a do
+produto — e reclama com <code>column reference "quantidade" is ambiguous</code>.</p>
+
+<p>O erro que a caixa abaixo reproduz é sutil e caro: esquecer a condição que amarra o produto ao item. O
+<code>FROM</code> vira um cruzamento — cada linha do alvo encontra todas as linhas da outra tabela — e o
+<code>UPDATE</code> escolhe uma delas para cada produto. O resultado é um estoque sem sentido, mas o banco
+responde <code>UPDATE 4</code> como se estivesse tudo bem.</p>
+
+<div class="trypg" data-goal="texto:UPDATE 3;;valor:select estoque from produtos where id = 2=80;;valor:select estoque from produtos where id = 3=11">
+  <p class="try-task">Baixe do estoque a quantidade de cada item do pedido 1. O painel tem de responder
+  <code>UPDATE 3</code>, o café (id 2) tem de continuar com 80 e o bolo (id 3) com 11.</p>
+<pre class="sql">update produtos p
+set estoque = p.estoque - i.quantidade
+from itens_pedido i
+where i.pedido_id = 1;</pre>
+<pre class="out">
+UPDATE 4
+</pre>
+<pre class="solucao">update produtos p
+set estoque = p.estoque - i.quantidade
+from itens_pedido i
+where i.pedido_id = 1
+  and i.produto_id = p.id;</pre>
+</div>
+
+<p>Sem a linha <code>and i.produto_id = p.id</code>, o comando altera os quatro produtos e o café cai para 70,
+o bolo para 2 e o suco para 30 — números que ninguém consegue explicar olhando o pedido. Com a condição, são
+três produtos tocados (o café não faz parte do pedido 1) e o estoque fica certo: pão 190, bolo 11, suco 39.</p>
+
+<p>Vale a pena desconfiar de qualquer <code>UPDATE ... FROM</code> que responda com mais linhas do que o
+número de itens esperado. E vale lembrar que o <code>FROM</code> pode trazer uma subconsulta, uma tabela
+temporária ou uma <em>view</em> — o que importa é que exista uma condição ligando as duas pontas. Sem
+ligação, você não tem junção: tem produto cartesiano.</p>
+
+<h2>7. Quando o banco recusa</h2>
+
+<p>Nem toda mudança é permitida, e é bom que não seja. A tabela <code>produtos</code> tem três regras
+declaradas no esquema: o preço é maior que zero (<code>check (preco &gt; 0)</code>), o nome não pode ser
+nulo e o <code>id</code> é único porque é chave primária. A tabela <code>clientes</code> tem o e-mail único.
+Qualquer <code>UPDATE</code> que viole uma dessas regras é recusado por inteiro: a linha não fica pela metade,
+o comando não vale para ninguém.</p>
+
+<div class="trypg" data-goal="texto:UPDATE 1;;valor:select preco from produtos where id = 1=0.81">
+  <p class="try-task">A Ana quis dar 10% de desconto no pão, mas digitou o desconto errado: o preço virou
+  zero e o banco recusou. Faça o desconto certo (10%) na linha do pão. O painel tem de responder
+  <code>UPDATE 1</code> e o preço tem de ficar em 0,81.</p>
+<pre class="sql">update produtos
+set preco = preco - preco
+where id = 1;</pre>
+<pre class="out">
+ERROR:  new row for relation "produtos" violates check constraint "produtos_preco_check"
+DETAIL:  Failing row contains (1, Pão francês, padaria, 0.00, 200).
+</pre>
+<pre class="solucao">update produtos
+set preco = round(preco * 0.9, 2)
+where id = 1;</pre>
+</div>
+
+<p>A primeira tentativa devolve um erro, não uma tabela. Leia com calma: o banco diz qual regra foi violada,
+em qual tabela e qual era a linha. É a mesma mensagem que você vai ver no cluster de produção, então vale
+reconhecer:</p>
+
+<pre class="term">loja=# update produtos set preco = 0 where id = 1;
+ERROR:  new row for relation "produtos" violates check constraint "produtos_preco_check"
+DETAIL:  Failing row contains (1, Pão francês, padaria, 0.00, 200).
+
+loja=# update clientes set email = 'bia@loja.test' where id = 1;
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(bia@loja.test) already exists.</pre>
+
+<p>Traduzindo o primeiro: a linha nova (“new row”) da tabela <code>produtos</code> viola a regra
+<code>produtos_preco_check</code>, e o <code>DETAIL</code> mostra como a linha ficaria. O segundo é o mesmo
+raciocínio com unicidade: o e-mail da Bia já existe na tabela, então a Ana não pode receber o e-mail dela. Os
+dois erros são de dado, não de digitação — e nenhum dos dois deixou o banco pela metade.</p>
+
+<p>Existe um terceiro tipo, que aparece quando a mudança esbarra em outra tabela: a chave estrangeira. Se
+você tentar mudar o <code>id</code> de um produto que aparece em <code>itens_pedido</code>, o banco recusa
+com <code>violates foreign key constraint</code>, porque o item passaria a apontar para um produto que não
+existe. A regra é a mesma: coerência antes da pressa.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os erros que aparecem na hora de mudar dado</caption>
+<thead><tr><th>Erro</th><th>O que quer dizer</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>violates check constraint</code></td><td>o valor novo não passa na regra da coluna</td><td>ajustar a conta ou o valor</td></tr>
+<tr><td><code>duplicate key value violates unique</code></td><td>o valor já existe em outra linha</td><td>usar outro valor, ou juntar as linhas</td></tr>
+<tr><td><code>null value in column … violates not-null</code></td><td>a coluna não aceita vazio</td><td>preencher o valor</td></tr>
+<tr><td><code>violates foreign key constraint</code></td><td>outra tabela aponta para esta linha</td><td>mudar o filho antes, ou usar cascade</td></tr>
+<tr><td><code>column … does not exist</code></td><td>nome de coluna errado no SET</td><td>conferir com <code>\d tabela</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. Editar em lote com segurança: <code>begin</code> e <code>rollback</code></h2>
+
+<p>Toda mudança de dado no PostgreSQL acontece dentro de uma transação, mesmo quando você não escreve
+<code>begin</code>. Cada comando solto é uma transação de uma linha só: ou vale inteiro, ou não vale. Quando
+você escreve <code>begin</code>, junta vários comandos numa transação única — e aí ganha um botão de
+desfazer.</p>
+
+<p>O uso prático é o ensaio. Antes de reajustar o catálogo inteiro, abra a transação, rode o
+<code>UPDATE</code>, olhe o resultado com <code>SELECT</code> e decida: <code>commit</code> para valer ou
+<code>rollback</code> para esquecer. O banco desfaz tudo o que aconteceu depois do <code>begin</code>, e o
+dado volta exatamente como estava — sem backup, sem restore, sem drama.</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=# update produtos set preco = preco * 2 where categoria = 'padaria';
+UPDATE 2
+loja=# select id, preco from produtos order by id;
+ id | preco
+----+-------
+  1 |  1.80
+  2 |  6.00
+  3 | 37.00
+  4 |  9.90
+(4 rows)
+
+loja=# rollback;
+ROLLBACK
+loja=# select id, preco from produtos order by id;
+ id | preco
+----+-------
+  1 |  0.90
+  2 |  6.00
+  3 | 18.50
+  4 |  9.90
+(4 rows)</pre>
+
+<p>Repare que o <code>UPDATE 2</code> apareceu e o <code>SELECT</code> de dentro da transação viu os preços
+dobrados. Depois do <code>rollback</code>, a segunda consulta mostra os valores originais. Nada foi perdido, e
+nada foi confirmado. É a diferença entre “o banco aceitou o comando” e “o banco gravou para sempre”: o
+<code>commit</code> é o que grava.</p>
+
+<p>Um cuidado: enquanto a transação está aberta, as linhas que você mexeu ficam bloqueadas para escrita por
+outras sessões. Uma transação esquecida aberta por uma hora vira uma fila de gente esperando. Em produção, o
+ensaio é curto: abre, roda, confere, decide — e fecha.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O reajuste que pegou o catálogo inteiro</p>
+<p>A pessoa escreveu o <code>UPDATE</code>, esqueceu o <code>WHERE</code> e apertou Enter. O banco respondeu
+<code>UPDATE 4</code> e ela percebeu na hora — mas numa tabela grande o mesmo comando levaria minutos. Se o
+banco tiver backup, o conserto é restaurar; se não tiver, é refazer os preços um a um. O hábito que evita:
+rodar o <code>SELECT</code> com o filtro antes, e ler a contagem depois. Número diferente do esperado é
+parada obrigatória.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O reajuste aplicado duas vezes</p>
+<p>O script rodou, deu erro no meio, e alguém rodou de novo “para garantir”. Como o <code>SET</code> era
+relativo (<code>preco * 1.1</code>), quem já tinha sido reajustado recebeu o aumento de novo. A saída é fazer
+o script idempotente: guardar a versão da tabela de preços, usar um valor absoluto vindo de outra tabela, ou
+registrar numa tabela de controle o que já foi processado. Repetir um comando tem de dar o mesmo resultado —
+essa é a definição de idempotência, e ela vale ouro em produção.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O UPDATE que travou a loja</p>
+<p>Um <code>UPDATE</code> sem <code>WHERE</code> numa tabela de dez milhões de linhas demora, e enquanto
+demora segura locks. O site fica esperando, o pool de conexões enche, o suporte começa a receber ligação.
+Antes de rodar algo assim, meça: rode com <code>WHERE</code> numa amostra, veja quantas linhas casam, e faça
+em lotes pequenos se for muita coisa. Atualizar em pedaços de dez mil linhas, com pausa entre eles, é mais
+lento e muito menos arriscado.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que acontece com um <code>UPDATE</code> sem
+<code>WHERE</code>?</p>
+<label><input type="radio" name="q1"> o banco recusa o comando</label>
+<label><input type="radio" name="q1"> todas as linhas da tabela são alteradas</label>
+<label><input type="radio" name="q1"> só a primeira linha é alterada</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>UPDATE 0</code> quer dizer?</p>
+<label><input type="radio" name="q2"> que o comando não terminou</label>
+<label><input type="radio" name="q2"> que a tabela está vazia</label>
+<label><input type="radio" name="q2"> que nenhuma linha casou com o <code>WHERE</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Para que serve o <code>rollback</code>?</p>
+<label><input type="radio" name="q3"> desfazer o que foi feito desde o <code>begin</code>, sem gravar</label>
+<label><input type="radio" name="q3"> apagar a tabela e recriá-la vazia</label>
+<label><input type="radio" name="q3"> repetir o último comando</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">update produtos
+set preco = round(preco * 1.05, 2)
+<input data-answer="where"> categoria = 'bebidas';</div>
+<p class="ex-dica">Dica: sem o filtro, o reajuste de 5% pegaria também o pão e o bolo. A palavra que falta é a
+que escolhe as linhas.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>UPDATE tabela SET coluna = valor WHERE condição</code> altera linhas que já existem. O
+<code>SET</code> aceita expressão — <code>preco * 1.1</code> usa o valor antigo — e o <code>WHERE</code> é o
+que separa um reajuste de um desastre. Sem ele, todas as linhas mudam, e o banco responde
+<code>UPDATE n</code> sem reclamar.</p>
+
+<p>A resposta <code>UPDATE n</code> é a sua conferência: <code>0</code> quer dizer que nada casou, número
+maior que o esperado quer dizer que o filtro está frouxo. O <code>FROM</code> permite usar outra tabela no
+cálculo, mas exige a condição que liga as duas pontas; sem ela, o resultado é um produto cartesiano silencioso.</p>
+
+<p>As regras do esquema — <em>check</em>, <em>unique</em>, <em>not null</em>, chave estrangeira — recusam a
+mudança inteira quando o valor novo não passa, com mensagem específica e <code>DETAIL</code> mostrando a
+linha. E <code>begin</code> mais <code>rollback</code> dão o ensaio seguro: rode, olhe, decida. Na próxima
+aula a Ana aprende o comando irmão, o <code>DELETE</code> — e por que apagar não devolve espaço sozinho.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

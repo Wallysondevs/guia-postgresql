@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LIMIT e OFFSET | Guia PostgreSQL</title>
+<meta name="description" content="Página 1, página 2, página vazia: como LIMIT e OFFSET cortam o resultado, por que OFFSET fica lento em tabela grande e o que é paginação por keyset.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>LIMIT e <span class="hl">OFFSET</span></h1>
+<p class="intro">O catálogo da padaria tem quatro produtos e a lista de clientes tem três — por enquanto. No dia em
+que o site mostrar as encomendas de dois mil clientes, a Ana não vai querer mandar tudo para o celular de uma vez.
+Nesta aula ela aprende a cortar a resposta com <code>LIMIT</code>, a pular as primeiras linhas com
+<code>OFFSET</code>, a montar página por página — e descobre por que a página 500 fica lenta e como os sites grandes
+resolvem isso com o tal do <em>keyset</em>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que <code>LIMIT</code> e <code>OFFSET</code> fazem e em que ordem são aplicados.</li>
+  <li>A conta da paginação: página N começa no <code>offset</code> (N − 1) × tamanho.</li>
+  <li>Por que cortar sem <code>ORDER BY</code> é uma armadilha.</li>
+  <li>O que acontece quando você pede uma página que não existe.</li>
+  <li>Por que <code>offset</code> grande fica lento mesmo com índice.</li>
+  <li>O que é paginação por keyset e quando vale a pena trocar.</li>
+  <li>Como contar o total de páginas para a interface.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a lista que não cabe na tela</h2>
+
+<p>Hoje o catálogo da Ana tem quatro produtos e o site mostra tudo numa tela só. Mas o caderno de encomendas já tem
+três clientes e a promessa é crescer: no mês que vem, o formulário do site vai listar pedidos, depois clientes,
+depois produtos de fornecedor. Nenhuma tela aguenta mostrar dez mil linhas — nem o navegador do freguês, nem o
+servidor que monta a página.</p>
+
+<p>A solução que todo mundo usa é <strong>paginar</strong>: mostrar um pedaço de cada vez, com um botão “próxima” no
+fim. E a ferramenta do SQL para isso são duas cláusulas curtas: <code>LIMIT</code>, que diz quantas linhas devolver, e
+<code>OFFSET</code>, que diz quantas pular antes de começar a devolver. Juntas, elas transformam uma lista em
+páginas.</p>
+
+<p>A analogia é a do folheto na porta da padaria: você não cola a lista inteira, cola uma folha por vez. O
+<code>LIMIT</code> é o tamanho da folha; o <code>OFFSET</code> é quantas folhas você já virou. E, como no folheto,
+a ordem das linhas precisa ser fixa — senão a página 2 mostra coisas que já estavam na página 1.</p>
+
+<h2>2. O corte que vem no fim</h2>
+
+<p>As duas cláusulas ficam no fim da consulta, depois do <code>ORDER BY</code>. A ordem de leitura é a ordem de
+execução: primeiro o banco escolhe a tabela, filtra as linhas, monta as colunas, ordena — e só então corta. Isso
+importa porque explica o resto da aula: o <code>OFFSET</code> não “pula” na leitura do disco; ele faz o banco
+produzir as linhas e jogá-las fora.</p>
+
+<p><code>LIMIT 2</code> devolve no máximo duas linhas. <code>OFFSET 2</code> descarta as duas primeiras.
+<code>LIMIT 2 OFFSET 2</code> é a segunda página de uma lista de dois por página. E <code>OFFSET 0</code> é a
+primeira página — o padrão, quando você não escreve nada. Existe também <code>LIMIT ALL</code>, que é o mesmo que
+não limitar, útil quando o número vem de uma variável e às vezes é “todos”.</p>
+
+<p>A conta que você vai repetir muitas vezes: página N, com P linhas por página, começa em
+<code>offset = (N − 1) × P</code>. Página 1 → <code>offset 0</code>; página 3 com 20 por página →
+<code>offset 40</code>. Se a interface mostra “itens 41 a 60”, o <code>offset</code> é 40 e o <code>limit</code> é
+20.</p>
+
+<p>As duas cláusulas são independentes. <code>offset</code> sozinho é válido: ele pula as primeiras linhas e devolve
+todo o resto — útil para “a partir daqui, tudo”. <code>limit</code> sozinho é o caso do top N: as primeiras linhas de
+uma ordem, sem pular nada. E as duas podem vir em qualquer ordem de escrita, embora o costume seja
+<code>limit</code> antes de <code>offset</code>; o banco aplica o corte do offset primeiro, internamente, e o limite
+depois.</p>
+
+<dl class="anatomy">
+<dt>limit</dt>
+<dd>Quantas linhas, no máximo, a resposta traz. Vem depois do <code>ORDER BY</code>.</dd>
+<dt>offset</dt>
+<dd>Quantas linhas descartar antes de começar a devolver. É o “quantas já foram”.</dd>
+<dt>página</dt>
+<dd>Um pedaço da lista: <code>limit</code> fixo e <code>offset</code> calculado por (página − 1) × tamanho.</dd>
+<dt>keyset</dt>
+<dd>Paginar pela chave: “as próximas linhas depois desta”, com <code>where</code> em vez de
+<code>offset</code>.</dd>
+<dt>página vazia</dt>
+<dd>Quando o <code>offset</code> passa do fim: a resposta vem com cabeçalho e <code>(0 rows)</code>, sem
+erro.</dd>
+</dl>
+
+<h2>3. A caixa: a segunda página do catálogo</h2>
+
+<p>O site vai mostrar dois produtos por página, do mais barato para o mais caro. O editor começa com a primeira
+página, que já funciona. A missão é a segunda: pular os dois primeiros e trazer os dois seguintes — sem mudar a
+ordem.</p>
+
+<div class="trypg" data-goal="texto:Suco de laranja;;texto:(2 rows)">
+  <p class="try-task">A consulta devolve a primeira página. Ponha o <code>offset</code> que pula os dois primeiros
+  produtos e rode: a resposta tem de trazer o suco e o bolo.</p>
+<pre class="sql">select nome, preco from produtos
+ order by preco
+ limit 2;</pre>
+<pre class="out">
+nome        | preco
+------------+------
+Pão francês |  0.90
+Café coado  |  6.00
+(2 rows)
+</pre>
+<pre class="solucao">select nome, preco from produtos
+ order by preco
+ limit 2 offset 2;</pre>
+</div>
+
+<p>A resposta tem duas linhas — suco de laranja e bolo de fubá —, e o rodapé confirma: <code>(2 rows)</code>. O pão e
+o café, que eram a primeira página, não aparecem. Repare que o <code>limit</code> continuou 2: o tamanho da página
+não muda; o que muda de uma página para outra é o <code>offset</code>.</p>
+
+<p>Repare também no que <em>não</em> mudou: o <code>ORDER BY</code>. Ele é obrigatório nessa história, mesmo que o
+banco não reclame da falta. Sem ordem definida, o banco pode devolver linhas diferentes em cada execução, e aí a
+página 1 pode mostrar um produto que já apareceu na página 2 — ou esconder um produto para sempre. Paginação sem
+ordem é uma armadilha silenciosa, e a aula anterior explicou por quê.</p>
+
+<h2>4. A caixa: os três mais caros</h2>
+
+<p>Nem toda paginação é “página 2”. O caso mais comum no comércio é o <em>top N</em>: os três produtos mais caros, os
+cinco pedidos mais recentes, as dez melhores vendas. É o mesmo <code>LIMIT</code>, com a ordenação invertida. A caixa
+começa sem ordenação nenhuma — e é aí que mora o perigo.</p>
+
+<div class="trypg" data-goal="texto:Suco de laranja;;texto:(3 rows)">
+  <p class="try-task">A consulta pede três linhas, mas não diz de que ordem. Ordene do mais caro para o mais barato
+  antes de cortar e rode: os três mais caros são bolo, suco e café.</p>
+<pre class="sql">select nome, preco from produtos
+ limit 3;</pre>
+<pre class="out">
+nome         | preco
+-------------+------
+Pão francês  |  0.90
+Café coado   |  6.00
+Bolo de fubá | 18.50
+(3 rows)
+</pre>
+<pre class="solucao">select nome, preco from produtos
+ order by preco desc
+ limit 3;</pre>
+</div>
+
+<p>Sem <code>ORDER BY</code>, o <code>LIMIT 3</code> devolve as três primeiras linhas que o banco encontrar — pão,
+café e bolo, na ordem do cadastro. Com <code>order by preco desc</code>, devolve os três mais caros: bolo, suco e
+café. O <code>LIMIT</code> não escolhe <em>quais</em> linhas; ele só diz quantas. Quem escolhe é a ordenação, e por
+isso “top N” é sempre <code>order by</code> mais <code>limit</code>, nessa ordem de escrita e de raciocínio.</p>
+
+<p>Vale a pena entender por que o banco aceita a consulta sem ordem: para ele, qualquer três linhas servem. Ele não
+sabe que você queria as mais caras. O SQL só faz o que foi pedido — e essa é a razão de metade dos relatórios
+errados que existem por aí.</p>
+
+<p>Dois valores de <code>limit</code> que parecem inúteis e não são. <code>limit 0</code> devolve zero linhas, mas
+executa a consulta: é um jeito barato de testar se ela roda e se o filtro está certo, sem trazer dado nenhum.
+<code>limit</code> com um número grande — <code>limit 100000</code> — é o “quase tudo” de quem não quer arriscar
+travar a tela; funciona, mas é o mesmo que não limitar se a tabela for menor que isso.</p>
+
+<h2>5. A caixa: a página que não existe</h2>
+
+<p>O site da Ana tem dois produtos por página e quatro produtos: duas páginas. Se o freguês digitar “página 5” na
+barra de endereço, o que acontece? Nada de erro: o banco devolve zero linhas. A caixa mostra isso — e mostra que o
+cabeçalho continua ali, vazio.</p>
+
+<div class="trypg" data-goal="texto:(0 rows)">
+  <p class="try-task">A consulta devolve a segunda página. Peça a quinta página (dois por página, então pule oito
+  linhas) e rode: a resposta tem de vir vazia, com <code>(0 rows)</code>.</p>
+<pre class="sql">select nome, preco from produtos
+ order by preco
+ limit 2 offset 2;</pre>
+<pre class="out">
+nome            | preco
+----------------+------
+Suco de laranja |  9.90
+Bolo de fubá    | 18.50
+(2 rows)
+</pre>
+<pre class="solucao">select nome, preco from produtos
+ order by preco
+ limit 2 offset 8;</pre>
+</div>
+
+<p><code>(0 rows)</code> é a resposta certa para uma página além do fim, e é o que a interface precisa tratar: mostrar
+“não há mais resultados” em vez de uma tabela vazia sem explicação. O banco não sabe quantas páginas existem, então
+não pode avisar — quem monta a tela tem de decidir o que fazer quando a página vem vazia.</p>
+
+<p>Repare que o <code>offset</code> não precisa ser múltiplo exato: <code>offset 5</code> numa lista de quatro linhas
+também devolve <code>(0 rows)</code>. O que o banco faz é simples: produz as linhas, descarta as cinco primeiras,
+devolve o resto. Se não sobrou nada, a resposta é uma tabela sem linhas.</p>
+
+<h2>6. Por que o OFFSET fica lento</h2>
+
+<p>Aqui está o ponto que separa a aula de hoje do resto da vida: <code>OFFSET</code> grande é caro. O banco precisa
+<em>produzir</em> as linhas que vai descartar — ordenar, filtrar, montar — para depois jogá-las fora. Pedir
+<code>offset 100000</code> é pedir cem mil linhas de trabalho para mostrar vinte. Com índice na coluna de ordem o
+custo é menor, mas continua proporcional ao offset: a página 1 e a página 5000 não custam a mesma coisa.</p>
+
+<p>A transcrição abaixo é de um servidor real, com uma tabela de duzentas mil linhas. O <code>\timing</code> liga o
+cronômetro do <code>psql</code> e o <code>\o /dev/null</code> manda as linhas para o vazio, para o tempo aparecer
+limpo:</p>
+
+<pre class="term">loja=# \timing on
+Timing is on.
+loja=# \o /dev/null
+loja=# select n from numeros order by n limit 20 offset 100000;
+Time: 214.882 ms
+loja=# select n from numeros where n &gt; 100000 order by n limit 20;
+Time: 0.744 ms</pre>
+
+<p>As duas consultas devolvem exatamente as mesmas vinte linhas. A primeira gasta 214 ms; a segunda, menos de um
+milissegundo. A diferença é o que cada uma pede: a primeira diz “produza cem mil linhas e jogue fora”; a segunda diz
+“comece a partir deste valor”. Essa segunda forma tem nome — <strong>paginação por keyset</strong> — e é o que os
+sites grandes usam quando a lista é longa ou quando a página pode ser a número mil.</p>
+
+<p>A ideia do keyset é simples: em vez de contar posições, você guarda a última linha que mostrou e pede “as próximas
+depois desta”. Se a lista é ordenada por preço, a próxima página é <code>where preco &gt; 9.90 order by preco limit
+2</code>. Se for ordenada por data, é <code>where feito_em &lt; '2026-11-23' order by feito_em desc limit 2</code>. O
+banco acha o ponto de partida direto, sem varrer o que já passou.</p>
+
+<p>O preço do keyset é que ele não sabe pular para “a página 37”: ele é feito para “próxima” e “anterior”. Também
+exige uma chave que não repita (ou uma combinação que não repita), senão a linha de fronteira fica ambígua. Para
+catálogo com botão “carregar mais”, é perfeito; para tela com “ir para a página 500”, o offset continua sendo o
+recurso — só não se iluda com o custo dele.</p>
+
+<p>E o índice? Ele ajuda, mas não faz milagre no offset. Com um índice na coluna de ordem, o banco lê as linhas já
+ordenadas e não precisa separar memória para ordenar — o que já é uma grande economia. Mesmo assim, ele ainda precisa
+percorrer as cem mil entradas do índice antes de chegar à linha de número cem mil e um. É por isso que a curva do
+offset melhora com índice e continua subindo: o problema não é ordenar, é pular.</p>
+
+<h2>7. Contando para a interface</h2>
+
+<p>Para desenhar “página 2 de 2” a tela precisa do total de linhas, e o total vem de outra consulta: <code>select
+count(*) from produtos;</code>. A transcrição mostra o <code>count</code> e as duas páginas de dois, do jeito que o
+site faria:</p>
+
+<pre class="term">loja=# select count(*) from produtos;
+ count
+-------
+     4
+(1 row)
+
+loja=# select nome, preco from produtos order by preco limit 2;
+nome            | preco
+----------------+------
+Pão francês     |  0.90
+Café coado      |  6.00
+(2 rows)
+
+loja=# select nome, preco from produtos order by preco limit 2 offset 2;
+nome            | preco
+----------------+------
+Suco de laranja |  9.90
+Bolo de fubá    | 18.50
+(2 rows)</pre>
+
+<p>Com quatro linhas e duas por página, são duas páginas: <code>ceil(4 / 2)</code>. Numa tabela grande, porém,
+<code>count(*)</code> também custa: ele precisa contar as linhas que o filtro deixa passar. Muitos sites resolvem
+isso mostrando apenas “próxima” e “anterior”, sem total — e não é preguiça, é economia. Se você precisa do total,
+meça antes: em tabela de milhões de linhas, o <code>count</code> pode ser mais caro que a própria página.</p>
+
+<p>Uma saída comum para o custo do total é não calcular: a tela mostra “página 1” e os botões, e vai descobrindo o
+fim quando a página vem vazia. Outra é guardar o número por alguns minutos — o total de uma lista que muda pouco não
+precisa ser recalculado a cada clique. As duas economizam o <code>count</code>, e as duas mudam o que o freguês
+vê.</p>
+
+<p>Um detalhe de honestidade sobre o painel deste guia: ele roda o PostgreSQL de verdade, então <code>limit</code>,
+<code>offset</code> e <code>count</code> funcionam como num servidor. O que ele não tem é a rede e o tempo de
+verdade — as marcas de <code>\timing</code> das transcrições vêm de um servidor com disco e memória reais, e servem
+para mostrar a diferença de ordem de grandeza, não para prometer número.</p>
+
+<h2>8. As duas tabelas de referência</h2>
+
+<p>A primeira lista as cláusulas de corte e o que cada uma faz. A segunda compara as duas formas de paginar, com o
+critério de quando usar cada uma.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As cláusulas de corte</caption>
+<thead><tr><th>Cláusula</th><th>O que faz</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>limit n</code></td><td>devolve no máximo n linhas</td><td><code>limit 20</code></td></tr>
+<tr><td><code>offset n</code></td><td>descarta as n primeiras linhas</td><td><code>offset 40</code></td></tr>
+<tr><td><code>limit n offset m</code></td><td>a página que começa em m</td><td><code>limit 20 offset 40</code></td></tr>
+<tr><td><code>offset 0</code></td><td>a primeira página (é o padrão)</td><td><code>offset 0</code></td></tr>
+<tr><td><code>limit all</code></td><td>sem limite, mesmo com a cláusula escrita</td><td><code>limit all</code></td></tr>
+<tr><td><code>fetch first n rows only</code></td><td>a forma do SQL padrão, equivalente ao <code>limit</code></td><td><code>fetch first 20 rows only</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Offset e keyset, lado a lado</caption>
+<thead><tr><th></th><th><code>limit</code> + <code>offset</code></th><th>Keyset</th></tr></thead>
+<tbody>
+<tr><td>como pede</td><td>“pule 40, traga 20”</td><td>“traga 20 depois deste valor”</td></tr>
+<tr><td>custo no fim da lista</td><td>cresce com o offset</td><td>constante</td></tr>
+<tr><td>pular para a página 500</td><td>sim</td><td>não (só próxima e anterior)</td></tr>
+<tr><td>mostrar total de páginas</td><td>fácil</td><td>precisa de outra consulta</td></tr>
+<tr><td>risco</td><td>linha repetida ou pulada se os dados mudarem no meio</td><td>depende de chave única na
+ordenação</td></tr>
+<tr><td>combina com</td><td>relatório com número de página</td><td>rolagem infinita e “carregar mais”</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O produto que ninguém encontrava</p>
+<p>O catálogo paginado com <code>limit 20</code> sem <code>ORDER BY</code> escondia um produto: como a ordem mudava
+entre requisições, uma linha podia cair na fronteira de duas páginas e nunca aparecer. A busca da equipe não achava
+o erro porque cada consulta isolada estava certa. O conserto foi ordenar por <code>id</code> e paginar sempre com a
+mesma ordem.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A página 800 que demorava dois segundos</p>
+<p>Um painel de auditoria tinha 900 páginas de 50 linhas. A última levava 2,4 s, e o gráfico de tempo mostrava o
+banco trabalhando para depois descartar quarenta e cinco mil linhas. Trocar o botão “ir para a página” por “próximas
+50” com keyset derrubou o tempo para 12 ms. O total de páginas saiu da tela — e ninguém sentiu falta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O botão “próxima” que repetia a mesma linha</p>
+<p>Numa lista ordenada só por data, dois pedidos feitos no mesmo segundo empatavam. Na hora de virar a página, o
+keyset com <code>where feito_em &lt; '...'</code> pulava o segundo pedido do empate. A correção foi ordenar por
+<code>(feito_em, id)</code> e comparar os dois campos na fronteira. Chave de paginação precisa ser única — sempre.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. Numa lista de 20 por página, qual é o <code>offset</code> da
+página 3?</p>
+<label><input type="radio" name="q1"> 40</label>
+<label><input type="radio" name="q1"> 60</label>
+<label><input type="radio" name="q1"> 20</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que <code>limit 3</code> sem <code>ORDER BY</code> é
+perigoso?</p>
+<label><input type="radio" name="q2"> porque o banco devolve erro de sintaxe</label>
+<label><input type="radio" name="q2"> porque o <code>limit</code> só funciona com <code>offset</code></label>
+<label><input type="radio" name="q2"> porque qualquer três linhas servem: o banco pode escolher outras a cada
+execução</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Qual é a vantagem do keyset sobre o offset?</p>
+<label><input type="radio" name="q3"> ele permite pular direto para a página 500</label>
+<label><input type="radio" name="q3"> ele acha o ponto de partida direto, sem produzir as linhas
+descartadas</label>
+<label><input type="radio" name="q3"> ele dispensa a cláusula <code>ORDER BY</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco from produtos
+ order by preco
+ limit 2 offset <input data-answer="4">;</div>
+<p class="ex-dica">Dica: é a página 3 de uma lista de dois por página — quantas linhas ficam para trás?</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>LIMIT</code> diz quantas linhas devolver; <code>OFFSET</code>, quantas descartar antes. As duas vêm no fim da
+consulta, depois do <code>ORDER BY</code>, e é essa ordem que explica o custo: o banco primeiro produz as linhas,
+depois joga fora as que o offset pediu. A conta da paginação é <code>offset = (página − 1) × tamanho</code>, e a
+página que passa do fim devolve <code>(0 rows)</code> — resposta vazia, não erro.</p>
+
+<p>Cortar sem <code>ORDER BY</code> é armadilha: qualquer linha serve, e a página pode repetir ou esconder dados. Em
+lista longa, <code>offset</code> grande fica lento porque o trabalho cresce com o número de linhas descartadas; a
+alternativa é o keyset — “as próximas depois deste valor” —, que acha o ponto de partida direto e não sabe pular
+para uma página arbitrária. Para o total de páginas, <code>count(*)</code> resolve, com o aviso de que ele também
+custa em tabela grande.</p>
+
+<p>Na próxima aula a Ana tira as repetições da resposta com o <code>DISTINCT</code> — e vê que deduplicar também
+custa, porque o banco precisa comparar linhas entre si.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

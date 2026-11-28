@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CREATE TABLE | Guia PostgreSQL</title>
+<meta name="description" content="CREATE TABLE no PostgreSQL: a anatomia do comando, tipos, default, not null, primary key, unique, check e references — e o que o banco valida ao criar a tabela.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>CREATE <span class="hl">TABLE</span></h1>
+<p class="intro">A Ana guarda os clientes da padaria num caderno de capa dura: nome, e-mail, cidade e o dia em
+que a pessoa comprou pela primeira vez. Funciona até a página cinquenta. Quando o caderno passa de duzentas
+linhas, ela já não consegue responder “quantos clientes de Campinas compraram bolo neste mês?” sem virar a
+noite. É aí que o banco de dados deixa de ser curiosidade e vira ferramenta: a lista do caderno precisa virar
+uma tabela, com colunas de verdade, cada uma com um tipo declarado, e regras que o banco passa a cobrar
+sozinho. O comando que faz essa passagem é o <code>CREATE TABLE</code> — e ele é o assunto desta aula.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A anatomia do <code>create table</code>: nome, colunas, tipos e vírgulas.</li>
+  <li>O que cada cláusula garante: <code>not null</code>, <code>default</code>, <code>primary key</code>, <code>unique</code>, <code>check</code> e <code>references</code>.</li>
+  <li>Por que um tipo que não existe faz a tabela inteira não nascer.</li>
+  <li>Como o <code>default</code> preenche o que a aplicação não manda.</li>
+  <li>O que o PostgreSQL valida na hora de criar e o que só valida no <code>insert</code>.</li>
+  <li>Como ler as mensagens de erro de DDL sem adivinhar.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a lista de clientes no papel</h2>
+
+<p>Até agora a Ana só leu o banco: <code>select</code> aqui, <code>select</code> ali, um <code>where</code>
+para filtrar Campinas. Ler é a parte fácil. O passo seguinte é decidir onde as coisas ficam — e essa decisão
+se toma com um verbo que a aula ainda não usou. Os comandos que mudam a <em>forma</em> do banco formam um
+grupo com nome próprio, DDL (do inglês <em>data definition language</em>): <code>create</code> para criar,
+<code>alter</code> para mudar e <code>drop</code> para apagar. É outra categoria de comando, com outra
+responsabilidade: <code>insert</code> mexe nas linhas, <code>create table</code> mexe no molde.</p>
+
+<p>O caderno da Ana mostra por que o molde importa. Na página do caderno, a coluna “preço” aceita
+<code>18,50</code>, aceita <code>R$ 18.50</code>, aceita <code>dezoito e cinquenta</code> e aceita um traço
+quando ninguém lembra o valor. Nenhuma dessas anotações é proibida, porque papel não tem opinião. Uma tabela
+tem: cada coluna declara <em>que tipo de coisa</em> pode viver ali, e o banco recusa o resto. Isso é o que
+transforma uma lista em dado confiável — e é também o motivo de o <code>create table</code> ser o comando que
+mais gente escreve com pressa e depois precisa consertar.</p>
+
+<p>Consertar não é de graça. A tabela criada hoje vai receber dados amanhã, e mudar uma coluna depois exige
+<code>alter table</code> (aula seguinte). Se já houver linha que não obedece à regra nova, o banco recusa a
+mudança e a tabela fica como estava. Por isso vale desacelerar agora: cinco minutos pensando no molde
+economizam uma madrugada de migração depois.</p>
+
+<h2>2. A anatomia do CREATE TABLE</h2>
+
+<p>O comando se lê como um formulário. Primeiro as três palavras que dizem o que você quer
+(<code>create table</code>), depois o nome da tabela, depois um parêntese com a lista de colunas separadas por
+vírgula e, no fim, um ponto e vírgula. Cada coluna tem um nome, um tipo e — opcionalmente — uma ou mais
+cláusulas que restringem o que pode ser guardado. A ordem das cláusulas dentro da coluna é livre; o que não é
+livre é a vírgula: entre uma coluna e a seguinte, sempre; depois da última, nunca.</p>
+
+<dl class="anatomy">
+<dt>create table</dt>
+<dd>As duas palavras que abrem o comando. Tudo o que vem depois descreve a tabela a ser criada.</dd>
+<dt>nome da tabela</dt>
+<dd>Sem espaço, sem acento e de preferência no singular: <code>clientes</code>, <code>itens_pedido</code>. Sem aspas, o PostgreSQL guarda em minúsculas.</dd>
+<dt>( ... )</dt>
+<dd>Os parênteses envolvem a lista de colunas. É dentro deles que a tabela é realmente definida.</dd>
+<dt>coluna + tipo</dt>
+<dd>O par mínimo e obrigatório: o nome da coluna e o tipo dela, como <code>nome text</code> ou <code>preco numeric(8,2)</code>.</dd>
+<dt>not null</dt>
+<dd>Proíbe a ausência de valor. Sem essa cláusula, a coluna aceita linha sem valor nenhum.</dd>
+<dt>default</dt>
+<dd>O valor usado quando o <code>insert</code> não menciona a coluna. Pode ser uma expressão, como <code>now()</code>.</dd>
+<dt>primary key</dt>
+<dd>Marca a coluna que identifica a linha: única, não nula, e com índice criado automaticamente.</dd>
+<dt>unique</dt>
+<dd>Não aceita dois valores iguais na coluna. Cria uma constraint com nome próprio, como <code>clientes_email_key</code>.</dd>
+<dt>check ( ... )</dt>
+<dd>Uma condição que toda linha precisa satisfazer, como <code>check (preco &gt; 0)</code>.</dd>
+<dt>references</dt>
+<dd>Diz que o valor precisa existir em outra tabela: <code>cliente_id integer references clientes (id)</code>.</dd>
+<dt>serial</dt>
+<dd>Atalho para “inteiro que se numera sozinho”: cria a sequência e o <code>default nextval(...)</code> por você.</dd>
+</dl>
+
+<p>Duas armadilhas de digitação aparecem no primeiro dia de todo mundo. A primeira é a vírgula sobrando antes
+do fecha-parêntese: o banco responde <code>syntax error at or near ")"</code> e aponta a linha. A segunda é o
+nome entre aspas. <code>create table Clientes</code> cria a tabela <code>clientes</code>, toda em minúsculas;
+<code>create table "Clientes"</code> cria uma tabela que se chama <code>Clientes</code> com maiúscula e que,
+daí em diante, só é encontrada se você escrever as aspas em <em>toda</em> consulta. A recomendação é simples:
+não use aspas em nome de tabela ou de coluna.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As cláusulas de dentro dos parênteses</caption>
+<thead><tr><th>Cláusula</th><th>O que o banco passa a garantir</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>not null</code></td><td>nenhuma linha fica sem valor nesta coluna; o
+<code>insert</code> sem ela é recusado</td><td><code>email text not null</code></td></tr>
+<tr><td><code>default</code></td><td>quando o <code>insert</code> não cita a coluna, o banco calcula o
+valor</td><td><code>criado_em timestamptz default now()</code></td></tr>
+<tr><td><code>primary key</code></td><td>identificador único e não nulo da linha, com índice
+embutido</td><td><code>id serial primary key</code></td></tr>
+<tr><td><code>unique</code></td><td>não aceita dois valores iguais; valores nulos podem repetir</td><td><code>email text unique</code></td></tr>
+<tr><td><code>check ( ... )</code></td><td>só aceita linha em que a condição não é falsa</td><td><code>check (preco &gt; 0)</code></td></tr>
+<tr><td><code>references</code></td><td>o valor precisa existir na tabela apontada</td><td><code>cliente_id integer references clientes (id)</code></td></tr>
+<tr><td><code>serial</code></td><td>inteiro preenchido por uma sequência, sem você mandar nada</td><td><code>id serial</code></td></tr>
+<tr><td><code>generated always as identity</code></td><td>o mesmo contador, no padrão SQL, e mais
+moderno</td><td><code>id integer generated always as identity</code></td></tr>
+<tr><td><code>constraint nome ...</code></td><td>dá nome à regra; esse nome aparece nas mensagens de
+erro</td><td><code>constraint preco_positivo check (preco &gt; 0)</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>3. O primeiro erro: o tipo que não existe</h2>
+
+<p>A primeira tentativa da Ana tinha pressa e um lapso de digitação: <code>nome textt not null</code>. O
+banco respondeu <code>ERROR: type "textt" does not exist</code>, imprimiu a linha do comando e um acento
+circunflexo embaixo do trecho exato. É a mensagem mais amigável do PostgreSQL, porque ela não só diz o que
+está errado: ela aponta o dedo para o lugar. Quando o erro vem com <code>LINE 1:</code> e o
+<code>^</code>, leia o <code>^</code> primeiro — ele economiza minutos de procura.</p>
+
+<p>A segunda coisa a notar é o que <em>não</em> aconteceu: a tabela não nasceu pela metade. DDL é atômico —
+ou a instrução inteira vale, ou nada vale. O banco analisa o comando antes de escrever qualquer coisa: nome
+da tabela livre, tipos existentes, nomes de coluna sem repetição, sintaxe fechada. Se qualquer item falhar,
+ele para ali. É por isso que, ao corrigir <code>textt</code> para <code>text</code> e rodar de novo, você
+recebe <code>CREATE TABLE</code> e não um aviso de tabela já existente.</p>
+
+<p>Uma tabela com o mesmo nome, aliás, gera outro erro previsível: <code>relation "clientes" already
+exists</code>. A semente do guia já tem uma tabela <code>clientes</code> (a da padaria), e é por isso que a
+caixa abaixo começa num banco vazio: você vai criar esta tabela do zero, sem colidir com nada.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:CREATE TABLE;;existe:tabela:clientes;;existe:constraint:clientes_email_key">
+  <p class="try-task">O tipo <code>textt</code> não existe, então nada é criado. Troque por <code>text</code>,
+  deixe o e-mail único e a data de cadastro preenchida sozinha. O Verificar cobra a tabela, a constraint
+  <code>clientes_email_key</code> e a coluna <code>criado_em</code>.</p>
+<pre class="sql">create table clientes (
+  id serial primary key,
+  nome textt not null,
+  email text not null,
+  criado_em timestamptz not null
+);</pre>
+<pre class="out">
+ERROR:  type "textt" does not exist
+LINE 3:   nome textt not null,
+               ^
+</pre>
+<pre class="solucao">create table clientes (
+  id serial primary key,
+  nome text not null,
+  email text not null unique,
+  criado_em timestamptz not null
+    default now()
+);</pre>
+</div>
+
+<p>Repare no que as três palavras finais fizeram sem você pedir. <code>primary key</code> criou a constraint
+<code>clientes_pkey</code>, o índice dela e a sequência <code>clientes_id_seq</code> que alimenta o
+<code>serial</code>. <code>unique</code> criou <code>clientes_email_key</code> — esse nome não é enfeite: é
+exatamente o que aparece na mensagem quando alguém tenta cadastrar um e-mail repetido, e é o nome que você
+usa depois para remover a regra. Constraints têm nome porque um dia você vai precisar falar delas.</p>
+
+<h2>4. default: o valor que você não manda</h2>
+
+<p>Quando um <code>insert</code> não menciona uma coluna, o banco tem três caminhos. Se existe um
+<code>default</code>, ele usa; se não existe, guarda <code>NULL</code> (e se a coluna for
+<code>not null</code>, recusa a linha); e se o <code>insert</code> escrever <code>null</code> explicitamente,
+o valor nulo entra — o <code>default</code> só vale para a coluna <em>omitida</em>, não para a coluna
+anulada de propósito. Essa distinção é a origem de metade dos campos vazios em produção: a aplicação manda
+<code>null</code> achando que o banco vai preencher, e o banco obedece.</p>
+
+<p>O <code>default</code> é uma expressão, avaliada a cada linha inserida. Pode ser uma constante
+(<code>0</code>, <code>true</code>, <code>'pendente'</code>), uma chamada de função
+(<code>now()</code>, <code>current_date</code>, <code>gen_random_uuid()</code>) ou uma conta. Duas escolhas
+aparecem toda hora: <code>criado_em timestamptz not null default now()</code>, para não depender da aplicação
+lembrar do carimbo de tempo, e <code>percentual numeric(5,2) not null default 0</code>, para que “sem
+desconto” seja um valor e não um buraco. Note que <code>now()</code> devolve o instante do início da
+transação: todas as linhas do mesmo <code>insert</code> ganham o mesmo valor, o que é justamente o desejado
+num carimbo de criação.</p>
+
+<p>A dupla <code>not null</code> + <code>default</code> é o que permite a aplicação mandar menos dados. O
+código insere nome, e-mail e nada mais; o banco completa o id, a data e o desconto. Sem o
+<code>not null</code>, a coluna aceita o vazio e o relatório da padaria volta a mostrar “—”; sem o
+<code>default</code>, o <code>not null</code> transforma a coluna num campo obrigatório para quem chama. As
+duas cláusulas resolvem problemas opostos e trabalham melhor juntas.</p>
+
+<pre class="term">loja=# \d cupom
+                                        Table "public.cupom"
+   Column   |     Type     | Collation | Nullable |           Default
+------------+--------------+-----------+----------+-----------------------------------
+ id         | integer      |           | not null | nextval('cupom_id_seq'::regclass)
+ codigo     | text         |           | not null |
+ percentual | numeric(5,2) |           | not null | 0
+Indexes:
+    "cupom_pkey" PRIMARY KEY, btree (id)
+    "cupom_codigo_key" UNIQUE CONSTRAINT, btree (codigo)</pre>
+
+<p>Transcrição de um <code>psql</code> real. A coluna <code>Default</code> mostra o que o banco preenche
+sozinho: <code>nextval(...)</code> no id (é assim que o <code>serial</code> aparece por dentro),
+<code>0</code> no percentual e nada no código. A coluna <code>Nullable</code> mostra <code>not null</code> nas
+três. E o rodapé revela os nomes que o <code>create table</code> gerou: <code>cupom_pkey</code> e
+<code>cupom_codigo_key</code>. Quando alguém perguntar “o que essa tabela garante?”, a resposta está nesse
+bloco de três partes: colunas, índices, constraints.</p>
+
+<h2>5. not null: o banco recusando o vazio</h2>
+
+<p><code>not null</code> não é formatação nem conselho: é uma promessa que o banco cobra em todo
+<code>insert</code> e todo <code>update</code>. Se a linha chegar sem valor na coluna, o comando é recusado com
+<code>ERROR: null value in column "codigo" of relation "cupom" violates not-null constraint</code> e um
+<code>DETAIL</code> mostrando a linha inteira que seria gravada: <code>Failing row contains (1, null)</code>.
+Essa linha de <code>DETAIL</code> é ouro quando a coluna obrigatória é a quarta de uma tabela de vinte: ela
+diz qual linha e qual valor chegaram, sem você precisar adivinhar.</p>
+
+<p>Vale separar duas coisas que parecem a mesma. <code>NULL</code> é ausência de valor — o campo em que
+ninguém escreveu nada. Uma string vazia (<code>''</code>) é um valor: tem comprimento zero, mas existe.
+<code>not null</code> recusa a primeira e aceita a segunda, então uma aplicação que manda
+<code>''</code> passa pela constraint e grava um cadastro sem nome. Se o vazio textual também for proibido, a
+regra certa é outra: <code>check (trim(nome) &lt;&gt; '')</code>. Constraints diferentes para problemas
+diferentes.</p>
+
+<div class="trypg" data-goal="erro:violates not-null constraint">
+  <p class="try-task">Esta versão aceita um cupom sem código e grava um registro fantasma. Acrescente
+  <code>not null</code> ao código e rode de novo: o banco tem de recusar o <code>null</code>. O objetivo é
+  ver a mensagem de recusa.</p>
+<pre class="sql">create table cupom (
+  id serial primary key,
+  codigo text,
+  percentual numeric(5,2)
+    not null default 0
+);
+
+insert into cupom (codigo)
+values (null);</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+</pre>
+<pre class="solucao">create table cupom (
+  id serial primary key,
+  codigo text not null,
+  percentual numeric(5,2)
+    not null default 0
+);
+
+insert into cupom (codigo)
+values (null);</pre>
+</div>
+
+<p>Na primeira execução o <code>insert</code> passa e o cupom sem código existe — o verificador reclama porque
+o banco deveria ter recusado. Na segunda, o <code>insert</code> morre com a mensagem de violação e a tabela
+continua vazia. É a diferença entre um esquema que <em>espera</em> bom comportamento e um esquema que o
+<em>exige</em>. E note o detalhe do <code>default 0</code>: o percentual nunca entra nulo, porque quem manda o
+<code>null</code> é a coluna omitida, e a coluna omitida recebe zero.</p>
+
+<p>Uma ressalva que a próxima aula explora: acrescentar <code>not null</code> a uma tabela que já existe
+funciona só se nenhuma linha atual tiver nulo. Caso contrário o banco responde
+<code>column "disponivel" of relation "produtos" contains null values</code> e não muda nada. A ordem certa é
+preencher, conferir, e só então cobrar a regra.</p>
+
+<h2>6. check e references: as regras de casa</h2>
+
+<p><code>check</code> guarda uma condição que toda linha precisa satisfazer. <code>check (preco &gt; 0)</code>
+recusa preço negativo; <code>check (percentual between 0 and 100)</code> recusa desconto de 150%;
+<code>check (email like '%@%')</code> recusa e-mail sem arroba. A condição é avaliada na inserção e em toda
+atualização da linha, então a regra vale para sempre, não para o dia em que foi escrita. Uma sutileza importante:
+a linha é recusada quando a condição é <em>falsa</em>; se a coluna estiver nula e a condição resultar em
+desconhecido, o <code>check</code> deixa passar. Por isso <code>check (preco &gt; 0)</code> não substitui
+<code>not null</code> — um preço nulo passa pelos dois peneiras se a coluna não for obrigatória.</p>
+
+<p>O nome da constraint é gerado automaticamente no formato <code>tabela_coluna_check</code>. Você pode
+escolher o nome escrevendo <code>constraint preco_positivo check (preco &gt; 0)</code>, e vale a pena: a
+mensagem de erro passa a citar <code>preco_positivo</code>, que qualquer pessoa da equipe entende, em vez de
+<code>item_pedido_preco_check</code>, que só o banco entende. Nome de constraint é documentação executável.
+E há um limite: <code>check</code> olha só a própria linha, sem consultar outras tabelas e sem subconsulta.
+Regra que envolve duas tabelas pede <code>references</code> (ou um <em>trigger</em>, assunto de nível
+avançado).</p>
+
+<p><code>references</code> cria a chave estrangeira: a coluna só aceita valor que exista na tabela apontada.
+<code>cliente_id integer not null references clientes (id)</code> garante que todo pedido pertence a um
+cliente cadastrado — e a coluna apontada precisa ser <code>primary key</code> ou <code>unique</code>, porque o
+banco tem de saber que lá existe um valor único para comparar. A recusa acontece nos dois sentidos: um
+<code>insert</code> com cliente inexistente falha com <code>violates foreign key constraint</code> e
+<code>DETAIL: Key (cliente_id)=(99) is not present in table "clientes"</code>; e apagar um cliente que tem
+pedidos também falha, a menos que a chave declare <code>on delete cascade</code>. A aula de chave estrangeira
+já mostrou isso em detalhe; aqui o que importa é que essa cláusula nasce junto com a tabela.</p>
+
+<div class="trypg" data-goal="erro:violates check constraint">
+  <p class="try-task">O tipo <code>numeric(8,2)</code> aceita <code>-5</code> sem reclamar. Acrescente ao preço
+  a condição <code>check (preco &gt; 0)</code> e rode de novo: o banco tem de recusar o item com preço
+  negativo.</p>
+<pre class="sql">create table item_pedido (
+  id serial primary key,
+  produto text not null,
+  preco numeric(8,2) not null
+);
+
+insert into item_pedido
+  (produto, preco)
+values ('Pão francês', -5);</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+</pre>
+<pre class="solucao">create table item_pedido (
+  id serial primary key,
+  produto text not null,
+  preco numeric(8,2) not null
+    check (preco &gt; 0)
+);
+
+insert into item_pedido
+  (produto, preco)
+values ('Pão francês', -5);</pre>
+</div>
+
+<p>O tipo não tinha opinião sobre o sinal: para <code>numeric</code>, <code>-5</code> é um número decimal
+perfeitamente válido. Quem tem opinião é a regra de negócio, e ela se escreve em <code>check</code>. A
+mensagem final cita o nome gerado — <code>violates check constraint "item_pedido_preco_check"</code> — e o
+<code>DETAIL</code> mostra a linha recusada. Guarde esse hábito: recusa de banco não é obstáculo, é o
+formulário da padaria funcionando do jeito que você desenhou.</p>
+
+<h2>7. O que o PostgreSQL valida, e em que ordem</h2>
+
+<p>As regras de uma tabela são verificadas em três momentos distintos, e confundir os momentos é a causa
+número um de expectativa frustrada. No <em>primeiro</em>, ao rodar o <code>create table</code>, o banco
+analisa sintaxe, confere se cada tipo existe, se não há duas colunas com o mesmo nome e se o nome da tabela
+está livre. Nada de dados entra nesse momento: um erro de tipo significa que a tabela não existe depois — não
+existe pela metade, não existe com uma coluna a menos.</p>
+
+<p>No <em>segundo</em>, a cada <code>insert</code> ou <code>update</code>, as constraints entram em ação:
+<code>not null</code> olha a presença do valor, <code>check</code> avalia a condição,
+<code>unique</code> e <code>primary key</code> procuram duplicata, <code>references</code> consulta a tabela
+apontada. A ordem interna não é promessa de contrato; o que importa é que todas são verificadas antes de a
+linha ficar gravada. Se a linha foi gravada, ela obedece a todas. No <em>terceiro</em> momento — quando você
+lê — nada é validado, porque o dado já passou pelo filtro na entrada.</p>
+
+<pre class="term">loja=# create table dup (a int, a text);
+ERROR:  column "a" specified more than once
+loja=# create table teste_tipo (v textt);
+ERROR:  type "textt" does not exist
+LINE 1: create table teste_tipo (v textt)
+                                   ^</pre>
+
+<p>As duas mensagens são do mesmo momento — o da criação — e contam histórias diferentes. A primeira nasce de
+copiar e colar uma coluna e esquecer de trocar o nome: o banco não tenta adivinhar qual das duas você queria.
+A segunda nasce de um tipo digitado errado, e vem com a linha e o acento circunflexo apontando a posição exata.
+Repare que o primeiro erro não traz <code>LINE</code>: quando o problema é estrutural (nome repetido), o
+banco não precisa apontar coluna, só o comando.</p>
+
+<p>Para auditar o que uma tabela garante, existem três janelas. No <code>psql</code>, <code>\d nome</code>
+mostra colunas, tipos, valores padrão, índices e constraints. Em SQL,
+<code>information_schema.columns</code> lista as colunas com <code>is_nullable</code> e
+<code>column_default</code>, o que serve para gerar documento ou conferência automática. E
+<code>pg_constraint</code> guarda as regras com nome e definição. Quem trabalha com banco de dados vive nessas
+três.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O e-mail que entrou duas vezes</p>
+<p>A tabela foi criada sem <code>unique</code> no e-mail, o formulário do site mandou dois cadastros e o
+relatório passou a contar a mesma pessoa como duas clientes. Acrescentar a regra depois exige limpar as
+duplicatas primeiro: com dois iguais na tabela, o <code>alter table ... add constraint ... unique</code> falha
+com <code>could not create unique index</code>. A constraint só pode ser criada quando o dado já obedece a
+ela.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A data de cadastro em branco</p>
+<p>A coluna <code>criado_em</code> nasceu <code>timestamptz</code> sem <code>default</code>. Em três meses,
+trezentas linhas ficaram nulas, porque a aplicação nunca mandava a data. O conserto teve duas partes:
+<code>default now()</code> para as próximas linhas e um <code>update</code> para preencher as antigas com uma
+data de referência. Sem o <code>update</code>, o <code>not null</code> acrescentado depois seria recusado.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O preço negativo da promoção</p>
+<p>Alguém digitou <code>-5</code> no campo de preço de um item importado, e a soma do pedido ficou menor que a
+soma dos produtos. A coluna era <code>numeric(8,2) not null</code>, impecável do ponto de vista do tipo, e
+mesmo assim aceitou o valor. O que faltava era a regra de negócio: <code>check (preco &gt; 0)</code>. Tipo
+diz a forma; constraint diz o sentido.</p>
+</div>
+
+<h2>9. Os erros de DDL, traduzidos</h2>
+
+<p>Vale decorar meia dúzia de mensagens, porque elas se repetem por anos e cada uma tem um conserto curto.
+A tabela abaixo reúne as que aparecem ao criar uma tabela e ao inserir a primeira linha — as duas horas em que
+o esquema está sendo testado de verdade.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Mensagens de CREATE TABLE e do primeiro insert</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>Como resolver</th></tr></thead>
+<tbody>
+<tr><td><code>type "textt" does not exist</code></td><td>o tipo não existe no banco</td><td>conferir a grafia;
+provavelmente era <code>text</code></td></tr>
+<tr><td><code>column "a" specified more than once</code></td><td>duas colunas com o mesmo nome</td><td>renomear
+ou apagar a repetida</td></tr>
+<tr><td><code>relation "clientes" already exists</code></td><td>já existe tabela com esse nome</td><td>usar
+outro nome ou <code>drop</code> antes</td></tr>
+<tr><td><code>syntax error at or near ")"</code></td><td>vírgula sobrando ou parêntese fora de lugar</td><td>tirar
+a vírgula antes do fecha-parêntese</td></tr>
+<tr><td><code>violates not-null constraint</code></td><td>a linha chegou sem valor numa coluna
+obrigatória</td><td>mandar o valor ou acrescentar <code>default</code></td></tr>
+<tr><td><code>violates check constraint</code></td><td>a linha não satisfaz a condição da regra</td><td>corrigir o
+dado ou rever a regra</td></tr>
+<tr><td><code>violates unique constraint</code></td><td>o valor já existe naquela coluna</td><td>usar outro
+valor ou tratar o duplicado</td></tr>
+<tr><td><code>violates foreign key constraint</code></td><td>o valor não existe na tabela apontada</td><td>criar a
+linha pai antes, ou corrigir o id</td></tr>
+<tr><td><code>numeric field overflow</code></td><td>o valor não cabe na precisão declarada</td><td>aumentar a
+precisão da coluna</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que só as quatro primeiras acontecem no <code>create table</code>. As outras cinco são recusas de
+dados: a tabela existe, está correta, e o problema é o valor que tentou entrar. Essa separação vale ouro na
+hora de pedir ajuda — “minha tabela não cria” e “meu insert não entra” são investigações diferentes.</p>
+
+<h2>10. Um exercício e três perguntas</h2>
+
+<p>Antes de escrever, traduza a frase em cláusulas. “Todo cupom tem um código que ninguém pode repetir” é
+<code>not null</code> mais <code>unique</code>. “O desconto nunca é negativo” é
+<code>check (percentual &gt;= 0)</code>. “Se a pessoa não informar o desconto, é zero” é
+<code>default 0</code>. Cada pedaço da frase falada vira um pedaço do <code>create table</code>, e o
+exercício abaixo pede justamente a cláusula que impede o código repetido.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a tabela do cupom</p>
+<div class="ex-code">create table cupom_novo (
+  id serial primary key,
+  codigo text not null <input data-answer="unique">,
+  percentual numeric(5,2) not null
+    check (percentual &gt;= 0)
+);</div>
+<p class="ex-dica">Dica: é a palavra que faz o banco criar uma constraint chamada
+<code>cupom_novo_codigo_key</code> e recusar o segundo cupom com o mesmo código. Sem ela, dois cupons iguais
+entram sem aviso.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que acontece ao rodar um <code>create table</code> com a
+coluna <code>nome textt</code>?</p>
+<label><input type="radio" name="q1"> a tabela é criada e o tipo vira <code>text</code></label>
+<label><input type="radio" name="q1"> o comando falha com <code>type "textt" does not exist</code> e nada é criado</label>
+<label><input type="radio" name="q1"> a tabela é criada sem a coluna problemática</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Para que serve <code>default now()</code> numa coluna
+<code>criado_em timestamptz not null</code>?</p>
+<label><input type="radio" name="q2"> preencher as linhas antigas que estão nulas</label>
+<label><input type="radio" name="q2"> impedir que alguém grave uma data no futuro</label>
+<label><input type="radio" name="q2"> preencher sozinho quando o <code>insert</code> não cita a coluna</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual cláusula recusa um preço negativo?</p>
+<label><input type="radio" name="q3"> <code>check (preco &gt; 0)</code></label>
+<label><input type="radio" name="q3"> <code>not null</code></label>
+<label><input type="radio" name="q3"> <code>default 0</code></label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O <code>create table</code> é um formulário: nome da tabela, parênteses, colunas separadas por vírgula, cada
+uma com nome e tipo, e as cláusulas que restringem o que pode ser guardado. O comando inteiro é atômico — se o
+tipo não existe, a tabela não nasce pela metade. Nome de tabela e de coluna sem aspas, em minúsculas, com
+underscore no lugar de espaço.</p>
+
+<p>Quatro cláusulas fazem o trabalho pesado das garantias. <code>not null</code> proíbe a ausência de valor —
+e não confunde com string vazia. <code>default</code> preenche a coluna que o <code>insert</code> omitiu, e só
+a omitida: <code>null</code> explícito continua nulo. <code>unique</code> recusa o valor repetido e cria uma
+constraint com nome próprio. <code>check</code> avalia uma condição por linha; <code>references</code> amarra
+a coluna a uma linha que exista em outra tabela. Todas podem receber nome com
+<code>constraint nome ...</code>, e esse nome é o que aparece na mensagem de erro.</p>
+
+<p>As validações acontecem em momentos distintos: sintaxe, tipos e nomes repetidos no <code>create</code>;
+<code>not null</code>, <code>check</code>, <code>unique</code> e <code>references</code> a cada
+<code>insert</code>; nada na leitura. Guarde a tradução das mensagens — <code>does not exist</code>,
+<code>specified more than once</code>, <code>already exists</code>, <code>violates ... constraint</code> — e
+você resolve em minutos o que muita gente investiga por horas.</p>
+
+<p>Na próxima aula a tabela já existe e precisa mudar: acrescentar coluna, trocar tipo, renomear, apagar — e o
+cuidado que separa um <code>alter</code> tranquilo de um <code>drop table</code> que leva junto dados que
+ninguém queria perder.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

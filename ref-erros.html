@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mensagens de erro | Guia PostgreSQL</title>
+<meta name="description" content="O catálogo das mensagens de erro do PostgreSQL: a frase em inglês, o SQLSTATE, a causa em uma linha e o conserto — para consultar às três da manhã.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Mensagens de <span class="hl">erro</span></h1>
+<p class="intro">São três da manhã, o site da padaria está fora do ar e a Ana tem uma mensagem em
+inglês na tela: <em>duplicate key value violates unique constraint</em>. Ela não precisa de uma aula
+agora; precisa achar a linha certa em trinta segundos e saber o que fazer. Esta página é o catálogo:
+cada mensagem do PostgreSQL com o código <code>SQLSTATE</code>, a causa em uma linha e o conserto.
+Na dúvida, procure com <code>Ctrl+F</code> pelo pedaço em inglês que você está vendo.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Como ler uma mensagem de erro em camadas: <code>ERROR</code>, <code>DETAIL</code>, <code>HINT</code>, <code>LINE</code> e o caret.</li>
+  <li>O que é o <code>SQLSTATE</code> e por que ele é mais confiável que a frase em inglês.</li>
+  <li>As vinte mensagens que aparecem toda semana, com causa e conserto.</li>
+  <li>As três famílias de erro e o que checar primeiro em cada uma.</li>
+  <li>Como capturar o código de um erro dentro do próprio banco.</li>
+  <li>O que fazer quando o erro acontece no meio de uma transação.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página (e o que ela não cobre)</h2>
+
+<p>Existe erro de digitação, erro de permissão, erro de dado e erro de concorrência, e cada um tem um
+conserto diferente. Esta página separa os quatro. Ela não ensina <code>SQL</code> do zero (para isso
+há o Nível 1), não substitui a documentação oficial e não cobre erro de infraestrutura — servidor
+fora do ar, <em>connection refused</em>, disco cheio: nesses casos o banco nem chega a responder, e o
+problema está na máquina, não no comando.</p>
+
+<p>Também não cobre erro que só existe em versão antiga ou em extensão instalada. O que está aqui é o
+que o PostgreSQL 19 responde quando você erra o dia a dia — e todas as mensagens desta página foram
+produzidas pelo motor que roda no seu navegador, não copiadas de fórum. Quando alguma linha precisar de
+algo que o motor não faz, a própria linha avisa.</p>
+
+<p>Uma explicação que evita muita raiva: as mensagens vêm em inglês porque o servidor as escreve
+assim, e o idioma não é tradução de tela. O servidor tem uma configuração, a <code>lc_messages</code>,
+que pode trocar o idioma delas — quando alguém faz isso, o texto deixa de bater com o que está nos
+fóruns e na documentação. É exatamente por isso que o <code>SQLSTATE</code> existe: ele não muda com o
+idioma, com a versão nem com o nome do objeto. A frase é para você ler; o código é para procurar.</p>
+
+<p>A ordem de leitura é sempre a mesma: primeiro descubra a <strong>família</strong> (a frase), depois
+o <strong>lugar</strong> (o caret), depois o <strong>dado</strong> (o <code>DETAIL</code>). Quem inverte
+essa ordem fica mexendo no valor quando o problema era a vírgula.</p>
+
+<h2>2. O essencial em 10 linhas</h2>
+
+<p>Toda mensagem do PostgreSQL tem um prefixo de gravidade, uma frase em inglês e, na maioria dos
+casos, um pedaço de contexto. <code>ERROR</code> cancela o comando; <code>WARNING</code> avisa e segue;
+<code>NOTICE</code> é conversa. O <code>DETAIL</code> conta o dado que falhou; o <code>HINT</code>
+sugere o conserto; <code>LINE n:</code> e o caret mostram onde. Todo erro tem também um
+<code>SQLSTATE</code>, um código de cinco caracteres que não muda com o idioma nem com a versão do
+texto.</p>
+
+<p>As três famílias que importam: <strong>sintaxe</strong> (o comando não foi entendido — nada rodou),
+<strong>objeto</strong> (tabela, coluna, função com nome errado — nada rodou) e <strong>dado</strong>
+(o comando rodou e o banco recusou o valor — nada foi gravado, mas a transação pode ter sido
+abortada). Erro de dado em transação é o que mais assusta, e tem conserto próprio: §6.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três famílias, e o que checar primeiro</caption>
+<thead><tr><th>Família</th><th>A frase costuma dizer</th><th>O que checar primeiro</th></tr></thead>
+<tbody>
+<tr><td>Sintaxe</td><td><code>syntax error at or near …</code></td><td>Vírgula, parêntese e aspas — o token <em>antes</em> do caret</td></tr>
+<tr><td>Objeto</td><td><code>relation/column/function … does not exist</code></td><td>O nome exato: <code>\dt</code>, <code>\d tabela</code>, acento e maiúscula</td></tr>
+<tr><td>Dado</td><td><code>violates … constraint</code>, <code>invalid input syntax</code></td><td>O <code>DETAIL</code>: ele mostra o valor que falhou</td></tr>
+<tr><td>Permissão</td><td><code>permission denied for …</code></td><td>Quem você é (<code>current_user</code>) e o <code>GRANT</code> que falta</td></tr>
+<tr><td>Concorrência</td><td><code>could not serialize access</code>, <code>deadlock detected</code></td><td>Refazer a transação; é erro para repetir, não para consertar</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>3. Anatomia de uma mensagem</h2>
+
+<p>Antes do catálogo, vale saber o nome das partes — porque o conserto de metade dos erros está numa
+parte que a pessoa nem sabia que existia. Os dois exemplos abaixo saíram do painel desta página, sem
+edição.</p>
+
+<pre class="term">loja=# insert into clientes (nome, email)
+loja-# values ('Dora', 'ana@loja.test');
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(ana@loja.test) already exists.
+
+loja=# insert into produtos (nome, categoria, preco)
+loja-# values (null, 'padaria', 3.00);
+ERROR:  null value in column "nome" of relation "produtos" violates not-null constraint
+DETAIL:  Failing row contains (6, null, padaria, 3.00, 0).</pre>
+
+<p>No primeiro erro, a frase diz o que aconteceu (chave duplicada), o nome entre aspas diz <em>qual</em>
+regra foi violada (<code>clientes_email_key</code>) e o <code>DETAIL</code> entrega o valor culpado:
+<code>ana@loja.test</code>. No segundo, o <code>DETAIL</code> é ainda mais útil — mostra a linha inteira
+que o banco recusou, com <code>null</code> na posição do nome. Sem esse pedaço, você procuraria no
+escuro qual dos campos estava vazio.</p>
+
+<dl class="anatomy">
+<dt><code>ERROR:</code></dt>
+<dd>A gravidade. <code>ERROR</code> cancela o comando; <code>WARNING</code> avisa e continua;
+<code>NOTICE</code> é recado; <code>PANIC</code> derruba o processo (raro e grave).</dd>
+<dt>a frase em inglês</dt>
+<dd>O diagnóstico: <code>does not exist</code>, <code>violates</code>, <code>invalid input syntax</code>.
+É o pedaço que você procura no <code>Ctrl+F</code> desta página.</dd>
+<dt><code>DETAIL:</code></dt>
+<dd>O dado que falhou: a chave repetida, a linha recusada, o valor que não converte. Quase sempre é
+aqui que está a resposta.</dd>
+<dt><code>HINT:</code></dt>
+<dd>A sugestão do servidor. Quando aparece, leia antes de tentar qualquer coisa: ele costuma dizer o
+conserto.</dd>
+<dt><code>LINE n:</code> e o caret</dt>
+<dd>A linha do comando e a coluna onde o analisador parou. O caret aponta o token que não encaixou, e
+o culpado costuma ser o anterior.</dd>
+<dt><code>SQLSTATE</code></dt>
+<dd>Cinco caracteres que identificam a condição: <code>23505</code>, <code>42P01</code>. Não muda com
+o idioma e é o que você pesquisa em documentação e código.</dd>
+</dl>
+
+<h2>4. O catálogo</h2>
+
+<p>Vinte mensagens, agrupadas por família. Cada linha foi produzida pelo motor deste guia: a coluna
+<em>mensagem</em> é o texto em inglês que você vê, e o <em>conserto</em> é o que resolve na prática.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As mensagens que aparecem toda semana</caption>
+<thead><tr><th>Mensagem (pedaço para procurar)</th><th>SQLSTATE</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>relation "x" does not exist</code></td><td>42P01</td><td>Tabela com nome errado, em outro schema, ou que não existe</td><td><code>\dt</code>, corrija o nome, qualifique o schema</td></tr>
+<tr><td><code>column "y" does not exist</code></td><td>42703</td><td>Coluna ausente ou acentuada (<code>preço</code> em vez de <code>preco</code>)</td><td><code>\d tabela</code> e copie o nome exato</td></tr>
+<tr><td><code>syntax error at or near "z"</code></td><td>42601</td><td>Token fora do lugar: vírgula sobrando, palavra faltando</td><td>Olhe o token <em>anterior</em> ao caret</td></tr>
+<tr><td><code>syntax error at end of input</code></td><td>42601</td><td>Comando incompleto: falhou a condição ou o fechamento</td><td>Termine a cláusula; confira os parênteses</td></tr>
+<tr><td><code>missing FROM-clause entry for table "p"</code></td><td>42P01</td><td>Alias usado sem a tabela no <code>FROM</code></td><td>Acrescente a tabela ou tire o alias</td></tr>
+<tr><td><code>column reference "id" is ambiguous</code></td><td>42702</td><td>A mesma coluna existe nas duas tabelas do join</td><td>Qualifique: <code>p.id</code>, <code>c.id</code></td></tr>
+<tr><td><code>must appear in the GROUP BY clause</code></td><td>42803</td><td>Coluna fora do <code>GROUP BY</code> e sem agregação</td><td>Agrupe pela coluna ou agregue com <code>min</code></td></tr>
+<tr><td><code>aggregate functions are not allowed in WHERE</code></td><td>42803</td><td><code>count(*)</code> dentro do <code>WHERE</code></td><td>Use <code>HAVING</code>, que vem depois do <code>GROUP BY</code></td></tr>
+<tr><td><code>function x(integer) does not exist</code></td><td>42883</td><td>Função com nome errado ou tipo de argumento diferente</td><td>Confira o nome e o tipo; use <code>::</code> para converter</td></tr>
+<tr><td><code>violates unique constraint</code></td><td>23505</td><td>Valor repetido em coluna única ou chave primária</td><td>Consulte antes, ou use <code>ON CONFLICT</code></td></tr>
+<tr><td><code>violates foreign key constraint</code></td><td>23503</td><td>O id referenciado não existe na tabela pai</td><td>Crie a linha pai antes, ou corrija o id</td></tr>
+<tr><td><code>violates not-null constraint</code></td><td>23502</td><td>Campo obrigatório recebeu <code>null</code></td><td>Informe o valor ou dê um <code>DEFAULT</code></td></tr>
+<tr><td><code>violates check constraint</code></td><td>23514</td><td>Valor barrado por uma regra da tabela (<code>preco &gt; 0</code>)</td><td>O <code>DETAIL</code> mostra a linha; ajuste o valor</td></tr>
+<tr><td><code>invalid input syntax for type integer</code></td><td>22P02</td><td>Texto onde se espera número; aspas em volta de número</td><td>Tire as aspas; converta com <code>::int</code> só o que é número</td></tr>
+<tr><td><code>numeric field overflow</code></td><td>22003</td><td>Valor maior que a precisão declarada (<code>numeric(8,2)</code>)</td><td>Reduza o valor ou aumente a precisão da coluna</td></tr>
+<tr><td><code>division by zero</code></td><td>22012</td><td>Divisor igual a zero na conta</td><td>Proteja com <code>NULLIF(divisor, 0)</code></td></tr>
+<tr><td><code>relation "produtos" already exists</code></td><td>42P07</td><td><code>CREATE TABLE</code> de algo que já existe</td><td><code>IF NOT EXISTS</code>, ou <code>DROP</code> antes</td></tr>
+<tr><td><code>permission denied for table produtos</code></td><td>42501</td><td>O papel atual não tem o privilégio</td><td><code>GRANT SELECT ON produtos TO papel</code></td></tr>
+<tr><td><code>cannot execute INSERT in a read-only transaction</code></td><td>25006</td><td>Transação aberta com <code>READ ONLY</code></td><td>Comece de novo com <code>begin</code> comum</td></tr>
+<tr><td><code>current transaction is aborted</code></td><td>25P02</td><td>Um erro anterior deixou a transação inválida</td><td><code>ROLLBACK</code> (ou <code>ROLLBACK TO SAVEPOINT</code>)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas linhas desse catálogo merecem atenção especial porque confundem muito. A primeira é
+<code>missing FROM-clause entry for table "p"</code>: o código é <code>42P01</code>, igual ao da
+tabela inexistente, mas o problema é outro — você deu um apelido a uma tabela que não escreveu no
+<code>FROM</code>. A segunda é <code>current transaction is aborted</code>: não é um erro novo, é o
+aviso de que a transação já morreu por causa de um erro anterior. Insistir em rodar mais comandos ali
+só repete a mesma mensagem.</p>
+
+<h2>5. Os detalhes que confundem</h2>
+
+<p><strong>O código engana menos que a frase.</strong> Duas mensagens bem diferentes podem ter o mesmo
+<code>SQLSTATE</code> (como <code>42P01</code> acima), e a mesma frase pode aparecer com códigos
+diferentes conforme a origem. Se você vai tratar o erro em programa, trate pelo código; se vai resolver
+agora, resolva pela frase.</p>
+
+<p><strong>O caret aponta onde, não quem.</strong> Em <code>select nome, from produtos</code>, o caret
+fica embaixo de <code>from</code> — mas o culpado é a vírgula antes dele. A regra prática é olhar um
+token para trás.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os códigos que valem decorar</caption>
+<thead><tr><th>SQLSTATE</th><th>Nome oficial</th><th>Quando você vê</th></tr></thead>
+<tbody>
+<tr><td><code>42601</code></td><td>syntax_error</td><td>Comando mal escrito: nada foi executado</td></tr>
+<tr><td><code>42P01</code></td><td>undefined_table</td><td>Tabela (ou alias) que o banco não encontra</td></tr>
+<tr><td><code>42703</code></td><td>undefined_column</td><td>Coluna que não existe naquela tabela</td></tr>
+<tr><td><code>23505</code></td><td>unique_violation</td><td>Valor repetido em coluna única ou chave primária</td></tr>
+<tr><td><code>23503</code></td><td>foreign_key_violation</td><td>Id que aponta para uma linha que não existe</td></tr>
+<tr><td><code>23502</code></td><td>not_null_violation</td><td>Campo obrigatório vazio</td></tr>
+<tr><td><code>42501</code></td><td>insufficient_privilege</td><td>Falta <code>GRANT</code>, ou você está em outro papel</td></tr>
+<tr><td><code>22P02</code></td><td>invalid_text_representation</td><td>Texto que não vira o tipo pedido (<code>'abc'::int</code>)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um detalhe de leitura que economiza tempo: a mensagem repete o <em>nome do objeto</em> entre aspas.
+<code>violates unique constraint "clientes_email_key"</code> diz exatamente qual índice único reclamou —
+e o nome do índice segue o padrão <code>tabela_coluna_key</code>. Já em
+<code>violates check constraint "produtos_preco_check"</code> você descobre a regra que barrou o valor
+sem precisar abrir a tabela.</p>
+
+<p>O <code>42P07</code> (<code>relation … already exists</code>) merece um parágrafo porque é o erro
+mais chato de script repetido. Quem roda o mesmo arquivo <code>.sql</code> duas vezes recebe esse erro
+na segunda — e o conserto elegante é escrever o <code>DDL</code> de forma idempotente:
+<code>create table if not exists</code>, <code>create index if not exists</code>,
+<code>drop table if exists</code>. Sem o <code>if</code>, o script só funciona uma vez na vida, e a
+segunda execução vira investigação.</p>
+
+<p>Por último, o erro que não é erro: <code>column "preco" does not exist</code> pode aparecer porque a
+coluna existe em <em>outra</em> tabela do join. O banco não adivinha de qual tabela você fala quando há
+duas com a mesma coluna — e aí ele prefere reclamar de ambiguidade
+(<code>column reference "id" is ambiguous</code>) a escolher por você.</p>
+
+<h2>6. As mensagens que não são erro</h2>
+
+<p>Nem tudo que aparece em vermelho no terminal cancelou alguma coisa. <code>WARNING</code> indica que
+o comando rodou com ressalva — por exemplo, um <code>DROP</code> que não encontrou o objeto mas você
+pediu <code>IF EXISTS</code>. <code>NOTICE</code> é recado do próprio comando, como o
+<code>CREATE TABLE</code> avisando que criou uma sequência implícita. E <code>HINT</code> é sugestão,
+não erro.</p>
+
+<p>Quando a mensagem não basta, existe uma segunda camada: o <code>psql</code> sabe mostrar o código e
+o ponto interno do PostgreSQL que gerou o erro. Basta ligar o modo detalhado na sessão. O bloco abaixo
+é transcrição de uma sessão num servidor real — o painel do guia não reproduz essa configuração do
+cliente:</p>
+
+<pre class="term">loja=# \set VERBOSITY verbose
+loja=# select * from produto;
+ERROR:  42P01: relation "produto" does not exist
+LINE 1: select * from produto
+                      ^
+LOCATION:  parserOpenTable, parse_relation.c
+
+loja=# \set VERBOSITY default</pre>
+
+<p>O <code>42P01</code> entre o <code>ERROR</code> e a frase é o que você pesquisa. O
+<code>LOCATION</code> é para quem programa o próprio PostgreSQL; no dia a dia, ignore. Para desligar,
+volte ao padrão com <code>\set VERBOSITY default</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As gravidades e o que fazer com cada uma</caption>
+<thead><tr><th>Gravidade</th><th>O comando continua?</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>ERROR</code></td><td>Não: é cancelado</td><td>Ler a frase, o <code>DETAIL</code> e o caret; corrigir e repetir</td></tr>
+<tr><td><code>WARNING</code></td><td>Sim</td><td>Ler; às vezes indica que o efeito não foi o esperado</td></tr>
+<tr><td><code>NOTICE</code></td><td>Sim</td><td>Informativo; dá para ignorar sem culpa</td></tr>
+<tr><td><code>DETAIL</code></td><td>—</td><td>É uma linha extra de um erro ou aviso: leia sempre</td></tr>
+<tr><td><code>HINT</code></td><td>—</td><td>Sugestão do servidor: costuma ser o conserto literal</td></tr>
+<tr><td><code>PANIC</code></td><td>Não, e derruba conexões</td><td>Reiniciar; olhar o log do servidor</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vale guardar também uma rotina de leitura para a madrugada, com três perguntas em ordem. Uma:
+o comando executou alguma coisa? (Se a frase tem <code>syntax</code> ou <code>does not exist</code>,
+não.) Dois: o problema é o valor ou a regra? (Se tem <code>violates</code>, é o valor contra uma regra
+declarada; se tem <code>invalid input syntax</code>, é o valor contra o tipo.) Três: existe transação
+aberta? (Se a mensagem é <code>current transaction is aborted</code>, o conserto é
+<code>rollback</code> e o problema real foi o erro anterior.) Essas três perguntas resolvem a maioria
+dos chamados sem abrir documentação nenhuma.</p>
+
+<p>Existe ainda um jeito de <em>descobrir</em> o código sem esperar pelo erro na tela: pedir ao próprio
+banco que capture a exceção e guarde o <code>SQLSTATE</code>. É o que a segunda caixa desta página faz,
+com um bloco <code>do</code> e um tratador de exceção. Serve para montar uma tabela de diagnóstico, para
+testar qual regra está barrando uma carga, ou para descobrir o código exato de um erro que você vai
+tratar no programa.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa é o mínimo que funciona: fazer o erro acontecer de propósito, para lê-lo sem
+nervosismo. A segunda é o truque de captura do <code>SQLSTATE</code>, que vale mais do que parece.</p>
+
+<div class="trypg" data-goal="erro:duplicate key value violates unique constraint;;texto:already exists">
+  <p class="try-task">O e-mail <code>ana@loja.test</code> já está no banco. Troque o e-mail do novo
+  cliente por esse e leia a mensagem inteira: o <code>ERROR</code>, o nome da regra e o
+  <code>DETAIL</code> com o valor repetido.</p>
+<pre class="sql">insert into clientes (nome, email)
+values ('Dora', 'dora@loja.test');</pre>
+<pre class="out">
+INSERT 0 1
+</pre>
+<pre class="solucao">insert into clientes (nome, email)
+values ('Dora', 'ana@loja.test');</pre>
+</div>
+
+<p>Repare no que o <code>DETAIL</code> entrega: <code>Key (email)=(ana@loja.test) already exists.</code>
+Ele diz qual coluna, qual valor e que o valor já está lá. Com isso você conserta em um passo: ou muda o
+e-mail, ou busca o cliente existente antes de inserir. É a diferença entre ler a mensagem e adivinhar.</p>
+
+<div class="trypg" data-goal="valor:select msg from log_erros=23505;;conta:select * from log_erros=1">
+  <p class="try-task">Faça o banco capturar o código do erro: dentro do bloco, insira um cliente com
+  <code>id</code> 1 (que já existe), e no tratador grave o <code>sqlstate</code> na tabela
+  <code>log_erros</code>. O resultado tem de ser <code>23505</code>.</p>
+<pre class="sql">create table log_erros (msg text);
+select * from log_erros;</pre>
+<pre class="out">
+CREATE TABLE
+msg
+---
+(0 rows)
+</pre>
+<pre class="solucao">create table log_erros (msg text);
+do $$
+begin
+  insert into clientes (id, nome)
+  values (1, 'Clone');
+exception when others then
+  insert into log_erros
+  values (sqlstate);
+end $$;
+select * from log_erros;</pre>
+</div>
+
+<p>O bloco <code>do</code> executa código de procedimento sem criar função nenhuma, e o
+<code>exception when others</code> captura qualquer erro. Dentro do tratador, <code>sqlstate</code> é
+uma variável pronta com o código — <code>23505</code>, no caso — e <code>sqlerrm</code> traz a frase.
+É assim que se constrói um log de erros decente, com código e mensagem, em vez de texto solto.</p>
+
+<p>Numa carga de dados de verdade, essa tabela de log é o que separa "importou 9.000 linhas" de
+"importou 8.412 linhas e ninguém sabe quais falharam". A receita é sempre a mesma: a tabela de log nasce
+com duas colunas (<code>sqlstate</code> e <code>mensagem</code>), cada linha problemática entra num
+bloco com tratador, e no fim você agrupa por código para ver o padrão — <code>23503</code> em massa,
+por exemplo, quer dizer que a ordem de carga está errada e os pais ainda não existem.</p>
+
+<p>Uma ressalva importante sobre transação: quando um erro acontece dentro de
+<code>begin … commit</code>, a transação inteira fica inválida e todo comando seguinte responde
+<code>current transaction is aborted, commands ignored until end of transaction block</code>. O único
+caminho é <code>rollback</code> — ou, se você tinha um <code>savepoint</code>, voltar até ele. Detalhe
+de cada comando em <a href="ref-transacoes.html">Transações</a>.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>Os erros de sintaxe têm uma aula inteira, com o método de leitura do caret:
+<a href="erro-de-sintaxe.html">Erro de sintaxe</a>. Os de tipo, que aparecem quando número e texto se
+misturam, estão em <a href="erro-de-tipo.html">Erro de tipo</a>. E a violação de campo obrigatório,
+que é o erro mais comum de quem está começando a inserir dados, tem
+<a href="violacao-de-not-null.html">Not null violado</a>.</p>
+
+<p>Para o outro lado da moeda — o erro que não impede nada e só deixa a consulta lenta — a página é
+<a href="ref-planos.html">Planos de execução</a>. E se a dúvida for sobre quem pode fazer o quê, o
+catálogo de permissões está em <a href="ref-privilegios.html">Privilégios</a>.</p>
+
+<p>Duas dicas de rotina que valem mais que qualquer catálogo: leia o <code>DETAIL</code> antes de
+qualquer tentativa, e rode <code>\set VERBOSITY verbose</code> na sessão em que você está investigando.
+As duas juntas transformam "deu erro" em "deu <code>23505</code> na coluna <code>email</code> com o
+valor tal".</p>
+
+<h2>Resumo</h2>
+
+<p>Uma mensagem do PostgreSQL tem gravidade (<code>ERROR</code>, <code>WARNING</code>,
+<code>NOTICE</code>), uma frase em inglês com o nome do objeto entre aspas, um <code>DETAIL</code> com
+o dado que falhou e, quando dá, um <code>HINT</code> com o conserto. O <code>SQLSTATE</code> é o código
+estável de cinco caracteres — <code>23505</code> para valor repetido, <code>42P01</code> para tabela
+inexistente, <code>42703</code> para coluna, <code>42601</code> para sintaxe.</p>
+
+<p>O conserto segue a família: sintaxe se resolve olhando a vírgula antes do caret; objeto se resolve
+com <code>\d</code> e o nome exato; dado se resolve lendo o <code>DETAIL</code> e ajustando o valor;
+permissão se resolve com <code>GRANT</code>. E erro dentro de transação não se conserta com mais
+comandos — só com <code>rollback</code> ou <code>savepoint</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

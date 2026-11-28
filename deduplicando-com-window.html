@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deduplicar com Janela | Guia PostgreSQL</title>
+<meta name="description" content="Como usar row_number numa subconsulta para ficar com uma linha por chave: conferir as duplicatas, apagar as antigas com segurança e evitar o DELETE que apaga tudo.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Deduplicar com <span class="hl">Janela</span></h1>
+<p class="intro">A Ana exportou a lista de clientes da planilha e importou no banco. Quando abriu a
+tela de contatos, lá estavam “Ana” e “Ana Maria” com o mesmo e-mail, “Bia” e “Bia Souza” também. Não
+era erro de digitação: era a mesma pessoa cadastrada duas vezes, uma vez em cada ano. A pergunta que
+ela precisa responder é simples — <em>qual das duas fica?</em> —, e a resposta tem duas partes: uma
+consulta que numera as linhas de cada e-mail, da mais nova para a mais antiga, e um <code>DELETE</code>
+que apaga só as que sobraram com número maior que 1. Nesta aula a Ana faz as duas e aprende por que o
+jeito “óbvio” de apagar duplicatas apaga também a linha que ela queria manter.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma duplicata e o que significa “ficar com uma linha por chave”.</li>
+  <li>Como numerar as linhas de cada grupo com <code>row_number() over (partition by … order by …)</code>.</li>
+  <li>Por que esse cálculo precisa de uma subconsulta para virar filtro.</li>
+  <li>Como apagar apenas as linhas repetidas com <code>DELETE … WHERE id IN (…)</code>.</li>
+  <li>O erro que apaga todas as linhas do grupo, inclusive a boa.</li>
+  <li>O mesmo padrão aplicado a outra chave: uma linha por pedido.</li>
+  <li>O que conferir antes de apagar, e como desfazer se algo der errado.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a planilha importada duas vezes</h2>
+
+<p>A lista que chegou no banco tem cinco linhas e três e-mails distintos:</p>
+
+<pre class="term">id | nome      | email          | atualizado_em
+---+-----------+----------------+---------------
+ 1 | Ana       | ana@loja.test  | 2026-11-01
+ 2 | Ana Maria | ana@loja.test  | 2026-11-20
+ 3 | Bia       | bia@loja.test  | 2026-11-05
+ 4 | Bia Souza | bia@loja.test  | 2026-11-18
+ 5 | Caio      | caio@loja.test | 2026-11-10</pre>
+
+<p>Para a Ana, isso é uma lista de três clientes com dois cadastros velhos. Para o banco, são cinco
+linhas de uma tabela comum: ele não sabe que <code>email</code> deveria ser único, porque ninguém
+criou essa regra. A regra até existe na cabeça de quem cadastra, mas o banco só obedece ao que está
+escrito.</p>
+
+<p>Deduplicar é escolher, entre as linhas que têm a mesma chave, uma para ficar. A chave aqui é o
+e-mail; poderia ser o CPF, o código do produto, o número da nota. E “escolher” exige um critério: a
+mais recente, a mais completa, a que tem o telefone preenchido. Sem critério, você não está
+deduplicando — está sorteando.</p>
+
+<p>O critério da Ana é o bom senso de quem conhece o negócio: fica o cadastro atualizado mais
+recentemente, porque é o que tem o nome corrigido. No caso dela, a “Ana Maria” de 20 de novembro vence
+a “Ana” de 1º de novembro, e a “Bia Souza” vence a “Bia”. O Caio não tem concorrente e fica como
+está.</p>
+
+<h2>2. Duplicata não é erro de digitação</h2>
+
+<p>Quase toda tabela de cliente em empresa pequena tem duplicata, e quase nunca por descuido de quem
+digitou. As causas são previsíveis: a planilha foi importada duas vezes, uma integração reenviou o
+cadastro, o cliente se cadastrou no site e depois por telefone, o formulário não tinha e-mail único.
+Nenhuma dessas causas é resolvida por “prestar atenção” — são resolvidas por uma regra no banco, que é
+o assunto da aula de constraint, e por uma limpeza, que é o assunto desta.</p>
+
+<p>Antes de apagar, vale entender o tamanho do problema. Uma tabela com 5 linhas e 2 repetidas pode ser
+conferida a olho. Uma com 50 mil linhas e 3 mil repetidas, não. Por isso o trabalho começa com uma
+consulta que mostra todas as linhas marcadas com um número: 1 para a que fica, 2 em diante para as que
+saem. É esse número que transforma “duplicata” em uma decisão linha por linha.</p>
+
+<dl class="anatomy">
+<dt>chave</dt>
+<dd>A coluna (ou conjunto de colunas) que identifica o cadastro. Aqui, o e-mail; num pedido, o número
+do pedido.</dd>
+<dt>duplicata</dt>
+<dd>Duas ou mais linhas com a mesma chave. Não é um erro do banco: é um estado dos dados.</dd>
+<dt>row_number()</dt>
+<dd>A função que numera as linhas de uma partição, de 1 em diante, na ordem que você escolher.</dd>
+<dt>partition by</dt>
+<dd>A separação em grupos: a numeração recomeça em 1 para cada grupo.</dd>
+<dt>subconsulta</dt>
+<dd>Uma consulta dentro de outra. Serve para calcular a janela e só depois filtrar pelo resultado,
+já que o <code>WHERE</code> não pode usar funções de janela.</dd>
+</dl>
+
+<h2>3. Numerando as linhas de cada e-mail</h2>
+
+<p>O primeiro passo é uma consulta de leitura, sem apagar nada. Ela mostra a tabela inteira com uma
+coluna a mais: a posição de cada linha dentro do seu e-mail, da mais nova para a mais antiga. A
+ferramenta é <code>row_number()</code>, e a partição é o e-mail.</p>
+
+<pre class="term">select id, nome, email, atualizado_em,
+       row_number() over (partition by email order by atualizado_em desc) as rn
+from contatos
+order by email, rn;
+
+id | nome      | email          | atualizado_em | rn
+---+-----------+----------------+---------------+---
+ 2 | Ana Maria | ana@loja.test  | 2026-11-20    |  1
+ 1 | Ana       | ana@loja.test  | 2026-11-01    |  2
+ 4 | Bia Souza | bia@loja.test  | 2026-11-18    |  1
+ 3 | Bia       | bia@loja.test  | 2026-11-05    |  2
+ 5 | Caio      | caio@loja.test | 2026-11-10    |  1</pre>
+
+<p>Leia a coluna <code>rn</code> de baixo para cima se quiser: cada e-mail tem o seu próprio 1. As
+linhas com <code>rn = 1</code> são as que ficam; as com <code>rn &gt; 1</code> são as que saem. É uma
+consulta de leitura, então nada foi alterado — e já dá para conferir com a Ana que as escolhas fazem
+sentido antes de apagar qualquer coisa.</p>
+
+<div class="trypg" data-goal="conta:select * from conferencia where rn &gt; 1=2">
+  <p class="try-task">A tabela <code>conferencia</code> deveria receber só as linhas que vão sair. O
+  <code>row_number</code> está sem <code>partition by</code>, então só uma linha fica com
+  <code>rn = 1</code> no banco inteiro. Corrija a partição e confira: devem sobrar duas linhas.</p>
+<pre class="sql">create table contatos (id serial primary key, nome text, email text, atualizado_em date);
+insert into contatos (nome, email, atualizado_em) values
+  ('Ana', 'ana@loja.test', '2026-11-01'),
+  ('Ana Maria', 'ana@loja.test', '2026-11-20'),
+  ('Bia', 'bia@loja.test', '2026-11-05'),
+  ('Bia Souza', 'bia@loja.test', '2026-11-18'),
+  ('Caio', 'caio@loja.test', '2026-11-10');
+
+create table conferencia (id int, nome text, email text, atualizado_em date, rn int);
+
+insert into conferencia
+select id, nome, email, atualizado_em,
+       row_number() over (order by atualizado_em desc) as rn
+from contatos;
+
+select * from conferencia order by rn;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 5
+CREATE TABLE
+INSERT 0 5
+id | nome      | email          | atualizado_em | rn
+---+-----------+----------------+---------------+---
+ 2 | Ana Maria | ana@loja.test  | 2026-11-20    |  1
+ 4 | Bia Souza | bia@loja.test  | 2026-11-18    |  2
+ 5 | Caio      | caio@loja.test | 2026-11-10    |  3
+ 3 | Bia       | bia@loja.test  | 2026-11-05    |  4
+ 1 | Ana       | ana@loja.test  | 2026-11-01    |  5
+(5 rows)
+</pre>
+<pre class="solucao">create table contatos (id serial primary key, nome text, email text, atualizado_em date);
+insert into contatos (nome, email, atualizado_em) values
+  ('Ana', 'ana@loja.test', '2026-11-01'),
+  ('Ana Maria', 'ana@loja.test', '2026-11-20'),
+  ('Bia', 'bia@loja.test', '2026-11-05'),
+  ('Bia Souza', 'bia@loja.test', '2026-11-18'),
+  ('Caio', 'caio@loja.test', '2026-11-10');
+
+create table conferencia (id int, nome text, email text, atualizado_em date, rn int);
+
+insert into conferencia
+select id, nome, email, atualizado_em,
+       row_number() over (partition by email order by atualizado_em desc) as rn
+from contatos;
+
+select * from conferencia order by rn;</pre>
+</div>
+
+<p>Repare no que a versão errada produz: com <code>order by atualizado_em desc</code> e sem
+<code>partition by</code>, a numeração é uma só para a tabela inteira — a Ana Maria fica com 1, a Bia
+Souza com 2, o Caio com 3 e assim por diante. O filtro <code>rn &gt; 1</code> então devolve quatro
+linhas em vez de duas, e a “limpeza” apagaria o Caio, que não tem duplicata nenhuma.</p>
+
+<h2>4. Do número ao filtro: a subconsulta</h2>
+
+<p>O passo seguinte parece óbvio e não funciona: filtrar direto, <code>where row_number() over (…) = 1</code>.
+O PostgreSQL recusa, porque o <code>WHERE</code> roda antes de as janelas serem calculadas — é a mesma
+regra que a aula de janela nomeada explicou. O caminho é calcular a janela numa consulta interna e
+filtrar na consulta de fora:</p>
+
+<pre class="file" data-file="sobras.sql">select *
+from (
+  select id, nome, email,
+         row_number() over (partition by email order by atualizado_em desc) as rn
+  from contatos
+) x
+where rn &gt; 1;</pre>
+
+<p>Essa construção tem três partes e vale decorar a forma. A mais interna calcula a numeração e não
+filtra nada. A do meio dá um nome à tabela resultante — aqui, <code>x</code> (ou <code>dup</code>,
+como no exemplo da caixa) —, e esse nome é obrigatório: toda subconsulta no <code>FROM</code> precisa
+de um apelido. A de fora filtra pelo número que já existe como coluna comum.</p>
+
+<p>Esse é o padrão que a internet chama de “greatest-n-per-group” quando o objetivo é pegar o maior de
+cada grupo, e de “deduplicação” quando é apagar o resto. A estrutura é a mesma; o que muda é o
+critério de ordenação e o que você faz com o resultado.</p>
+
+<h2>5. Apagando só as linhas repetidas</h2>
+
+<p>Com a lista de sobras na mão, o <code>DELETE</code> fica curto: apague as linhas cujo
+<code>id</code> aparece na lista de <code>rn &gt; 1</code>. É importante apagar por
+<code>id</code> e não por e-mail: o e-mail é justamente o que as linhas têm em comum, então filtrar por
+ele atinge as duas — inclusive a que fica.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from contatos=3;;valor:select count(distinct email) from contatos=3">
+  <p class="try-task">O <code>DELETE</code> abaixo apaga toda linha cujo e-mail aparece mais de uma vez
+  — inclusive as que deveriam ficar. Troque por um <code>DELETE</code> que apague só os
+  <code>id</code> com <code>rn &gt; 1</code> e confira que sobram três contatos.</p>
+<pre class="sql">create table contatos (id serial primary key, nome text, email text, atualizado_em date);
+insert into contatos (nome, email, atualizado_em) values
+  ('Ana', 'ana@loja.test', '2026-11-01'),
+  ('Ana Maria', 'ana@loja.test', '2026-11-20'),
+  ('Bia', 'bia@loja.test', '2026-11-05'),
+  ('Bia Souza', 'bia@loja.test', '2026-11-18'),
+  ('Caio', 'caio@loja.test', '2026-11-10');
+
+delete from contatos
+where email in (
+  select email from contatos group by email having count(*) &gt; 1);
+
+select id, nome, email from contatos order by id;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 5
+DELETE 4
+id | nome | email
+---+------+---------------
+ 5 | Caio | caio@loja.test
+(1 row)
+</pre>
+<pre class="solucao">create table contatos (id serial primary key, nome text, email text, atualizado_em date);
+insert into contatos (nome, email, atualizado_em) values
+  ('Ana', 'ana@loja.test', '2026-11-01'),
+  ('Ana Maria', 'ana@loja.test', '2026-11-20'),
+  ('Bia', 'bia@loja.test', '2026-11-05'),
+  ('Bia Souza', 'bia@loja.test', '2026-11-18'),
+  ('Caio', 'caio@loja.test', '2026-11-10');
+
+delete from contatos
+where id in (
+  select id from (
+    select id, row_number() over (partition by email order by atualizado_em desc) as rn
+    from contatos) dup
+  where rn &gt; 1);
+
+select id, nome, email from contatos order by id;</pre>
+</div>
+
+<p>O <code>DELETE</code> errado devolve <code>DELETE 4</code> e sobra um único contato: o Caio. É o
+sintoma clássico — a tabela fica “limpa” de um jeito que parece certo até alguém notar que os clientes
+sumiram. O certo devolve <code>DELETE 2</code> e deixa as três linhas atualizadas. A diferença entre os
+dois está em uma palavra: o filtro é pelo <code>id</code> da linha que sobra, não pela chave que se
+repete.</p>
+
+<p>Note também que o <code>DELETE</code> pode usar a subconsulta direto, sem <code>CREATE TABLE</code>
+no meio. A consulta interna é calculada no momento da execução, com os dados que existem ali — e as
+linhas apagadas somem do resultado da consulta de fora conforme a execução anda. Por isso o padrão é
+seguro: a lista é montada antes, e o apagamento segue a lista.</p>
+
+<h2>6. Uma linha por pedido: o mesmo padrão, outra chave</h2>
+
+<p>O padrão não é sobre e-mail. Sempre que existe “a melhor linha de cada grupo”, ele serve. Na
+padaria, a pergunta seguinte foi: <em>qual foi o item mais caro de cada pedido?</em> A chave é
+<code>pedido_id</code>; a ordem é <code>preco_unitario desc</code>; a partição é o pedido.</p>
+
+<div class="trypg" data-goal="conta:select * from destaques=4;;valor:select produto_id from destaques where pedido_id = 3=3">
+  <p class="try-task">Preencha <code>destaques</code> com o item mais caro de cada pedido. O
+  <code>row_number</code> está sem <code>partition by</code>, então só um pedido fica representado.
+  Corrija para que cada pedido tenha o seu primeiro lugar.</p>
+<pre class="sql">create table destaques (pedido_id int, produto_id int, quantidade int, preco_unitario numeric(8,2));
+
+insert into destaques
+select pedido_id, produto_id, quantidade, preco_unitario
+from (
+  select *, row_number() over (order by preco_unitario desc) as rn
+  from itens_pedido
+) x
+where rn = 1;
+
+select * from destaques order by pedido_id;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+pedido_id | produto_id | quantidade | preco_unitario
+----------+------------+------------+---------------
+        1 |          3 |          1 |          18.50
+(1 row)
+</pre>
+<pre class="solucao">create table destaques (pedido_id int, produto_id int, quantidade int, preco_unitario numeric(8,2));
+
+insert into destaques
+select pedido_id, produto_id, quantidade, preco_unitario
+from (
+  select *, row_number() over (partition by pedido_id order by preco_unitario desc) as rn
+  from itens_pedido
+) x
+where rn = 1;
+
+select * from destaques order by pedido_id;</pre>
+</div>
+
+<p>A versão certa devolve quatro linhas, uma por pedido: o bolo de fubá nos pedidos 1 e 3, o café no
+pedido 2 e o suco no pedido 4. O pedido 1 tinha três itens e agora está representado por um — o mais
+caro deles. Se o critério fosse “o mais vendido em quantidade”, bastava trocar o
+<code>order by preco_unitario desc</code> por <code>order by quantidade desc</code>, e o resultado
+mudaria sem tocar no resto da consulta. É a vantagem de separar critério (a ordem) de estrutura (a
+partição).</p>
+
+<p>Um cuidado com empates: se dois itens do mesmo pedido tiverem o mesmo preço, o
+<code>row_number</code> escolhe um deles sem avisar, porque ele sempre numera — não empata. Para
+empates, o certo é acrescentar um segundo critério na ordem, como
+<code>order by preco_unitario desc, produto_id</code>, para que o resultado seja o mesmo toda vez que
+a consulta rodar.</p>
+
+<h2>7. Antes de apagar, conferir</h2>
+
+<p>Um <code>DELETE</code> não tem botão de desfazer fora de uma transação. Antes de rodar em dados de
+verdade, três conferências baratas: contar as linhas antes e depois (5 virou 3?), conferir que o
+número de chaves distintas é igual ao número de linhas que ficaram (3 e 3), e olhar a lista de
+sobras para ver se algum cliente importante está nela.</p>
+
+<p>Se você usa transação — e em dados de verdade, usa —, o roteiro é: <code>begin</code>, o
+<code>delete</code>, as conferências, e só então <code>commit</code>. Se algo não bater,
+<code>rollback</code> devolve tudo como estava. O motor deste guia roda cada caixa em um banco próprio
+e recomeça do zero a cada Rodar; transação de verdade tem aula própria no próximo nível.</p>
+
+<p>Vale também guardar a lista de antes. Uma tabela de conferência como a da primeira caixa custa
+pouco espaço e responde à pergunta que sempre aparece dois dias depois: “quem foi apagado mesmo?”. Em
+um servidor de verdade, a versão adulta disso é o backup antes da limpeza — e <code>pg_dump</code> não
+roda aqui no painel, mas o conceito é o mesmo: cópia primeiro, cirurgia depois.</p>
+
+<h2>8. Os erros que aparecem sempre</h2>
+
+<p>Quatro tropeços concentram quase todos os problemas. O primeiro é esquecer o
+<code>partition by</code>: a numeração vira uma só para a tabela inteira, e o filtro deixa passar
+quase tudo — ou apaga quase tudo. O segundo é apagar pela chave em vez de apagar pelo
+<code>id</code>: some o grupo inteiro, inclusive a linha boa.</p>
+
+<p>O terceiro é usar <code>rank()</code> ou <code>dense_rank()</code> no lugar de
+<code>row_number()</code> sem pensar. Em empate, <code>rank</code> dá o mesmo número para as duas
+linhas — e um filtro <code>rn = 1</code> devolveria duas linhas onde você esperava uma. Para “ficar com
+uma”, <code>row_number</code> é o certo justamente porque ele nunca empata. O quarto é rodar o
+<code>DELETE</code> sem <code>WHERE</code> por descuido de edição — o que apaga a tabela toda e não
+tem volta.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Qual função de janela usar para deduplicar</caption>
+<thead><tr><th>Função</th><th>Com empate</th><th>Serve para</th></tr></thead>
+<tbody>
+<tr><td><code>row_number()</code></td><td>numera diferente: 1, 2, 3</td><td>ficar com uma linha por chave (o caso desta aula)</td></tr>
+<tr><td><code>rank()</code></td><td>empata e pula: 1, 1, 3</td><td>listar os primeiros, aceitando empate</td></tr>
+<tr><td><code>dense_rank()</code></td><td>empata sem pular: 1, 1, 2</td><td>posição em ranking, sem buracos</td></tr>
+<tr><td><code>count(*) over</code></td><td>conta o grupo</td><td>só marcar quem tem duplicata</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vale saber que existe um atalho do PostgreSQL para o mesmo problema: <code>select distinct on (email) …</code>.
+Ele devolve uma linha por e-mail e dispensa a subconsulta, mas exige um <code>order by</code> que
+comece pela coluna do <code>distinct on</code>. É mais curto e menos portátil — em outros bancos, não
+existe. Para apagar, o <code>row_number</code> continua sendo o caminho porque você enxerga a lista
+inteira antes de decidir.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O roteiro da limpeza, passo a passo</caption>
+<thead><tr><th>Passo</th><th>O que rodar</th><th>O que conferir</th></tr></thead>
+<tbody>
+<tr><td>1. numerar</td><td><code>row_number() over (partition by chave order by critério)</code></td><td>cada grupo tem o seu próprio 1</td></tr>
+<tr><td>2. listar as sobras</td><td><code>select * from (…) x where rn &gt; 1</code></td><td>as linhas que vão sair fazem sentido</td></tr>
+<tr><td>3. contar</td><td><code>select count(*)</code> e <code>count(distinct chave)</code></td><td>o total menos as sobras é o número de chaves</td></tr>
+<tr><td>4. apagar</td><td><code>delete from t where id in (…)</code></td><td>a mensagem <code>DELETE n</code> bate com o esperado</td></tr>
+<tr><td>5. confirmar</td><td><code>select count(*) from t</code></td><td>sobrou uma linha por chave, e nenhuma a menos</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O cliente que sumiu</p>
+<p>Depois de uma limpeza “rápida”, a padaria perdeu o cadastro do Caio — que nunca teve duplicata. A
+consulta usada era a do <code>DELETE</code> por e-mail, e o Caio entrou no bolo porque o e-mail dele
+aparecia… uma vez só? Não: o que aconteceu foi pior. A lista de e-mails repetidos foi montada com
+<code>group by</code> errado e trouxe todos. A lição ficou: antes de apagar, rode a mesma condição
+como <code>select</code> e leia as linhas.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Duas linhas com a mesma data</p>
+<p>Numa importação, os dois cadastros da Bia tinham exatamente a mesma data de atualização. O
+<code>row_number</code> escolheu um deles, e a escolha podia mudar de uma execução para outra — o que
+é pior do que escolher “errado”, porque um dia o relatório mostra um nome e no outro, outro. O
+conserto foi acrescentar um critério de desempate na ordem: <code>order by atualizado_em desc, id</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A tabela grande que demorou</p>
+<p>Com 300 linhas, a subconsulta responde na hora. Com 3 milhões, ela ainda responde — mas o
+<code>DELETE</code> que apaga 200 mil linhas de uma vez segura a tabela por um bom tempo. Em dados de
+verdade, o caminho é apagar em lotes (por faixa de <code>id</code>) e rodar o <code>VACUUM</code>
+depois. O padrão de numeração é o mesmo; só a execução muda de escala.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. Por que o filtro <code>rn &gt; 1</code> precisa de uma subconsulta?</p>
+<label><input type="radio" name="q1"> porque <code>row_number</code> só funciona dentro de subconsulta</label>
+<label><input type="radio" name="q1"> porque o <code>DELETE</code> não aceita <code>WHERE</code> com funções</label>
+<label><input type="radio" name="q1"> porque funções de janela não podem ser usadas no <code>WHERE</code>: ele roda antes do cálculo</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Por que o <code>DELETE</code> por e-mail apaga a linha que deveria ficar?</p>
+<label><input type="radio" name="q2"> porque todas as linhas do grupo têm aquele e-mail, inclusive a boa</label>
+<label><input type="radio" name="q2"> porque o <code>DELETE</code> sempre apaga a primeira linha</label>
+<label><input type="radio" name="q2"> porque o e-mail não é uma coluna indexada</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Qual função garante exatamente uma linha por grupo, mesmo com empate?</p>
+<label><input type="radio" name="q3"> <code>rank()</code></label>
+<label><input type="radio" name="q3"> <code>row_number()</code></label>
+<label><input type="radio" name="q3"> <code>dense_rank()</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select id, nome,
+       row_number() over (partition by <input data-answer="email"> order by atualizado_em desc) as rn
+from contatos;</div>
+<p class="ex-dica">Dica: a partição é a coluna que identifica a duplicata — a mesma que você olharia
+para dizer “estas duas linhas são a mesma pessoa”.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Deduplicar é escolher uma linha por chave, com um critério explícito — normalmente a mais recente.
+O cálculo é <code>row_number() over (partition by chave order by critério desc)</code>: cada grupo
+recebe a sua própria numeração, e o 1 é o escolhido. Como o <code>WHERE</code> não pode usar funções
+de janela, o número é calculado numa subconsulta com apelido e filtrado fora dela, com
+<code>WHERE rn &gt; 1</code> para ver as sobras.</p>
+
+<p>O apagamento é <code>DELETE … WHERE id IN (subconsulta)</code>, sempre pelo <code>id</code> da
+linha, nunca pela chave que se repete. Antes de rodar em dados de verdade, conte as linhas, confira as
+chaves distintas e leia a lista de sobras; se estiver em transação, só confirme depois das
+conferências. E o mesmo padrão resolve “o item mais caro de cada pedido”, “o último acesso de cada
+usuário” e qualquer pergunta do tipo “o melhor de cada grupo”.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

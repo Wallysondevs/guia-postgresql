@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Planos de execução | Guia PostgreSQL</title>
+<meta name="description" content="Como ler o EXPLAIN do PostgreSQL: os nós (Seq Scan, Index Scan, Bitmap, Hash Join, Nested Loop), os campos cost, rows e width, e o que fazer quando o plano ignora o índice.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Planos de <span class="hl">execução</span></h1>
+<p class="intro">A Ana digitou <code>explain</code> pela primeira vez e recebeu seis linhas de texto que
+pareciam um erro de sistema. Ela queria saber por que a consulta do relatório demorava, e o banco
+respondeu com <em>Seq Scan</em>, <em>cost</em> e <em>rows</em>. Esta página é a que ela abre agora,
+com pressa: o que cada palavra do plano quer dizer, como achar o pedaço caro, e por que às vezes o
+índice existe, está correto, e mesmo assim o plano não o usa.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A diferença entre <code>explain</code> e <code>explain analyze</code> — e quando cada um serve.</li>
+  <li>Como ler a árvore do plano pela indentação, de dentro para fora.</li>
+  <li>Os quatro nós que aparecem em 90% dos planos e o que cada um significa.</li>
+  <li>O que <code>cost=0.00..18.88 rows=4 width=32</code> quer dizer, campo por campo.</li>
+  <li>Por que a estimativa de <code>rows</code> erra, e o que fazer com isso.</li>
+  <li>Quando o índice não é usado — e quando isso está certo.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página (e o que ela não cobre)</h2>
+
+<p>O plano de execução é a resposta do banco à pergunta "como você vai buscar isso?". Ele não é a
+consulta, não é o resultado e não é o tempo: é o <strong>caminho</strong>. Quando você escreve
+<code>select * from produtos where categoria = 'padaria'</code>, o planejador escolhe entre ler a
+tabela inteira e usar um índice, e escreve a escolha numa árvore de nós. O <code>explain</code> mostra
+essa árvore.</p>
+
+<p>Serve para duas coisas concretas: descobrir por que uma consulta está lenta e confirmar que um
+índice está sendo usado. Não serve para medir o servidor (isso é <code>pg_stat</code>), nem para dizer
+quanto de CPU a máquina tem, nem para escolher índice no chute. E não existe plano "certo" universal:
+o mesmo SQL tem planos diferentes em uma tabela de quatro linhas e em uma de quatro milhões — as
+caixas desta página mostram as duas situações.</p>
+
+<p>Uma honestidade que vale desde a primeira linha: os números que aparecem aqui são do motor que roda
+no seu navegador — o PostgreSQL de verdade, com as quatro tabelas da padaria e mais as tabelas que as
+caixas criam. Custo e estimativa são calculados do mesmo jeito que num servidor; o <em>tempo</em>, não.
+Ele depende da máquina, do cache e do wasm, então trate os milissegundos como ordem de grandeza, nunca
+como promessa.</p>
+
+<h2>2. O essencial em 10 linhas</h2>
+
+<p>Se você só tem trinta segundos, é isto:</p>
+
+<p><code>explain</code> mostra o plano <strong>estimado</strong> e não executa a consulta.
+<code>explain analyze</code> executa e mostra também o que aconteceu de verdade. Leia o plano de
+dentro para fora: as linhas mais indentadas rodam antes e alimentam as de cima. <code>cost</code> é
+uma nota de esforço, não segundos. <code>rows</code> é a estimativa de linhas que aquele nó devolve.
+<code>width</code> é o tamanho médio da linha, em bytes. O nó mais caro é o que você conserta primeiro,
+e ele quase sempre está no fim de uma cadeia de <code>-></code>. Se <code>rows</code> estimado for
+muito diferente de <code>actual rows</code>, o problema é de estatística, não de índice.</p>
+
+<pre class="term">loja=# explain select nome from produtos where id = 2;
+                      QUERY PLAN
+-------------------------------------------------------
+ Index Scan using produtos_pkey on produtos
+   Index Cond: (id = 2)
+(2 rows)</pre>
+
+<p>Essa é a transcrição de uma sessão no <code>psql</code> do servidor da Ana: quatro linhas de
+resposta, das quais duas são o plano e uma é a contagem de linhas do psql (que conta linhas do
+resultado do comando, não da tabela). Aprender a ler esse bloco é o assunto do resto da página.</p>
+
+<h2>3. Anatomia de uma linha de plano</h2>
+
+<p>Cada nó do plano cabe em uma linha (às vezes com continuações indentadas embaixo). A linha tem
+sempre a mesma ordem: o tipo do nó, o objeto que ele toca, e entre parênteses os números. Saber o que
+é cada número evita a leitura errada mais comum, que é achar que <code>cost=18.88</code> são
+milissegundos.</p>
+
+<dl class="anatomy">
+<dt>o nó</dt>
+<dd>O verbo do plano: <code>Seq Scan</code> (varre a tabela), <code>Index Scan</code> (usa um índice),
+<code>Hash Join</code> (junta duas entradas por tabela de hash), <code>Sort</code> (ordena).</dd>
+<dt><code>cost=0.00..18.88</code></dt>
+<dd>Dois números: o custo para <em>começar</em> a devolver linhas e o custo total. É uma nota de
+esforço interna, sem unidade — serve para comparar planos, não para prometer tempo.</dd>
+<dt><code>rows=4</code></dt>
+<dd>A estimativa de quantas linhas aquele nó devolve. Errar essa conta é a causa número um de plano
+ruim, e a estatística (o <code>analyze</code>) é o que corrige.</dd>
+<dt><code>width=32</code></dt>
+<dd>O tamanho médio, em bytes, da linha que sai do nó. <code>width</code> alto significa muito dado
+carregado por linha — e às vezes é o convite para pedir menos colunas.</dd>
+<dt>a indentação</dt>
+<dd>Quem é filho de quem. Cada <code>-&gt;</code> marca um nó que alimenta o de cima. O topo é o
+último a rodar.</dd>
+<dt><code>actual time</code> e <code>loops</code></dt>
+<dd>Só com <code>analyze</code>: o tempo real (primeira linha e última), quantas linhas saíram de
+verdade e quantas vezes o nó rodou. Dividir o tempo por <code>loops</code> é o que revela nós
+repetidos.</dd>
+</dl>
+
+<p>Repare que o <code>cost</code> é escrito com duas casas e cresce para a direita. O valor depois dos
+dois-pontos é o custo total do nó, incluindo os filhos. É por isso que o nó do topo sempre tem o maior
+número da árvore: ele soma tudo o que veio abaixo. Quando você procura o gargalo, não olhe o topo —
+olhe o nó cujo custo <em>menos o custo dos filhos</em> é grande.</p>
+
+<h2>4. O que se usa todo dia</h2>
+
+<p>Duas tabelas resolvem a maior parte da leitura. A primeira é o dicionário dos nós; a segunda, o
+dicionário dos campos que aparecem entre parênteses e nas linhas indentadas.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os nós que aparecem em quase todo plano</caption>
+<thead><tr><th>Nó</th><th>O que faz</th><th>Quando aparece</th></tr></thead>
+<tbody>
+<tr><td><code>Seq Scan</code></td><td>Lê a tabela inteira, do começo ao fim</td><td>Tabela pequena, filtro que casa com muita coisa, ou não há índice útil</td></tr>
+<tr><td><code>Index Scan</code></td><td>Percorre o índice e vai à tabela buscar cada linha</td><td>Filtro seletivo com índice: poucas linhas de um universo grande</td></tr>
+<tr><td><code>Bitmap Index Scan</code></td><td>Lê o índice e monta um mapa de páginas a visitar</td><td>Muitas linhas espalhadas; vem sempre junto com o próximo</td></tr>
+<tr><td><code>Bitmap Heap Scan</code></td><td>Visita a tabela na ordem do mapa, uma vez por página</td><td>Quando o índice acha muitas linhas mas não todas</td></tr>
+<tr><td><code>Nested Loop</code></td><td>Para cada linha de um lado, procura no outro</td><td>Um lado pequeno e o outro com índice na coluna de junção</td></tr>
+<tr><td><code>Hash Join</code></td><td>Monta uma tabela de hash de um lado e varre o outro</td><td>Junção de duas tabelas médias, sem índice para a junção</td></tr>
+<tr><td><code>Sort</code></td><td>Ordena o resultado do filho</td><td><code>order by</code> sem índice na ordem pedida</td></tr>
+<tr><td><code>Aggregate</code></td><td>Fecha uma agregação (<code>count</code>, <code>sum</code>)</td><td>Toda consulta com <code>group by</code> ou função de agregação</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os campos que aparecem entre parênteses e nas linhas de detalhe</caption>
+<thead><tr><th>Campo</th><th>Significa</th><th>Como usar na leitura</th></tr></thead>
+<tbody>
+<tr><td><code>cost=a..b</code></td><td>Custo de início e custo total do nó</td><td>Compare dois planos; nunca converta em segundos</td></tr>
+<tr><td><code>rows=n</code></td><td>Linhas estimadas na saída do nó</td><td>Compare com o <code>actual rows</code> para achar estatística velha</td></tr>
+<tr><td><code>width=n</code></td><td>Bytes médios por linha</td><td><code>width</code> grande com <code>select *</code> pede lista de colunas</td></tr>
+<tr><td><code>Filter:</code></td><td>A condição aplicada depois de ler a linha</td><td>Filtro em <code>Seq Scan</code> significa que o índice não ajudou</td></tr>
+<tr><td><code>Index Cond:</code></td><td>A condição resolvida pelo próprio índice</td><td>É o que você quer ver: índice trabalhando</td></tr>
+<tr><td><code>Hash Cond:</code> / <code>Join Filter:</code></td><td>A condição da junção</td><td>Mostra qual coluna foi usada para casar as tabelas</td></tr>
+<tr><td><code>Sort Key:</code></td><td>A coluna da ordenação</td><td>Se aparecer um <code>Sort</code> grande, um índice na ordem resolve</td></tr>
+<tr><td><code>Rows Removed by Filter:</code></td><td>Linhas lidas e jogadas fora</td><td>Número alto é sinal de índice faltando ou filtro mal escrito</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O par <code>Filter</code> e <code>Index Cond</code> é o mais útil do dia a dia. Se a condição que
+você escreveu aparece como <code>Index Cond</code>, o índice participou da busca. Se aparece como
+<code>Filter</code> dentro de um <code>Seq Scan</code>, o banco leu tudo e descartou depois — o índice
+não foi convidado, ou não existe.</p>
+
+<h2>5. Os detalhes que confundem</h2>
+
+<p><strong>Estimativa não é resultado.</strong> O planejador decide <em>antes</em> de executar, com
+base em estatísticas coletadas pelo <code>analyze</code>. Sem estatística, ele chuta a partir do
+tamanho do arquivo. É por isso que existe diferença entre <code>rows=26</code> e as 17 linhas que
+saíram de verdade. Quando a diferença passa de dez vezes, o plano inteiro é suspeito.</p>
+
+<p><strong>O custo não é tempo.</strong> Ele soma leitura de página, CPU e repetições, numa unidade
+inventada. Serve para o banco comparar dois planos possíveis, e só. Quem mede tempo é
+<code>explain analyze</code> (e o <code>\timing</code> do psql).</p>
+
+<p><strong>Tabela pequena sempre varre.</strong> Em uma tabela de quatro linhas, ler tudo custa menos
+do que abrir um índice. Isso não é defeito: é economia. A caixa 2 desta página mostra o momento exato
+em que a balança vira.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os mesmos três padrões, com números reais deste motor</caption>
+<thead><tr><th>Situação</th><th>O plano escolhido</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td><code>produtos</code>, 4 linhas, filtro por <code>categoria</code>, sem índice</td><td><code>Seq Scan</code> — cost 0.00..18.88, rows=4</td><td>Ler quatro páginas é mais barato que consultar índice</td></tr>
+<tr><td><code>visitas</code>, 5.000 linhas, filtro por <code>dia</code>, sem índice</td><td><code>Seq Scan</code> — cost 0.00..87.98, rows=26</td><td>Não há índice; a estimativa já vem do tamanho da tabela</td></tr>
+<tr><td><code>visitas</code>, 5.000 linhas, filtro por <code>dia</code>, com índice e <code>analyze</code></td><td><code>Bitmap Index Scan</code> + <code>Bitmap Heap Scan</code></td><td>O índice reduz de 5.000 para poucas páginas antes de tocar na tabela</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>As opções do <code>explain</code> mudam o que aparece, e cada uma responde a uma pergunta
+diferente. Esta tabela é a que você consulta com pressa, no meio de uma sessão:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Opções do explain, uma por linha</caption>
+<thead><tr><th>Opção</th><th>O que muda na saída</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>explain</code></td><td>Mostra o plano estimado e não executa</td><td>Primeira olhada; escrita em produção</td></tr>
+<tr><td><code>analyze</code></td><td>Executa e acrescenta <code>actual time</code>, <code>rows</code> reais e <code>loops</code></td><td>Para medir e comparar estimativa com realidade</td></tr>
+<tr><td><code>costs off</code></td><td>Esconde <code>cost</code>, <code>rows</code> e <code>width</code></td><td>Para ensinar, ou para ler a forma do plano sem ruído</td></tr>
+<tr><td><code>buffers</code></td><td>Mostra as páginas lidas e as que vieram do cache</td><td>Junto com <code>analyze</code>, para ver o quanto veio do disco</td></tr>
+<tr><td><code>verbose</code></td><td>Lista a saída de cada nó (<code>Output:</code>) e o nome completo dos objetos</td><td>Quando o plano é ambíguo sobre qual coluna está passando</td></tr>
+<tr><td><code>format json</code></td><td>Devolve o plano em JSON, numa linha só</td><td>Quando um programa vai ler o plano</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas dessas opções se combinam e viram o comando de investigação padrão:
+<code>explain (analyze, buffers)</code>. Ele responde "quanto tempo" e "quantas páginas", que são as
+duas perguntas que separam um plano caro de um plano apenas frequente. O <code>Buffers: shared
+hit=2</code> que aparece nas saídas desta página quer dizer duas páginas achadas no cache; se o número
+viesse como <code>read</code>, teria ido ao disco.</p>
+
+<p>Existe ainda o caso oposto, que assusta: o índice existe, a consulta é seletiva e o plano é
+<code>Seq Scan</code> com <code>rows=1</code>. Acontece em tabela minúscula, logo depois de um
+<code>create index</code>, quando o planejador ainda não tem estatística — e acontece de propósito em
+teste, quando alguém liga <code>set enable_seqscan = off</code> e o plano passa a mostrar
+<code>Disabled: true</code> no nó. Esse último é o jeito de provar que o índice <em>serviria</em>,
+mas ele não é conserto: desligar varredura em produção só troca um plano ruim por outro.</p>
+
+<h2>6. Erros e mensagens</h2>
+
+<p>O <code>explain</code> quase não dá erro, porque ele não executa nada — mas as três mensagens
+abaixo aparecem toda semana em quem está começando.</p>
+
+<p><code>ERROR: syntax error at or near "explain"</code> — quando o <code>explain</code> vem depois de
+outra instrução na mesma linha, ou quando falta o ponto e vírgula antes dele. Cada comando começa com
+uma palavra; <code>explain</code> é a primeira, não a segunda.</p>
+
+<p><code>ERROR: relation "x" does not exist</code> — o nome da tabela no plano não existe (SQLSTATE
+<code>42P01</code>). O plano nem chega a ser calculado. Confira com <code>\dt</code>.</p>
+
+<p><code>ERROR: column "y" does not exist</code> — o mesmo, agora na lista de colunas (SQLSTATE
+<code>42703</code>). O caret aponta para o nome; quase sempre é letra trocada ou acento.</p>
+
+<p><code>ERROR: syntax error at end of input</code> — quando a consulta que você colou está
+incompleta: sobrou um <code>where</code> sem condição, ou o <code>order by</code> ficou sem coluna. O
+caret não aparece porque não há token nenhum para apontar; o erro é a falta dele.</p>
+
+<p>E a armadilha silenciosa, que não é erro: <code>explain analyze</code> em um <code>insert</code>,
+<code>update</code> ou <code>delete</code> <strong>executa de verdade</strong>. Se você quiser só ver o
+plano de uma escrita, use <code>explain</code> puro, ou envolva tudo em <code>begin</code> e
+<code>rollback</code>. Essa é a diferença que mais custa caro em servidor de produção.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa é o mínimo que funciona: colocar <code>explain</code> na frente da consulta que
+você já tem e ler o nome do nó. A segunda é o experimento que explica a página inteira — a mesma
+consulta, com e sem índice, para ver a balança virar.</p>
+
+<div class="trypg" data-goal="texto:Index Scan using produtos_pkey">
+  <p class="try-task">A consulta funciona, mas você quer ver o plano. Coloque <code>explain</code> na
+  frente dela — e tire os custos com <code>(costs off)</code>, para ler o nó com calma. O plano tem de
+  mostrar <code>Index Scan using produtos_pkey</code>.</p>
+<pre class="sql">select nome from produtos
+where id = 2;</pre>
+<pre class="out">
+nome
+----------
+Café coado
+(1 row)
+</pre>
+<pre class="solucao">explain (costs off)
+select nome from produtos
+where id = 2;</pre>
+</div>
+
+<p>Com <code>costs off</code> o plano fica sem número nenhum, e isso é ótimo para aprender: sobra só
+o essencial, que é o tipo do nó, o objeto tocado e a condição. Quando você já souber ler, tire o
+<code>costs off</code> e os números voltam.</p>
+
+<div class="trypg" data-goal="texto:Bitmap Index Scan on visitas_dia_idx;;existe:indice:visitas_dia_idx">
+  <p class="try-task">Uma tabela com 5.000 visitas e nenhum índice é varrida inteira. Crie o índice
+  <code>visitas_dia_idx</code> na coluna <code>dia</code> e rode o <code>explain</code> de novo: o plano
+  tem de passar a usar <code>Bitmap Index Scan</code>.</p>
+<pre class="sql">create table visitas (
+  id serial primary key,
+  dia date not null);
+insert into visitas (dia)
+select date '2026-01-01'
+  + (g % 300)
+from generate_series(1, 5000) g;
+analyze visitas;
+explain (costs off)
+select count(*) from visitas
+where dia = '2026-03-01';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 5000
+ANALYZE
+QUERY PLAN
+------------------------------------------
+Aggregate
+  -&gt;  Seq Scan on visitas
+        Filter: (dia = '2026-03-01'::date)
+(3 rows)
+</pre>
+<pre class="solucao">create table visitas (
+  id serial primary key,
+  dia date not null);
+insert into visitas (dia)
+select date '2026-01-01'
+  + (g % 300)
+from generate_series(1, 5000) g;
+create index visitas_dia_idx
+  on visitas (dia);
+analyze visitas;
+explain (costs off)
+select count(*) from visitas
+where dia = '2026-03-01';</pre>
+</div>
+
+<p>Antes do índice, o plano é <code>Seq Scan</code> com <code>Filter: (dia = '2026-03-01'::date)</code>.
+Depois, aparece a dupla <code>Bitmap Index Scan</code> (no índice) e <code>Bitmap Heap Scan</code> (na
+tabela). O <code>analyze</code> não é enfeite: sem ele, a estimativa vem do tamanho do arquivo e pode
+escolher o caminho errado mesmo com o índice pronto.</p>
+
+<p>O que os tempos contam aqui é só a forma. Veja duas execuções do mesmo <code>explain analyze</code>
+no motor deste guia, uma atrás da outra — o plano é idêntico, o tempo não:</p>
+
+<pre class="term">loja=# explain analyze select * from produtos where id = 1;
+Index Scan using produtos_pkey on produtos  (cost=0.15..8.17 rows=1 width=86)
+  (actual time=0.057..0.077 rows=1.00 loops=1)
+  Index Cond: (id = 1)
+  Index Searches: 1
+  Buffers: shared hit=2
+Planning:
+  Buffers: shared hit=12
+Planning Time: 2.216 ms
+Execution Time: 0.157 ms
+
+loja=# explain analyze select * from produtos where id = 1;
+Index Scan using produtos_pkey on produtos  (cost=0.15..8.17 rows=1 width=86)
+  (actual time=0.007..0.009 rows=1.00 loops=1)
+  Index Cond: (id = 1)
+  Index Searches: 1
+  Buffers: shared hit=2
+Planning Time: 0.073 ms
+Execution Time: 0.022 ms</pre>
+
+<p>Mesma consulta, mesmo plano, tempos dez vezes diferentes — a primeira pagou o custo de carregar as
+páginas. É por isso que se mede mais de uma vez, e é por isso que o número absoluto engana mais do que
+a comparação entre dois planos.</p>
+
+<p>Repare também no que <em>não</em> mudou entre as duas execuções: <code>cost=0.15..8.17</code>,
+<code>rows=1</code>, <code>width=86</code>, <code>Index Cond</code>. O plano é o mesmo objeto nas duas
+vezes, porque o planejador tomou a mesma decisão com as mesmas estatísticas. Quando o plano muda sozinho
+entre duas execuções da mesma consulta, o que mudou foi a estatística — ou o tamanho da tabela, ou a
+memória disponível naquele momento. É por isso que a primeira pergunta diante de um plano estranho não
+é "qual dica eu ponho no SQL", e sim "quando rodou o último <code>analyze</code> nesta tabela".</p>
+
+<h2>8. Para ir além</h2>
+
+<p>Se o assunto te pegou, a ordem natural é: primeiro entender índice
+(<a href="indices-intro.html">Índices</a>), depois ver a consulta lenta de verdade
+(<a href="lento-demais.html">Lento demais</a>) e só então voltar aqui. O plano só faz sentido junto
+com a pergunta "que caminho existia além desse?".</p>
+
+<p>Três atalhos que valem decorar: <code>explain (costs off)</code> para ler sem números,
+<code>explain (analyze, buffers)</code> para ver tempo e páginas lidas, e <code>explain (format json)</code>
+quando você for processar o plano por programa. Os dois primeiros cabem em qualquer terminal; o
+terceiro é para quem automatiza.</p>
+
+<p>Um roteiro de trinta minutos, que funciona melhor do que ler tudo de uma vez: rode
+<code>explain</code> em uma consulta sua, sublinhe cada número com a ajuda da tabela de campos desta
+página, rode <code>analyze</code> na tabela e compare a estimativa antes e depois. Depois crie um índice
+em uma tabela pequena e veja o plano ignorá-lo sem culpa; crie o mesmo índice em uma tabela grande e
+veja-o aparecer. Os quatro olhares — estimativa, custo, índice e estatística — são o plano inteiro.</p>
+
+<p>Para os termos soltos — <em>planejador</em>, <em>seletividade</em>, <em>estatística</em> — o
+<a href="ref-glossario.html">Glossário</a> tem uma frase para cada. Para as mensagens em inglês que
+aparecem quando o plano nem é gerado, use <a href="ref-erros.html">Mensagens de erro</a>. E quando o
+assunto for "por que essa escrita ficou presa", é <a href="ref-transacoes.html">Transações</a>.</p>
+
+<h2>Resumo</h2>
+
+<p><code>explain</code> mostra o plano estimado sem executar; <code>explain analyze</code> executa e
+acrescenta tempo e linhas reais. O plano é uma árvore: leia de dentro para fora, seguir os
+<code>-&gt;</code> é seguir o fluxo dos dados. Os nós do dia a dia são <code>Seq Scan</code>,
+<code>Index Scan</code>, o par <code>Bitmap</code>, <code>Nested Loop</code>, <code>Hash Join</code>,
+<code>Sort</code> e <code>Aggregate</code>. Em cada linha, <code>cost</code> é nota de esforço,
+<code>rows</code> é estimativa e <code>width</code> é tamanho médio da linha.</p>
+
+<p>O gargalo costuma ser o nó cujo custo não vem dos filhos; a estimativa errada se conserta com
+<code>analyze</code>; o índice ignorado em tabela pequena é economia, não defeito. E o cuidado que
+salva carreira: <code>explain analyze</code> em escrita altera dados de verdade — em dúvida,
+<code>begin</code>, <code>explain analyze</code>, <code>rollback</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

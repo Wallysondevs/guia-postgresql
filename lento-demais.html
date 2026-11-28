@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lento demais | Guia PostgreSQL</title>
+<meta name="description" content="Consulta lenta no PostgreSQL: medir com EXPLAIN ANALYZE, ler Seq Scan e Bitmap Index Scan, criar o índice certo e reconhecer quando o problema não é o banco.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Lento <span class="hl">demais</span></h1>
+<p class="intro">O relatório de vendas da padaria passou a demorar seis segundos. Nada quebrou, nenhum erro
+apareceu: só ficou lento. É o tipo de problema que o banco não denuncia sozinho, porque do ponto de vista dele
+está tudo certo — a consulta é válida, os dados são válidos, o resultado é o esperado. Nesta aula a Ana
+aprende a medir antes de opinar, a ler o plano que o PostgreSQL entrega e a reconhecer as três causas mais
+comuns: falta de índice, índice que a consulta não deixa usar e problema que nem é do banco.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Medir o tempo de uma consulta com <code>\timing</code> e <code>EXPLAIN ANALYZE</code>.</li>
+  <li>Ler as linhas do plano: <code>Seq Scan</code>, <code>Rows Removed by Filter</code>, custo e tempo.</li>
+  <li>Ver o plano mudar quando o índice certo existe.</li>
+  <li>Reconhecer a consulta que impede o uso do índice.</li>
+  <li>Diferenciar lentidão do banco de lentidão da aplicação ou da rede.</li>
+  <li>O que o painel mede de verdade e o que é do wasm, não do seu servidor.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o relatório que demorava</h2>
+
+<p>O relatório lista as vendas de um cliente. Com quatro pedidos na tabela, respondia na hora. Com quatro mil
+na planilha importada, passou a demorar. Com quarenta mil, seis segundos. Ninguém mudou a consulta; mudou o
+volume de dados. E é assim que a lentidão aparece quase sempre: não como um dia em que algo quebrou, mas como
+uma curva que ninguém acompanhou.</p>
+
+<p>A primeira reação de quem não mede é chutar. “O banco está lento”, “falta memória”, “vamos trocar de
+servidor”. Chute custa caro: trocar de servidor não resolve uma consulta que lê a tabela inteira, e aumentar
+memória não resolve um <code>SELECT *</code> que traz colunas que ninguém usa. Medir primeiro é o que separa
+o conserto do palpite.</p>
+
+<p>Medir tem duas partes. A primeira é saber <em>quanto</em>: quanto tempo a consulta leva hoje, com o volume
+de hoje. A segunda é saber <em>por quê</em>: o que o banco decidiu fazer e quanto custou cada etapa. O
+PostgreSQL entrega as duas de graça, com um comando só, e a leitura desse resultado é o assunto desta
+aula.</p>
+
+<h2>2. O que “lento” quer dizer</h2>
+
+<p>Cinco palavras aparecem em qualquer conversa sobre desempenho no PostgreSQL, e vale defini-las antes de
+olhar número. Elas descrevem o plano — a receita que o banco escolhe para responder — e não a consulta que
+você escreveu.</p>
+
+<dl class="anatomy">
+<dt>plano</dt>
+<dd>A sequência de passos que o banco escolhe para executar a consulta. Você escreve o que quer; ele decide
+como buscar. O <code>EXPLAIN</code> mostra o plano sem executar.</dd>
+<dt><code>Seq Scan</code></dt>
+<dd>Varredura sequencial: ler a tabela inteira, linha por linha, e testar a condição em cada uma. É o caminho
+natural quando não há índice útil — e é ótimo quando você quer mesmo a tabela toda.</dd>
+<dt><code>Index Scan</code></dt>
+<dd>Busca pelo índice: descer a estrutura ordenada até as linhas que interessam. <code>Bitmap Index
+Scan</code> é a variante que junta os endereços antes de buscar as linhas.</dd>
+<dt>custo</dt>
+<dd>A estimativa do banco, em unidades arbitrárias: <code>cost=0.00..489.60</code> é “começar em 0 e terminar
+em ~490”. Não é milissegundo; serve para comparar planos.</dd>
+<dt><code>actual time</code></dt>
+<dd>O tempo real, medido com <code>ANALYZE</code>, em milissegundos: <code>actual
+time=0.610..5.747</code>. O primeiro número é até a primeira linha; o segundo, até a última.</dd>
+</dl>
+
+<p>Repare que o custo é uma estimativa e o tempo é uma medida. O primeiro existe antes de rodar (é o que
+permite ao banco escolher entre dois planos); o segundo só existe depois. Quando os dois discordam muito —
+custo baixo e tempo alto —, o problema costuma ser estatística velha, e a solução é
+<code>ANALYZE</code>.</p>
+
+<h2>3. A primeira medida: <code>EXPLAIN ANALYZE</code></h2>
+
+<p>O comando tem duas partes. <code>EXPLAIN</code> mostra o plano; <code>ANALYZE</code> executa a consulta de
+verdade e mostra o tempo medido. Sem <code>ANALYZE</code>, você vê a intenção; com ele, vê o resultado. E há
+um detalhe importante: com <code>ANALYZE</code> a consulta roda mesmo, então nunca use em
+<code>UPDATE</code> ou <code>DELETE</code> sem pensar.</p>
+
+<div class="trypg" data-goal="texto:Seq Scan;;texto:Rows Removed by Filter">
+  <p class="try-task">A consulta lista os produtos acima de dez reais. Peça o plano com
+  <code>explain analyze</code> e encontre no resultado a linha <code>Seq Scan</code> e a contagem de linhas
+  descartadas pelo filtro.</p>
+<pre class="sql">select * from produtos
+where preco &gt; 10;</pre>
+<pre class="out">
+id | nome         | categoria | preco | estoque
+---+--------------+-----------+-------+--------
+ 3 | Bolo de fubá | padaria   | 18.50 |      12
+(1 row)
+</pre>
+<pre class="solucao">explain analyze
+select * from produtos
+where preco &gt; 10;</pre>
+</div>
+
+<p>O plano tem uma linha só, e ela já conta quase tudo: <code>Seq Scan on produtos</code> — o banco leu a
+tabela inteira. O <code>Filter</code> mostra a condição e <code>Rows Removed by Filter: 3</code> mostra
+quantas linhas foram descartadas depois de lidas. Com quatro linhas, isso é irrelevante; com quatro milhões,
+é a diferença entre esperar e não esperar.</p>
+
+<p>Repare também que cada linha do plano traz duas informações diferentes: o que o banco <em>estimou</em>
+antes de rodar e o que <em>aconteceu</em> de fato. Na tabela pequena os dois quase coincidem. Numa tabela
+recém-carregada, a estatística ainda é a do dia em que ela estava vazia, e a estimativa erra longe do real;
+o banco decide com o que sabe. Isso não é defeito: é o motivo pelo qual <code>ANALYZE</code> existe.</p>
+
+<h2>4. Lendo o plano linha por linha</h2>
+
+<p>Um plano é uma árvore lida de dentro para fora: as linhas mais indentadas acontecem primeiro, e o resultado
+sobe para o nó de cima. Quando há um <code>Bitmap Index Scan</code> dentro de um <code>Bitmap Heap
+Scan</code>, é assim que se lê: primeiro o índice encontra os endereços, depois o heap busca as linhas.</p>
+
+<p>Quatro números merecem atenção em cada nó. <strong>cost</strong> compara caminhos.
+<strong>rows</strong> é quantas linhas aquele nó devolve. <strong>actual time</strong> é o tempo medido, em
+milissegundos, com o formato <code>início..fim</code>. E <strong>Rows Removed by Filter</strong> diz quantas
+linhas foram lidas e jogadas fora — quanto maior, mais perto de “falta um índice”.</p>
+
+<p>O <code>Buffers</code> também aparece e conta páginas lidas: <code>shared hit</code> é o que estava na
+memória, <code>read</code> é o que veio do disco. Numa consulta que varre a tabela, o número de buffers é
+proporcional ao tamanho dela; num índice bem usado, é uma fração. É a métrica mais próxima de “quanto trabalho
+o banco fez” que você tem sem instrumentar nada.</p>
+
+<h2>5. O índice que muda o plano</h2>
+
+<p>Um detalhe do painel: nas caixas grandes ele usa <code>explain (analyze, timing off, summary off,
+buffers off)</code>. As opções desligam justamente o que muda a cada execução — milissegundos e contagem de
+buffers — para o plano sair igual toda vez. No seu psql, <code>explain analyze</code> puro mostra tudo isso; o
+caminho escolhido, que é o que importa aqui, é o mesmo.</p>
+
+<p>Índice é uma estrutura auxiliar ordenada por uma coluna. Em vez de ler quatro mil linhas para achar as de
+um cliente, o banco desce a árvore até o cliente e busca só as linhas dele. O custo é espaço em disco e
+trabalho a mais em cada <code>INSERT</code>; o ganho aparece nas leituras. A caixa abaixo cria uma tabela de
+vinte mil linhas e mostra a diferença.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="existe:indice:vendas_cliente_id_idx;;texto:Bitmap Index Scan">
+  <p class="try-task">A tabela <code>vendas</code> tem vinte mil linhas e nenhum índice. Crie o índice em
+  <code>cliente_id</code> e rode o plano de novo: ele tem de citar <code>Bitmap Index Scan</code>.</p>
+<pre class="sql">create table vendas as
+select i as id,
+       (i % 200) as cliente_id
+from generate_series(1, 20000) i;
+
+explain (analyze, timing off,
+         summary off, buffers off)
+select * from vendas
+where cliente_id = 42;</pre>
+<pre class="out">
+SELECT 0
+QUERY PLAN
+-------------------------------------------------------------------------------------
+Seq Scan on vendas  (cost=0.00..489.60 rows=145 width=8) (actual rows=100.00 loops=1)
+  Filter: (cliente_id = 42)
+  Rows Removed by Filter: 19900
+(3 rows)
+</pre>
+<pre class="solucao">create table vendas as
+select i as id,
+       (i % 200) as cliente_id
+from generate_series(1, 20000) i;
+
+create index vendas_cliente_id_idx
+  on vendas (cliente_id);
+
+explain (analyze, timing off,
+         summary off, buffers off)
+select * from vendas
+where cliente_id = 42;</pre>
+</div>
+
+<p>Sem índice, o plano é <code>Seq Scan</code>: 20.000 linhas lidas, 19.900 descartadas. Com índice, o plano
+passa a ser <code>Bitmap Index Scan on vendas_cliente_id_idx</code> seguido de <code>Bitmap Heap
+Scan</code> — o índice acha os endereços, o heap busca as linhas. O número de buffers cai, o tempo cai, e o
+<code>Rows Removed by Filter</code> desaparece, porque nada foi descartado: as linhas já vieram certas.</p>
+
+<p>Repare que o banco só escolhe o índice quando acha que vale a pena. Se você pedisse <code>cliente_id =
+42 or true</code>, ou uma condição que casa com metade da tabela, ele voltaria para a varredura — e faria
+certo, porque ler metade das linhas por índice custa mais que ler tudo em ordem. Índice não é sempre melhor:
+é melhor quando a consulta busca pouco.</p>
+
+<h2>6. Quando o índice existe e não é usado</h2>
+
+<p>Este é o caso que mais engana. O índice está lá, a coluna é a certa, a consulta parece igual — e o plano é
+<code>Seq Scan</code>. Quase sempre a condição envolve uma expressão em cima da coluna, e o índice é ordenado
+pelo valor dela, não pelo resultado da conta.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:Bitmap Index Scan">
+  <p class="try-task">O índice existe, mas a condição soma zero à coluna. Rode o plano, veja o
+  <code>Seq Scan</code> e tire a expressão do lado esquerdo da comparação.</p>
+<pre class="sql">create table vendas as
+select i as id,
+       (i % 200) as cliente_id
+from generate_series(1, 20000) i;
+
+create index vendas_cliente_id_idx
+  on vendas (cliente_id);
+
+explain (analyze, timing off,
+         summary off, buffers off)
+select * from vendas
+where cliente_id + 0 = 42;</pre>
+<pre class="out">
+SELECT 0
+CREATE INDEX
+QUERY PLAN
+-------------------------------------------------------------------------------------
+Seq Scan on vendas  (cost=0.00..428.00 rows=100 width=8) (actual rows=100.00 loops=1)
+  Filter: ((cliente_id + 0) = 42)
+  Rows Removed by Filter: 19900
+(3 rows)
+</pre>
+<pre class="solucao">create table vendas as
+select i as id,
+       (i % 200) as cliente_id
+from generate_series(1, 20000) i;
+
+create index vendas_cliente_id_idx
+  on vendas (cliente_id);
+
+explain (analyze, timing off,
+         summary off, buffers off)
+select * from vendas
+where cliente_id = 42;</pre>
+</div>
+
+<p>O <code>Filter</code> mostra <code>((cliente_id + 0) = 42)</code>: para cada linha, o banco calcula a soma
+e só então compara. O índice guarda <code>cliente_id</code>, não <code>cliente_id + 0</code> — então não
+serve. A regra prática é essa: a coluna indexada precisa aparecer sozinha de um lado da comparação. Do outro
+lado pode ter conta, função, constante: o que não pode é ter conta em cima dela.</p>
+
+<p>Antes de acusar o plano, confirme que o índice existe de fato: <code>\d vendas</code> lista os índices
+da tabela. Já vi gente passar a tarde analisando um <code>Seq Scan</code> achando que o índice estava lá,
+quando o <code>CREATE INDEX</code> tinha falhado dias antes — e o banco, claro, não tinha como usar o que não
+existe.</p>
+
+<p>Se a expressão for inevitável, a solução é criar um índice sobre a expressão:
+<code>create index … on vendas ((cliente_id + 0))</code>. Mas isso é exceção. Na maioria dos casos, o
+problema está na consulta e o conserto é reescrever a condição — que costuma deixar o SQL mais simples
+também.</p>
+
+<h2>7. Quando não é o banco</h2>
+
+<p>Antes de culpar o banco, vale medir o caminho inteiro. Uma página que demora seis segundos pode ter três
+milissegundos de banco e cinco segundos e novecentos e noventa e sete milissegundos de outra coisa: conexão
+aberta a cada requisição, consulta repetida dentro de um laço, resultado grande demais trafegando, aplicação
+esperando um serviço externo. O banco só responde pelo que é dele.</p>
+
+<pre class="term">loja=# \timing on
+Timing is on.
+loja=# select count(*) from vendas where cliente_id = 42;
+ count
+-------
+  1000
+(1 row)
+
+Time: 182.417 ms
+loja=# create index vendas_cliente_id_idx on vendas (cliente_id);
+CREATE INDEX
+Time: 241.882 ms
+loja=# select count(*) from vendas where cliente_id = 42;
+ count
+-------
+  1000
+(1 row)
+
+Time: 3.902 ms</pre>
+
+<p>A transcrição acima é de um servidor real com dois milhões de linhas, e mostra o antes e o depois na mesma
+sessão. <code>\timing</code> é um metacomando do psql: liga a medição e passa a imprimir o tempo de cada
+comando. Repare que o <code>CREATE INDEX</code> também leva tempo — índice não é de graça; é investimento em
+leitura pago na escrita.</p>
+
+<p>A segunda ferramenta é olhar quem está rodando agora. Se o relatório demora mas a consulta dele leva
+milissegundos quando você roda na mão, provavelmente há outra coisa segurando: uma transação aberta, um
+<code>VACUUM</code> em andamento, uma sessão esperando bloqueio.</p>
+
+<pre class="term">loja=# select pid, state, left(query, 30) as query
+loja-# from pg_stat_activity
+loja-# where state = 'active';
+  pid  | state  |             query
+-------+--------+--------------------------------
+ 4821  | active | select * from vendas where cli
+(1 row)</pre>
+
+<p><code>pg_stat_activity</code> lista as sessões conectadas, com estado e a consulta atual. Uma linha
+<code>active</code> há muito tempo é candidata a vilã; uma linha <code>idle in transaction</code> pode ser
+pior, porque segura bloqueios sem fazer nada. É a mesma tabela que revela o bloqueio do <code>DELETE</code>
+das aulas anteriores.</p>
+
+<p>Há um caso em que o banco aparece como culpado sem ser: o resultado grande. Uma consulta que devolve
+cem mil linhas gasta quase todo o tempo transportando e formatando, não buscando. <code>select *</code> numa
+tabela larga piora isso. Antes de criar índice, pergunte se a tela precisa mesmo de todas aquelas linhas —
+quase sempre precisa de dez.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que melhorou sozinho</p>
+<p>A consulta demorava seis segundos e, semanas depois, voltou a responder em duzentos milissegundos — sem
+ninguém mexer em nada. O motivo era o plano: com a tabela pequena, o banco varria; ao passar de certo volume,
+o índice passou a compensar e ele mudou de plano sozinho. Quem mede vê a mudança; quem só olha o relógio
+acha que foi sorte.</p>
+</div>
+<div class="cenario">
+<p class="cen-titulo">O índice que ninguém usou</p>
+<p>O time criou três índices na tabela de pedidos e a consulta continuou lenta. Um deles era sobre
+<code>lower(nome)</code>, outro sobre <code>status</code> — e a consulta filtrava por data com uma função em
+cima da coluna. O índice certo era o da coluna pura. Índice a mais custa escrita; índice errado custa escrita
+e não ajuda na leitura.</p>
+</div>
+<div class="cenario">
+<p class="cen-titulo">A consulta rápida no psql e lenta no site</p>
+<p>No terminal, três milissegundos. No site, quatro segundos. A diferença era o laço do código: para cada
+pedido da lista, uma consulta nova — o clássico N+1. O banco respondia rápido cada uma das duzentas consultas;
+o problema era ter duzentas. Nenhum índice resolve isso: o conserto é na aplicação.</p>
+</div>
+
+<h2>9. O mapa rápido e o exercício</h2>
+
+<p>Duas leituras resolvem a maioria dos casos. Se o plano tem <code>Seq Scan</code> e muitas linhas
+descartadas, falta índice (ou a condição impede o uso dele). Se o plano tem índice e o tempo continua alto, o
+problema pode ser volume de retorno — <code>select *</code> trazendo colunas que ninguém usa — ou algo fora do
+banco.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada sinal no plano costuma significar</caption>
+<thead><tr><th>Sinal</th><th>Leitura</th><th>Primeiro conserto</th></tr></thead>
+<tbody>
+<tr><td>varredura com muitas linhas descartadas</td><td>falta índice na coluna do filtro</td><td>criar o
+índice e medir de novo</td></tr>
+<tr><td>varredura com filtro em expressão</td><td>o índice existe e não pode ser usado</td><td>tirar a conta de
+cima da coluna</td></tr>
+<tr><td>estimativa muito longe do real</td><td>estatística desatualizada</td><td>rodar
+<code>ANALYZE</code></td></tr>
+<tr><td>tempo alto com plano pequeno</td><td>bloqueio ou consulta repetida</td><td><code>pg_stat_activity</code>
+e o log da aplicação</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma última tabela, para não confundir as ferramentas: <code>EXPLAIN</code> mostra o plano sem rodar;
+<code>EXPLAIN ANALYZE</code> roda e mostra o tempo real; <code>\timing</code> mede o comando inteiro, do
+cliente; e o log da aplicação mede a requisição, que inclui tudo. Cada uma responde a uma pergunta diferente,
+e usar a errada gera conclusão errada.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Qual ferramenta responde qual pergunta</caption>
+<thead><tr><th>Pergunta</th><th>Ferramenta</th><th>O que ela não mostra</th></tr></thead>
+<tbody>
+<tr><td>o que o banco vai fazer?</td><td><code>EXPLAIN</code></td><td>tempo real: a consulta não roda</td></tr>
+<tr><td>quanto tempo o banco levou?</td><td><code>EXPLAIN ANALYZE</code></td><td>o tempo da rede e da
+aplicação</td></tr>
+<tr><td>quanto tempo o comando levou na sessão?</td><td><code>\timing</code></td><td>decomposição por etapa</td></tr>
+<tr><td>quanto tempo o usuário esperou?</td><td>log da aplicação</td><td>onde dentro do banco o tempo foi
+gasto</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code"><input data-answer="explain"> analyze
+select * from vendas
+where cliente_id = 42;</div>
+<p class="ex-dica">Dica: é a palavra que pede o plano. Sem ela, a consulta só devolve as linhas — e você não vê
+por que demorou.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>Lentidão se investiga com medida, não com opinião. <code>EXPLAIN ANALYZE</code> mostra o plano e o tempo
+real de cada passo; <code>\timing</code> mostra o tempo do comando inteiro na sessão. O sinal mais simples de
+falta de índice é a varredura com muitas linhas descartadas pelo filtro.</p>
+
+<p>Índice acelera leitura e encarece escrita. Ele só é usado quando a coluna aparece sozinha de um lado da
+comparação — qualquer conta em cima dela devolve a consulta para a varredura. E índice demais é tão ruim
+quanto índice de menos: cada um precisa ser mantido a cada <code>INSERT</code>.</p>
+
+<p>Quando o plano está bom e a página continua lenta, o problema costuma estar fora do banco: consulta
+repetida em laço, resultado grande demais, conexão aberta a cada requisição. <code>pg_stat_activity</code>
+ajuda a separar “o banco está trabalhando” de “o banco está esperando”.</p>
+
+<p>O painel desta página roda o PostgreSQL de verdade, então o plano e a contagem de linhas são reais; o tempo,
+porém, é do wasm no seu navegador — não compare milissegundos com os do seu servidor. No Nível 2 o assunto
+volta com profundidade: tipos de índice, <code>EXPLAIN</code> com <code>BUFFERS</code>, junções e o otimizador
+escolhendo entre caminhos.</p>
+
+<h2>Resumo</h2>
+
+<p>Antes de otimizar, meça: <code>EXPLAIN</code> mostra o plano sem executar; <code>EXPLAIN ANALYZE</code>
+executa e mostra tempo e linhas reais; <code>\timing</code> mede o comando na sessão. O plano é uma árvore,
+lida de dentro para fora, com custo estimado, linhas e tempo por nó.</p>
+
+<p><code>Seq Scan</code> é a varredura completa — ótima para ler tudo, ruim para achar pouco.
+<code>Bitmap Index Scan</code> e <code>Index Scan</code> aparecem quando há índice utilizável e a consulta
+busca uma fração pequena. <code>Rows Removed by Filter</code> alto é o recado mais direto de “falta
+índice”.</p>
+
+<p>Índice não é grátis: ocupa espaço e pesa na escrita, e o banco só o usa quando a coluna está sozinha na
+comparação. Conta ou função em cima da coluna desliga o índice — a menos que exista um índice de expressão. E
+estatística velha faz o banco estimar errado; <code>ANALYZE</code> corrige.</p>
+
+<p>Com o plano bom e a lentidão de pé, olhe para fora: laço de consultas na aplicação, resultado grande demais,
+conexão por requisição, bloqueio de outra sessão. O banco responde pelo que é dele — e
+<code>pg_stat_activity</code> mostra se ele está trabalhando ou esperando.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>EXPLAIN ANALYZE</code> faz que o
+<code>EXPLAIN</code> não faz?</p>
+<label><input type="radio" name="q1"> cria um índice temporário para a consulta</label>
+<label><input type="radio" name="q1"> executa a consulta e mostra o tempo real medido</label>
+<label><input type="radio" name="q1"> mostra o plano em formato de tabela</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O plano mostra <code>Seq Scan</code> com
+<code>Rows Removed by Filter: 19900</code>. Qual é a leitura?</p>
+<label><input type="radio" name="q2"> o banco está sem memória</label>
+<label><input type="radio" name="q2"> a tabela está corrompida</label>
+<label><input type="radio" name="q2"> falta índice na coluna do filtro</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>where cliente_id + 0 = 42</code> não usa o
+índice de <code>cliente_id</code>?</p>
+<label><input type="radio" name="q3"> porque a coluna está dentro de uma expressão</label>
+<label><input type="radio" name="q3"> porque o índice é pequeno demais</label>
+<label><input type="radio" name="q3"> porque o número 42 não é índice</label>
+</div>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

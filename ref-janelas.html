@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Funções de janela | Guia PostgreSQL</title>
+<meta name="description" content="O catálogo das funções de janela do PostgreSQL: row_number, rank, dense_rank, lag, lead e soma acumulada, com a sintaxe do OVER, as partições e os frames.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Funções de janela</span></h1>
+<p class="intro">A Ana queria três coisas que o <code>group by</code> não entrega: a posição de cada
+produto no ranking de preço, quanto o pedido anterior tinha somado e o acumulado do dia até ali. As três
+respostas vêm da mesma ideia — uma função que enxerga as linhas vizinhas sem juntá-las em uma só. Isso é
+função de janela, e esta página é o catálogo delas: o que cada uma devolve, como se escreve o
+<code>over</code>, o que cada frame alcança e por que a janela não pode ir no <code>where</code>.</p>
+
+<div class="note">
+<strong>Como usar esta página</strong>
+<ul>
+  <li>Numeração, posição, empate? Primeira tabela da seção 4.</li>
+  <li>Comparar com a linha de cima ou de baixo? Segunda tabela da seção 4.</li>
+  <li>A conta acumulou mais do que devia? Seção 5, a tabela dos frames.</li>
+  <li>O banco reclamou que janela não pode ali? Seção 6.</li>
+  <li>Quer praticar dois minutos? As caixas da seção 7 rodam no painel.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página</h2>
+
+<p>Agregação e janela respondem perguntas diferentes sobre o mesmo dado. <code>sum(total)</code> com
+<code>group by cliente_id</code> devolve uma linha por cliente: o grupo inteiro virou um número.
+<code>sum(total) over (partition by cliente_id)</code> devolve o mesmo número repetido em cada pedido
+daquele cliente — o grupo virou coluna, e as linhas continuam todas lá. É essa diferença que permite
+dizer “o pedido 3 é o maior do cliente 2” sem perder o pedido 3.</p>
+
+<p>A padaria usa isso em três lugares. No cardápio, para numerar os produtos do mais caro ao mais barato.
+No caixa, para comparar cada pedido com o anterior e ver se o movimento está subindo. E no fechamento do
+dia, para calcular o acumulado sem fazer sete consultas e somar à mão. Nenhum dos três cabe em uma
+agregação simples, e todos cabem em uma consulta com <code>over</code>.</p>
+
+<p>O custo de aprender é pequeno, porque a sintaxe é sempre a mesma: uma função, a palavra
+<code>over</code> e, entre parênteses, três coisas opcionais — como dividir as linhas
+(<code>partition by</code>), como ordená-las (<code>order by</code>) e até onde olhar
+(<code>rows between …</code>). Trocar a função muda a pergunta; trocar o conteúdo do
+<code>over</code> muda a resposta para a mesma pergunta. Quem entende essas duas alavancas não precisa
+decorar nada.</p>
+
+<p>O que esta página não cobre: as aulas narrativas sobre o assunto, que já existem em
+<a href="window-intro.html">a primeira janela</a>, <a href="row-number.html">row_number</a>,
+<a href="rank-e-dense-rank.html">rank e dense_rank</a>, <a href="sum-acumulado.html">soma acumulada</a>
+e <a href="window-nomeada.html">janela nomeada</a>. Aqui o formato é consulta: tabela, exemplo e
+armadilha.</p>
+
+<h2>2. O essencial em dez linhas</h2>
+
+<ol>
+  <li>Função de janela calcula olhando linhas vizinhas e devolve <strong>uma linha por linha</strong>, sem
+  agrupar.</li>
+  <li>A palavra <code>over ()</code> é o que a transforma em janela. Sem ela, <code>sum(total)</code> é
+  agregação e a consulta pede <code>group by</code>.</li>
+  <li><code>partition by cliente_id</code> reinicia a conta a cada cliente. Sem
+  <code>partition by</code>, o grupo é a tabela inteira.</li>
+  <li><code>order by feito_em</code> dentro do <code>over</code> define a ordem em que as linhas são
+  visitadas — e é o que faz <code>lag</code> e a soma acumulada terem sentido.</li>
+  <li><code>row_number()</code> numera 1, 2, 3, 4 sem repetir e sem pular.</li>
+  <li><code>rank()</code> repete em empate e pula o número seguinte; <code>dense_rank()</code> repete e
+  não pula.</li>
+  <li><code>lag</code> olha a linha anterior, <code>lead</code> a próxima.</li>
+  <li><code>sum(total) over (order by feito_em)</code> acumula linha a linha; sem <code>order by</code>,
+  soma tudo e repete.</li>
+  <li>O frame (<code>rows between 1 preceding and current row</code>) limita o alcance da conta.</li>
+  <li>Janela não entra no <code>where</code> nem no <code>having</code>: ela é calculada depois do filtro.
+  Para filtrar por ela, subconsulta.</li>
+</ol>
+
+<p>O exemplo abaixo é o acumulado do caixa, e é o jeito mais curto de ver a diferença na prática: cada
+linha traz o seu total e a soma de todos até ela.</p>
+
+<pre class="term">loja=# select id, total,
+  sum(total) over (order by feito_em) as acumulado
+from pedidos order by feito_em;
+ id | total | acumulado
+----+-------+-----------
+  1 | 24.90 |     24.90
+  2 | 12.00 |     36.90
+  3 | 37.00 |     73.90
+  4 |  9.90 |     83.80
+(4 rows)</pre>
+
+<p>Repare no que <em>não</em> aconteceu: as quatro linhas continuam lá, com o <code>id</code> e o
+<code>total</code> de cada pedido. Se a mesma consulta usasse <code>sum(total)</code> sem
+<code>over</code>, viria uma linha só, com <code>83.80</code>, e o <code>id</code> não poderia aparecer
+sem entrar no <code>group by</code>.</p>
+
+<h2>3. Anatomia de uma janela</h2>
+
+<p>A forma é <code>função(argumentos) over (cláusulas)</code>. Os seis termos abaixo são os que aparecem
+escritos nas consultas e nas mensagens de erro.</p>
+
+<dl class="anatomy">
+<dt>over</dt>
+<dd>A marca da janela. Parênteses vazios — <code>over ()</code> — significam “a tabela inteira, sem
+ordem definida”.</dd>
+<dt>partição</dt>
+<dd>O grupo dentro do qual a conta acontece, escrito em <code>partition by</code>. Cada partição começa do
+zero; a conta não atravessa de um cliente para outro.</dd>
+<dt>ordem da janela</dt>
+<dd>O <code>order by</code> de dentro do <code>over</code>. É independente do <code>order by</code> do
+fim da consulta: um decide quem vem antes na conta, o outro decide como a resposta é impressa.</dd>
+<dt>frame</dt>
+<dd>A fatia de linhas que a função enxerga em cada passo: <code>rows between unbounded preceding and
+current row</code>, por exemplo.</dd>
+<dt>função de janela</dt>
+<dd>A que só existe com <code>over</code>: <code>row_number</code>, <code>rank</code>,
+<code>lag</code>, <code>ntile</code>.</dd>
+<dt>agregado com over</dt>
+<dd>Uma agregação comum (<code>sum</code>, <code>avg</code>, <code>count</code>, <code>min</code>,
+<code>max</code>) usada com <code>over</code>: deixa de resumir e passa a repetir por linha.</dd>
+</dl>
+
+<p>Vale decorar a ordem de avaliação, porque é ela que explica quase todos os erros: o banco primeiro
+filtra (<code>where</code>), depois agrupa (<code>group by</code>), depois calcula as janelas, e só então
+ordena e corta (<code>order by</code>, <code>limit</code>). Como a janela é calculada depois do
+<code>where</code>, ela não pode ser usada para filtrar. A seção 6 mostra a mensagem exata.</p>
+
+<p>Uma cláusula <code>window w as (…)</code> no fim da consulta dá nome a uma janela e evita repetir o
+mesmo <code>over</code> três vezes. É o mesmo recurso da <a href="window-nomeada.html">janela
+nomeada</a>, e o resultado é idêntico ao da versão escrita por extenso.</p>
+
+<h2>4. O que se usa todo dia</h2>
+
+<p>A primeira tabela é a família que numera: cada função responde “em que posição esta linha está?”. A
+terceira coluna mostra o resultado real no cardápio da padaria, ordenado por preço decrescente.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Funções de posição</caption>
+<thead>
+<tr><th>Função</th><th>O que devolve</th><th>No cardápio (18.50, 9.90, 6.00, 0.90)</th></tr>
+</thead>
+<tbody>
+<tr><td><code>row_number()</code></td><td>1, 2, 3… sem repetir, mesmo em empate</td><td>1, 2, 3, 4 — Bolo de fubá em primeiro</td></tr>
+<tr><td><code>rank()</code></td><td>A posição, repetindo em empate e pulando o seguinte</td><td>1, 2, 3, 4 (sem empate aqui)</td></tr>
+<tr><td><code>dense_rank()</code></td><td>A posição, repetindo em empate e sem pular</td><td>1, 2, 3, 4 (sem empate aqui)</td></tr>
+<tr><td><code>ntile(2)</code></td><td>Divide em <em>n</em> faixas de tamanho parecido</td><td>37.00 e 24.90 na faixa 1; 12.00 e 9.90 na faixa 2</td></tr>
+<tr><td><code>percent_rank()</code></td><td>Posição relativa, de 0 a 1</td><td>0 na primeira linha, 1 na última</td></tr>
+<tr><td><code>cume_dist()</code></td><td>Fração de linhas até aqui, inclusive</td><td>0.25, 0.50, 0.75, 1</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Quando há empate, a diferença entre <code>rank</code> e <code>dense_rank</code> aparece — e é a
+armadilha número um de quem faz relatório de categoria. Ordenando por categoria, os dois produtos de
+bebidas empatam em primeiro e os dois de padaria vêm depois:</p>
+
+<pre class="term">loja=# select nome, categoria, rank() over (order by categoria) as posicao,
+  dense_rank() over (order by categoria) as densa
+from produtos order by categoria, nome;
+nome            | categoria | posicao | densa
+----------------+-----------+---------+------
+Café coado      | bebidas   |       1 |     1
+Suco de laranja | bebidas   |       1 |     1
+Bolo de fubá    | padaria   |       3 |     2
+Pão francês     | padaria   |       3 |     2
+(4 rows)</pre>
+
+<p>O <code>rank</code> pulou o 2 porque duas linhas ocuparam o 1 — é o comportamento de pódio esportivo.
+O <code>dense_rank</code> devolveu 2, porque conta categorias distintas, não linhas. Se a pergunta é
+“quantas categorias existem até esta”, use <code>dense_rank</code>; se é “quantos produtos vêm antes”,
+use <code>rank</code>; se é “numere esta lista”, use <code>row_number</code>.</p>
+
+<p>A segunda tabela é a família que olha para o lado: a linha anterior, a próxima, a primeira ou a última
+do grupo. É com ela que se responde “esse pedido cresceu em relação ao anterior?” sem
+<code>join</code> da tabela com ela mesma.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Funções de deslocamento e de valor</caption>
+<thead>
+<tr><th>Função</th><th>O que devolve</th><th>Resultado real nos pedidos</th></tr>
+</thead>
+<tbody>
+<tr><td><code>lag(total)</code></td><td>O valor da linha anterior na ordem da janela</td><td>24.90, 12.00, 37.00 — e nulo no primeiro pedido</td></tr>
+<tr><td><code>lead(total)</code></td><td>O valor da linha seguinte</td><td>12.00, 37.00, 9.90 — e nulo no último</td></tr>
+<tr><td><code>lag(total, 2)</code></td><td>Duas linhas atrás; o terceiro argumento é o padrão quando não há</td><td>nulo, nulo, 24.90, 12.00</td></tr>
+<tr><td><code>first_value(total)</code></td><td>O primeiro valor do frame</td><td>24.90 nas duas linhas do cliente 1</td></tr>
+<tr><td><code>last_value(total)</code></td><td>O último valor do frame</td><td>12.00 — mas só com frame explícito</td></tr>
+<tr><td><code>nth_value(total, 2)</code></td><td>O segundo valor do frame</td><td>12.00 nas duas linhas do cliente 1</td></tr>
+<tr><td><code>sum(total) over (…)</code></td><td>Agregação sem agrupar: repete o total na linha</td><td>83.80 em todas as linhas, com <code>over ()</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O <code>last_value</code> merece um aviso, porque ele é o campeão de resultado “errado” que está
+certo. Por padrão, o frame vai do começo da partição até a linha atual, então “o último valor” é a
+própria linha. Para pegar o último pedido do cliente, é preciso mandar o frame ir até o fim:
+<code>rows between unbounded preceding and unbounded following</code>. Com esse frame, o cliente 1 mostra
+<code>24.90</code> no primeiro e <code>12.00</code> no último, repetido nas duas linhas do grupo.</p>
+
+<p>Já o agregado com <code>over ()</code> vazio é o truque para pôr o total geral ao lado de cada linha:
+<code>sum(preco) over ()</code> devolve <code>35.30</code> nas quatro linhas do cardápio. Sem
+<code>partition by</code> e sem <code>order by</code>, a janela é a tabela inteira, e a conta é a mesma
+em toda linha.</p>
+
+<h2>5. Os frames, que mudam o resultado</h2>
+
+<p>Frame é o pedaço da partição que a função enxerga em cada passo. Quando você escreve só
+<code>order by</code>, o PostgreSQL assume <code>range between unbounded preceding and current
+row</code> — do começo até a linha atual, incluindo empates. É por isso que a soma acumulada funciona sem
+frame nenhum. Escrever o frame à mão serve para mudar o alcance.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Frames que aparecem em consulta de verdade</caption>
+<thead>
+<tr><th>Frame</th><th>Alcance</th><th>Resultado no caixa (24.90, 12.00, 37.00, 9.90)</th></tr>
+</thead>
+<tbody>
+<tr><td>(sem frame)</td><td>Do começo até a linha atual</td><td>24.90, 36.90, 73.90, 83.80</td></tr>
+<tr><td><code>rows between 1 preceding and current row</code></td><td>A linha anterior e a atual</td><td>24.90, 36.90, 49.00, 46.90</td></tr>
+<tr><td><code>rows between unbounded preceding and current row</code></td><td>O mesmo do padrão, escrito por extenso</td><td>24.90, 36.90, 73.90, 83.80</td></tr>
+<tr><td><code>rows between unbounded preceding and unbounded following</code></td><td>A partição inteira</td><td>83.80 em todas as linhas</td></tr>
+<tr><td><code>rows between current row and 1 following</code></td><td>A atual e a próxima</td><td>36.90, 49.00, 46.90, 9.90</td></tr>
+<tr><td><code>range between …</code></td><td>Como <code>rows</code>, mas conta empates pela ordem, não pela posição</td><td>igual a <code>rows</code> quando não há empate</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A linha 3 da tabela explica o caso mais comum de “por que minha média móvel comeu uma linha a mais”:
+com <code>rows</code> você conta posições; com <code>range</code>, valores iguais entram juntos. Em uma
+tabela com duas vendas no mesmo segundo, <code>range</code> soma as duas na mesma linha e
+<code>rows</code> não.</p>
+
+<p>A média acumulada do cardápio mostra o frame padrão em ação, com arredondamento para não imprimir
+dezesseis casas: <code>0.90</code>, <code>3.45</code> (média de 0.90 e 6.00), <code>5.60</code> e
+<code>8.83</code> — que é a média geral, porque a última linha já viu tudo. Quando o número da última
+linha não bate com a média da tabela, o culpado costuma ser <code>partition by</code> esquecido no meio
+da consulta.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que confunde, o certo e por quê</caption>
+<thead>
+<tr><th>O que parece</th><th>O que acontece</th><th>O certo</th></tr>
+</thead>
+<tbody>
+<tr><td><code>row_number() over ()</code></td><td>Numera na ordem em que o banco leu, que pode mudar</td><td>Escreva <code>over (order by id)</code></td></tr>
+<tr><td><code>where row_number() … = 1</code></td><td><code>window functions are not allowed in WHERE</code></td><td>Subconsulta e filtro fora</td></tr>
+<tr><td><code>order by</code> do fim da consulta</td><td>Não afeta a janela: só a impressão</td><td><code>order by</code> dentro do <code>over</code></td></tr>
+<tr><td><code>lag</code> sem <code>order by</code></td><td>“Anterior” vira uma linha qualquer</td><td><code>lag(total) over (order by feito_em)</code></td></tr>
+<tr><td><code>count(*) over ()</code></td><td>Certo — mas repete o total em cada linha</td><td>Use <code>distinct</code> se quer uma linha só</td></tr>
+<tr><td>Duas janelas diferentes</td><td>Duas contas, custo duas vezes</td><td><code>window w as (…)</code> quando são iguais</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O primeiro caso da tabela engana porque a ordem “natural” de uma tabela pequena é a de inserção, e o
+resultado sai bonito no teste. Em tabela grande, depois de um <code>update</code> ou de um
+<code>vacuum</code>, a mesma consulta devolve outra numeração. Sem <code>order by</code> dentro do
+<code>over</code>, não existe “primeiro”: existe o primeiro que o banco encontrou.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As duas ordens de uma consulta com janela</caption>
+<thead>
+<tr><th>Onde</th><th>Para que serve</th><th>Efeito no resultado</th></tr>
+</thead>
+<tbody>
+<tr><td><code>over (order by preco desc)</code></td><td>Define o que é “anterior”, “próximo” e “acumulado”</td><td>Muda os números calculados</td></tr>
+<tr><td><code>order by preco desc</code> no fim</td><td>Define a ordem das linhas impressas</td><td>Não muda número nenhum</td></tr>
+<tr><td><code>partition by cliente_id</code></td><td>Reinicia a conta por cliente</td><td>Muda os números: cada grupo começa do zero</td></tr>
+<tr><td><code>group by</code> na mesma consulta</td><td>Agrupa antes; a janela vê o resultado do grupo</td><td>Só faz sentido com as duas coisas pensadas juntas</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>6. Erros e mensagens</h2>
+
+<p>O erro mais comum é tentar filtrar pela janela. A mensagem é curta e o cursor aponta para o
+<code>row_number</code>:</p>
+
+<pre class="term">loja=# select nome from produtos where row_number() over (order by preco) = 1;
+ERROR:  window functions are not allowed in WHERE
+LINE 1: select nome from produtos where row_number() over (order by preco) = 1
+                                        ^</pre>
+
+<p>A tradução: a janela é calculada depois do <code>where</code>, então não existe número de linha no
+momento do filtro. A solução é calcular na subconsulta e filtrar fora dela — a consulta abaixo devolve só
+o produto mais caro, com a posição já pronta:</p>
+
+<pre class="sql">select * from (
+  select nome, preco,
+    row_number() over (
+      order by preco desc) as posicao
+  from produtos) t
+where posicao = 1;</pre>
+
+<p>O resultado é uma linha: <code>Bolo de fubá | 18.50 | 1</code>. A tabela derivada precisa de um nome
+— o <code>t</code> — e a coluna calculada pode ser usada no <code>where</code> de fora, porque ali ela já
+é uma coluna comum. O mesmo vale para <code>having</code>: se a intenção é “os grupos cuja posição é 1”,
+o <code>having</code> também não aceita janela.</p>
+
+<p>Outras duas mensagens aparecem quando o assunto é janela. <code>column "produtos.nome" must appear in
+the GROUP BY clause</code> quer dizer que você misturou agregação e coluna solta — e a solução pode ser
+trocar a agregação por uma janela. E <code>frame starting from current row cannot have preceding
+rows</code> aparece quando o frame é escrito ao contrário: o começo tem de ser antes do fim.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa numera o cardápio do mais caro para o mais barato. O código inicial lista nome e
+preço; falta a coluna de posição, que é o que a meta pede.</p>
+
+<div class="trypg" data-goal="texto:posicao;;texto:Bolo de fubá">
+  <p class="try-task">Liste os produtos do mais caro para o mais barato, com uma coluna
+  <code>posicao</code> que numere as linhas a partir de 1. Use <code>row_number()</code>.</p>
+<pre class="sql">select nome, preco
+from produtos
+order by preco desc;</pre>
+<pre class="out">
+nome            | preco
+----------------+------
+Bolo de fubá    | 18.50
+Suco de laranja |  9.90
+Café coado      |  6.00
+Pão francês     |  0.90
+(4 rows)
+</pre>
+<pre class="solucao">select nome, preco,
+  row_number() over (
+    order by preco desc) as posicao
+from produtos
+order by preco desc;</pre>
+</div>
+
+<p>O <code>order by</code> de dentro do <code>over</code> é o que define a numeração; o de fora só
+imprime na mesma ordem para conferência. Se você trocar o de dentro por <code>order by nome</code>, a
+posição 1 passa a ser o bolo em ordem alfabética — e o resultado continua “certo”, só responde outra
+pergunta.</p>
+
+<p>A segunda caixa compara cada pedido com o anterior. O código inicial mostra id e total; a meta pede a
+coluna <code>anterior</code> com o total do pedido que veio antes, na ordem de <code>feito_em</code>.</p>
+
+<div class="trypg" data-goal="texto:anterior;;texto:24.90">
+  <p class="try-task">Mostre os pedidos em ordem de <code>feito_em</code> com uma coluna
+  <code>anterior</code> contendo o total do pedido imediatamente anterior. Use <code>lag</code>.</p>
+<pre class="sql">select id, total
+from pedidos
+order by feito_em;</pre>
+<pre class="out">
+id | total
+---+------
+ 1 | 24.90
+ 2 | 12.00
+ 3 | 37.00
+ 4 |  9.90
+(4 rows)
+</pre>
+<pre class="solucao">select id, total,
+  lag(total) over (
+    order by feito_em) as anterior
+from pedidos
+order by feito_em;</pre>
+</div>
+
+<p>O primeiro pedido sai com a coluna vazia, e isso é o esperado: não existe anterior para ele. Se a
+padaria preferir <code>0.00</code> em vez de vazio, o terceiro argumento do <code>lag</code> resolve —
+<code>lag(total, 1, 0)</code> — e o relatório fica sem célula em branco.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>Para tirar duplicata com janela, o passo a passo está em
+<a href="deduplicando-com-window.html">deduplicando com window</a>: a receita é numerar as repetições com
+<code>row_number()</code> dentro de cada grupo e ficar com a posição 1. Para juntar texto em vez de somar,
+<a href="string-agg-e-array-agg.html">string_agg e array_agg</a>. E, para entender por que a janela
+custa caro em tabela grande, <a href="ref-planos.html">Planos de execução</a> mostra o
+<code>WindowAgg</code> no plano.</p>
+
+<p>Duas famílias ficaram de fora desta página e valem a consulta quando aparecer a necessidade: as
+funções de janela com <code>filter</code> (que contam só parte das linhas do frame) e as estatísticas de
+distribuição, como <code>stddev</code> e <code>percentile_cont</code>, que também aceitam
+<code>over</code>. As duas seguem a mesma sintaxe; mudam só o nome e o argumento.</p>
+
+<p>E, se a consulta envolver índice para sustentar a ordenação da janela, o catálogo dos tipos está em
+<a href="ref-indices.html">Índices</a>. Janela com <code>order by</code> em coluna sem índice obriga o
+banco a ordenar tudo antes de calcular, e é aí que a consulta que rodava em milissegundos passa a rodar
+em segundos.</p>
+
+<h2>Resumo</h2>
+
+<p>Função de janela calcula olhando as linhas vizinhas e devolve uma linha por linha: é o que a separa da
+agregação, que devolve uma linha por grupo. A sintaxe é <code>função(…) over (partition by … order by …
+frame)</code>, com as três cláusulas opcionais — e é o conteúdo delas que decide o resultado.</p>
+
+<p>Para posição, <code>row_number</code> numera, <code>rank</code> repete e pula, <code>dense_rank</code>
+repete e não pula. Para comparar vizinhos, <code>lag</code> e <code>lead</code>; para o primeiro e o
+último do grupo, <code>first_value</code> e <code>last_value</code> — este último só com frame explícito.
+Qualquer agregação com <code>over</code> passa a repetir o total por linha, e é assim que se faz o
+acumulado do caixa e o total geral ao lado de cada pedido.</p>
+
+<p>As duas armadilhas que custam tempo: janela não entra no <code>where</code> (calcule na subconsulta e
+filtre fora) e <code>over ()</code> sem <code>order by</code> não tem ordem nenhuma — a numeração pode
+mudar de uma execução para outra. Com essas duas na cabeça, o resto é escolher a função e escrever a
+partição.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

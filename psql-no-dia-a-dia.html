@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>O psql no dia a dia | Guia PostgreSQL</title>
+<meta name="description" content="O psql no trabalho real: histórico e Ctrl+R, editar com \e, rodar arquivo com \i, medir tempo, ver largo com \x, variáveis e .psqlrc, e o que fazer quando a sessão cai.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O psql no <span class="hl">dia a dia</span></h1>
+<p class="intro">A Ana já sabe ligar no banco, listar tabelas e rodar um <code>SELECT</code>. O problema agora é
+outro: ela passa o dia no <code>psql</code> e quer parar de redigitar a mesma consulta de doze linhas. Nesta
+aula ela aprende o que transforma o <code>psql</code> de “terminal que fala com o banco” em ferramenta de
+trabalho — histórico, editor, arquivo, medição de tempo, saída deitada, variáveis e as configurações que ficam
+salvas para a próxima sessão. E também o que fazer quando a sessão cai no meio do serviço.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Onde o histórico mora, como usá-lo e como buscar dentro dele.</li>
+  <li>Editar consultas grandes com <code>\e</code> e executar com <code>\g</code>.</li>
+  <li>Rodar arquivo com <code>\i</code> e com <code>psql -f</code>.</li>
+  <li>Medir tempo com <code>\timing</code> — e quando medir com <code>explain analyze</code>.</li>
+  <li>Ler resultado largo com <code>\x</code> e ajustar a saída com <code>\pset</code>.</li>
+  <li>Variáveis, <code>~/.psqlrc</code> e o que fazer quando a conexão cai.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a consulta que funcionou ontem</h2>
+
+<p>Na terça, a Ana escreveu uma consulta de doze linhas que respondia “quanto cada cliente gastou, do maior para
+o menor”. Funcionou de primeira, ela mostrou o resultado para o contador e fechou o terminal. Na quarta, precisou
+do mesmo número — e não tinha salvo nada. Redigitar levou vinte minutos e saiu com um erro de vírgula.</p>
+
+<p>Esse é o retrato de quem usa o <code>psql</code> como se fosse um caderno descartável. Ele não é: tem
+histórico persistente, editor, leitura de arquivo e configuração que sobrevive ao fechamento do terminal. Quem
+configura dez minutos no primeiro dia economiza horas por mês.</p>
+
+<p>Nesta aula, cada peça aparece com a sessão real na frente. Algumas delas o painel deste guia não reproduz —
+ele roda o banco, não o terminal —, então você vai vê-las como transcrição de um servidor de verdade,
+identificada como tal. As que rodam no banco, você testa ali mesmo.</p>
+
+<dl class="anatomy">
+<dt>histórico</dt>
+<dd>O arquivo <code>~/.psql_history</code>, com um comando por linha, inteiro.</dd>
+<dt>buffer</dt>
+<dd>O que você digitou e ainda não enviou. <code>\g</code> executa, <code>\p</code> mostra.</dd>
+<dt><code>\e</code></dt>
+<dd>Abre o editor de texto com o buffer; salvar e sair executa.</dd>
+<dt><code>\i</code></dt>
+<dd>Lê um arquivo <code>.sql</code> e executa o conteúdo, de dentro da sessão.</dd>
+<dt><code>\timing</code></dt>
+<dd>Cronômetro por comando: liga, roda, desliga.</dd>
+<dt><code>\x</code></dt>
+<dd>Saída deitada: uma coluna por linha, para tabela larga.</dd>
+<dt><code>\pset</code></dt>
+<dd>Ajustes de exibição: nulo, moldura, paginador, formato.</dd>
+<dt>psqlrc</dt>
+<dd>Arquivo de configuração executado na abertura de cada sessão.</dd>
+</dl>
+
+<h2>2. O histórico: a seta que economiza o dia</h2>
+
+<p>O <code>psql</code> grava tudo o que você executa num arquivo: <code>~/.psql_history</code>. Cada linha do
+arquivo é um comando <em>inteiro</em>, mesmo que você tenha digitado em várias linhas — o histórico guarda o
+comando como bloco, não como pedaço solto. É por isso que a seta para cima traz a consulta completa, pronta para
+editar.</p>
+
+<p>Três atalhos fazem quase todo o trabalho: seta para cima e para baixo percorrem os comandos; <code>Ctrl+R</code>
+busca dentro do histórico (digite “pedidos” e ele traz o último comando que tem essa palavra); e <code>\s</code>
+mostra o histórico inteiro da sessão, quando você quer olhar em vez de navegar.</p>
+
+<pre class="term">loja=# \s
+select * from produtos;
+select id, status, total from pedidos order by total desc limit 2;
+\d pedidos
+\s</pre>
+
+<p>O tamanho do histórico é limitado por uma variável de ambiente, <code>HISTFILE</code> e
+<code>HISTSIZE</code>; o padrão é generoso (milhares de linhas). E há um detalhe de segurança: o arquivo fica em
+texto puro na sua pasta pessoal. Se você digita senha em SQL (não devia), ela vai para lá.</p>
+
+<p>Em servidor compartilhado, vale desligar o histórico por sessão com <code>\set HISTFILE ''</code> antes de
+trabalhar com dado sensível. É a diferença entre “a consulta ficou no meu terminal” e “a consulta ficou na
+máquina”.</p>
+
+<h2>3. Editar de verdade: <code>\e</code>, <code>\g</code> e arquivo</h2>
+
+<p>Digitar doze linhas no terminal é sofrível: sem recuo automático, sem destaque, e um erro no meio exige
+recomeçar. O <code>psql</code> resolve isso entregando a edição a um editor de texto de verdade. O comando
+<code>\e</code> abre o editor configurado em <code>$EDITOR</code> com o último comando no buffer; ao salvar e
+sair, o <code>psql</code> executa.</p>
+
+<pre class="term">loja=# \e
+# abre o editor com o comando anterior; ao salvar e sair:
+select c.nome, sum(p.total) as gasto
+from pedidos p
+join clientes c on c.id = p.cliente_id
+group by c.nome
+order by gasto desc;</pre>
+
+<p>Existe ainda <code>\ef</code> para editar uma função e <code>\ev</code> para uma view — os dois voltam nas
+aulas de nível 3. Para quem está começando, <code>\e</code> já muda o jogo: você escreve a consulta como se
+estivesse num arquivo, e o terminal vira só o disparador.</p>
+
+<p>A segunda saída é ter o SQL num arquivo de verdade. <code>\i consulta.sql</code> lê o arquivo e executa tudo
+o que está dentro, na ordem. E, de fora do <code>psql</code>, o mesmo efeito com
+<code>psql -d loja -f consulta.sql</code> — a forma que você vai usar em script e em pipeline. Note a diferença de
+contexto: <code>-f</code> é argumento do programa, <code>\i</code> é comando de dentro da sessão.</p>
+
+<p>Quando falta só o ponto e vírgula, <code>\g</code> executa o que está no buffer; <code>\p</code> mostra o
+buffer sem executar. São dois comandos pequenos que salvam quando a consulta já está digitada e você não quer
+recomeçar.</p>
+
+<p>Antes de escrever a consulta, o hábito que evita erro é olhar a estrutura. O <code>\d</code> mostra as
+colunas; de posse delas, a consulta sai certa na primeira tentativa. A caixa faz esse caminho: primeiro a
+estrutura, depois a pergunta.</p>
+
+<p>Há um detalhe do <code>\d</code> que vale conhecer antes de usar: ele mostra os índices e as
+constraints da tabela, e é aí que você descobre, por exemplo, que <code>status</code> só aceita quatro
+valores. Se a consulta falhar com <code>violates check constraint</code>, o motivo estava à vista na
+estrutura o tempo todo — o <code>\d</code> é o mapa, e a mensagem de erro é o endereço. Quem abre os dois
+antes de pedir ajuda resolve sozinho a maior parte dos problemas de SQL do dia a dia.</p>
+
+<p>E, se a dúvida for sobre o <em>conteúdo</em> e não sobre a estrutura, o atalho é outro: um
+<code>select * from tabela limit 5</code> mostra o formato real dos dados — como a data aparece, se o
+dinheiro vem com duas casas, se o texto tem acento. Ver cinco linhas antes de escrever a consulta grande
+evita surpresa com formato, e é mais rápido do que ler documentação. O guia usa esse hábito em todas as
+aulas seguintes: primeiro o mapa, depois cinco linhas, depois a pergunta de verdade.</p>
+
+<div class="trypg" data-goal="texto:feito_em;;conta:select * from pedidos where status = 'aberto'=1">
+  <p class="try-task">Descubra as colunas de <code>pedidos</code> e depois liste os pedidos com status
+  <code>aberto</code>. O primeiro comando do editor está faltando — use o <code>\d</code>.</p>
+<pre class="sql">select id, status from pedidos;</pre>
+<pre class="out">
+id | status
+---+---------
+ 1 | entregue
+ 2 | pago
+ 3 | entregue
+ 4 | aberto
+(4 rows)
+</pre>
+<pre class="solucao">\d pedidos
+
+select * from pedidos
+where status = 'aberto';</pre>
+</div>
+
+<p>Duas coisas para notar. A primeira: a saída do <code>\d</code> e a da consulta aparecem juntas, na ordem em
+que os comandos foram digitados — o <code>psql</code> é uma sessão, não um programa que roda uma coisa só. A
+segunda: o <code>status</code> é <code>text</code>, então o valor precisa de aspas simples. Número vai sem
+aspas, texto vai com; trocar isso é o erro de tipo mais comum de quem está começando.</p>
+
+<h2>4. Medir tempo sem enganar a si mesmo</h2>
+
+<p>“Está lento” é a frase mais comum e a menos útil. O <code>psql</code> tem um cronômetro embutido:
+<code>\timing</code> liga e desliga, e a partir daí cada comando vem seguido de uma linha
+<code>Time: 12.431 ms</code>. Serve para comparar duas versões da mesma consulta no mesmo minuto.</p>
+
+<pre class="term">loja=# \timing
+Timing is on.
+loja=# select count(*) from pedidos;
+ count
+-------
+     4
+(1 row)
+
+Time: 0.912 ms</pre>
+
+<p>O cronômetro do cliente mede o tempo de ida e volta — inclui rede, se houver. Para saber <em>onde</em> o tempo
+foi gasto, o comando é outro: <code>explain analyze</code>, que roda a consulta e devolve o plano com o tempo de
+cada etapa. É o raio-X, e ele roda no painel.</p>
+
+<div class="trypg" data-goal="texto:Seq Scan;;texto:Planning Time;;texto:Rows Removed by Filter">
+  <p class="try-task">Veja o plano da consulta que busca os pedidos em aberto. Rode como está, leia o erro de
+  sintaxe e acrescente a palavra que falta antes de <code>analyze</code>.</p>
+<pre class="sql">explain select * from pedidos
+where status = 'aberto';</pre>
+<pre class="out">
+QUERY PLAN
+-------------------------------------------------------
+Seq Scan on pedidos  (cost=0.00..21.00 rows=4 width=64)
+  Filter: (status = 'aberto'::text)
+(2 rows)
+</pre>
+<pre class="solucao">explain analyze select * from pedidos
+where status = 'aberto';</pre>
+</div>
+
+<p>O plano diz muito em poucas linhas. <code>Seq Scan on pedidos</code> significa “varri a tabela inteira” —
+normal numa tabela de quatro linhas, caro numa de quatro milhões. <code>Rows Removed by Filter: 3</code> revela
+que o filtro jogou fora três linhas; a proporção entre descartadas e aproveitadas é a pista para decidir se vale
+um índice. E <code>Planning Time</code> mostra quanto o banco gastou só para escolher o caminho.</p>
+
+<p>Uma ressalva importante: os tempos do painel são de um banco rodando em <em>wasm</em>, dentro do navegador.
+Eles servem para comparar planos e entender a leitura, nunca para prever o desempenho do seu servidor. Números
+de produção vêm do seu servidor — e é por isso que <code>\timing</code> existe lá.</p>
+
+<h2>5. Ver largo: <code>\x</code> e <code>\pset</code></h2>
+
+<p>Quando a tabela tem vinte colunas, a saída normal vira um borrão no terminal: as linhas quebram, o cabeçalho
+se perde. O <code>\x</code> liga a saída “deitada”: cada linha vira um bloco de <code>coluna | valor</code>, um
+embaixo do outro. É a mesma chave para voltar ao normal.</p>
+
+<pre class="term">loja=# \x
+Expanded display is on.
+loja=# select * from pedidos where id = 1;
+-[ RECORD 1 ]---------
+id         | 1
+cliente_id | 1
+feito_em   | 2026-11-20 09:15:00-03
+status     | entregue
+total      | 24.90</pre>
+
+<p>O <code>\pset</code> ajusta miudezas que incomodam: <code>\pset pager off</code> desliga o paginador (aquele
+<code>less</code> que prende a saída), <code>\pset border 2</code> desenha moldura na tabela,
+<code>\pset null 'NULL'</code> mostra o texto “NULL” em vez de espaço vazio — esse último é ouro para não
+confundir nulo com texto vazio. Todos aceitam o mesmo comando sem argumento para mostrar o valor atual.</p>
+
+<p>Duas configurações merecem virar hábito. <code>\pset null 'NULL'</code>, porque espaço em branco engana
+qualquer leitura; e <code>\pset pager off</code> em terminal pequeno, porque sair do paginador com <code>q</code>
+toda hora cansa. Nada disso muda o banco: é só a lente do cliente.</p>
+
+<p>Há um caso em que a consulta precisa ser escrita em várias linhas de propósito: quando ela tem
+<code>order by</code> e <code>limit</code>, e você quer ler o que escreveu. O <code>psql</code> aceita quebra de
+linha à vontade — o comando só é enviado quando aparece o ponto e vírgula. A caixa mostra a forma que você vai
+repetir mil vezes.</p>
+
+<div class="trypg" data-goal="texto:37.00;;conta:select id from pedidos order by total desc limit 2=2">
+  <p class="try-task">Liste os dois pedidos de maior total, mostrando <code>id</code>, <code>status</code> e
+  <code>total</code>, do maior para o menor. A consulta inicial não ordena nada.</p>
+<pre class="sql">select id, status, total from pedidos limit 2;</pre>
+<pre class="out">
+id | status   | total
+---+----------+------
+ 1 | entregue | 24.90
+ 2 | pago     | 12.00
+(2 rows)
+</pre>
+<pre class="solucao">select id, status, total
+from pedidos
+order by total desc
+limit 2;</pre>
+</div>
+
+<p>A resposta traz o pedido 3 (37.00) e o pedido 1 (24.90) — os dois maiores. Sem <code>order by</code>, o
+<code>limit</code> devolve as duas primeiras linhas na ordem em que o banco as encontrar, que não é a ordem que
+você quer e nem é garantida. Essa é uma das pegadinhas mais comuns do SQL: <em>ordem sem <code>order by</code>
+não existe</em>.</p>
+
+<h2>6. Variáveis e o arquivo <code>.psqlrc</code></h2>
+
+<p>O <code>psql</code> tem variáveis próprias, criadas com <code>\set</code> e usadas com <code>:nome</code>.
+Elas servem para não repetir um valor em várias consultas da mesma sessão:</p>
+
+<pre class="term">loja=# \set status_alvo 'aberto'
+loja=# select count(*) from pedidos where status = :'status_alvo';
+ count
+-------
+     1
+(1 row)</pre>
+
+<p>Note as duas sintaxes: <code>:'status_alvo'</code> insere o valor com aspas (jeito seguro, o banco trata como
+texto) e <code>:status_alvo</code> insere cru. A primeira é a que você quer em <code>WHERE</code>; a segunda
+serve para identificador, como nome de tabela, e é onde mora o risco de injeção se o valor vier de fora.</p>
+
+<p>E aqui está a peça que faz tudo isso durar mais que a sessão: o arquivo <code>~/.psqlrc</code>. Tudo o que
+você escrever ali é executado na abertura de cada sessão. Um começo honesto:</p>
+
+<pre class="term">ana@notebook:~$ cat ~/.psqlrc
+\set QUIET on
+\pset null 'NULL'
+\pset pager off
+\timing off
+\set HISTSIZE 20000</pre>
+
+<p>Com esse arquivo, toda sessão nova já nasce com nulo visível, paginador desligado e histórico maior. É a
+diferença entre configurar o ambiente uma vez e reconfigurá-lo todo dia. O <code>\set QUIET on</code> evita que
+o <code>psql</code> imprima a resposta de cada comando do arquivo.</p>
+
+<h2>7. Quando a sessão cai</h2>
+
+<p>Tarde ou cedo acontece: o terminal fecha, a rede oscila, o servidor reinicia. As mensagens variam —
+<code>server closed the connection unexpectedly</code>, <code>terminating connection due to administrator
+command</code>, <code>could not receive data from server</code> —, mas o efeito é o mesmo: a sessão morreu. O que
+estava dentro de uma transação foi desfeito; o que já tinha sido confirmado continua no banco.</p>
+
+<p>A primeira tentativa deve ser reconectar de dentro do próprio <code>psql</code>, sem fechar a janela:
+<code>\c loja</code> (ou <code>\c loja ana</code>) abre uma conexão nova. Se o cliente já saiu, é
+<code>psql -U ana -d loja</code> de novo. Em ambos os casos, o histórico continua lá — seus comandos não morreram
+com a conexão, porque quem os guarda é o cliente.</p>
+
+<p>O que se perde é o estado do servidor ligado àquela sessão: transação aberta, <code>set</code> de
+<code>search_path</code>, tabela temporária, variável de sessão. É por isso que existe a regra de ouro das
+sessões longas: não deixe trabalho pela metade dependendo de uma conexão que pode cair. Confirme
+(<code>commit</code>) cedo e com frequência — assunto que volta no nível 2, com transação.</p>
+
+<h2>8. A referência rápida da sessão</h2>
+
+<p>Duas tabelas para deixar aberto enquanto você trabalha. A primeira é dos comandos que resolvem o dia; a
+segunda, das configurações que valem virar padrão no <code>.psqlrc</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Comandos de sessão que economizam tempo</caption>
+<thead><tr><th>Comando</th><th>O que faz</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>\e</code></td><td>abre o editor com o último comando</td><td>consulta grande, ou corrigir o que já está no
+buffer</td></tr>
+<tr><td><code>\g</code></td><td>executa o buffer</td><td>quando falta só o ponto e vírgula</td></tr>
+<tr><td><code>\i arquivo.sql</code></td><td>lê e executa o arquivo</td><td>script pronto, migração</td></tr>
+<tr><td><code>\timing</code></td><td>liga o cronômetro por comando</td><td>comparar duas versões da mesma consulta</td></tr>
+<tr><td><code>\x</code></td><td>saída deitada, uma coluna por linha</td><td>tabela larga no terminal</td></tr>
+<tr><td><code>\c loja</code></td><td>reconecta (ou troca de banco)</td><td>sessão caída, troca de contexto</td></tr>
+<tr><td><code>\s</code></td><td>mostra o histórico</td><td>achar aquele comando de ontem</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Ajustes que valem morar no <code>~/.psqlrc</code></caption>
+<thead><tr><th>Ajuste</th><th>Efeito</th><th>Por que importa</th></tr></thead>
+<tbody>
+<tr><td><code>\pset null 'NULL'</code></td><td>mostra a palavra NULL</td><td>nulo não se confunde com texto
+vazio</td></tr>
+<tr><td><code>\pset pager off</code></td><td>não abre o paginador</td><td>terminal pequeno não prende a saída</td></tr>
+<tr><td><code>\set HISTSIZE 20000</code></td><td>histórico maior</td><td>consulta de duas semanas atrás continua
+acessível</td></tr>
+<tr><td><code>\timing on</code></td><td>cronômetro sempre ligado</td><td>você vê a lentidão sem pedir</td></tr>
+<tr><td><code>\x auto</code></td><td>deita a saída quando ela é larga</td><td>o melhor dos dois mundos</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A consulta que ninguém consegue reproduzir</p>
+<p>O número no relatório não fecha e a consulta “estava no terminal de alguém”. Sem arquivo, sem histórico, sem
+culpado. A regra que sai disso é simples: consulta que virou número em relatório vira arquivo no repositório, com
+comentário dizendo de onde veio. O <code>psql</code> ajuda, mas não adivinha.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O <code>NULL</code> que ninguém viu</p>
+<p>A conferência passou porque a coluna parecia vazia e ninguém reparou. Depois de <code>\pset null 'NULL'</code>
+no <code>.psqlrc</code>, o vazio passou a gritar na tela — e apareceram três pedidos sem data de entrega que
+estavam escondidos há semanas. Ajuste de cliente, descoberta de dado.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O arquivo com 800 comandos</p>
+<p>Alguém rodou <code>\i carga.sql</code> num banco de produção “só para testar” e o script não tinha transação.
+Rodou metade até um erro, deixando dados pela metade. Lição dupla: script que muda dado nasce dentro de
+<code>begin</code> e <code>commit</code>, e <code>\i</code> não pede confirmação — ele executa a linha na hora em
+que lê.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>O <code>psql</code> guarda o que você digita em <code>~/.psql_history</code>, aceita edição de verdade com
+<code>\e</code>, executa arquivo com <code>\i</code> ou <code>psql -f</code>, mede tempo com <code>\timing</code> e
+mostra o porquê com <code>explain analyze</code>. A saída se ajusta com <code>\x</code> e <code>\pset</code> — e
+o <code>~/.psqlrc</code> faz esses ajustes sobreviverem. Quando a sessão cai, <code>\c</code> reconecta e o
+histórico continua; o que se perde é o estado do servidor naquela conexão.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Onde o <code>psql</code> guarda o histórico de comandos?</p>
+<label><input type="radio" name="q1"> dentro do banco, numa tabela do sistema</label>
+<label><input type="radio" name="q1"> num arquivo na pasta pessoal: <code>~/.psql_history</code></label>
+<label><input type="radio" name="q1"> na memória do servidor, até ele reiniciar</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Qual comando lê um arquivo <code>.sql</code> de dentro da
+sessão?</p>
+<label><input type="radio" name="q2"> <code>\e</code></label>
+<label><input type="radio" name="q2"> <code>-f</code></label>
+<label><input type="radio" name="q2"> <code>\i arquivo.sql</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Para que serve o <code>~/.psqlrc</code>?</p>
+<label><input type="radio" name="q3"> guardar comandos que rodam na abertura de toda sessão</label>
+<label><input type="radio" name="q3"> guardar a senha do usuário</label>
+<label><input type="radio" name="q3"> listar as tabelas do banco</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a configuração</p>
+<p>Você quer que nulo apareça como a palavra NULL em toda sessão. Complete o comando que vai para o
+<code>.psqlrc</code>:</p>
+<div class="ex-code">\pset <input data-answer="null"> 'NULL'</div>
+<p class="ex-dica">Dica: é o mesmo parâmetro que decide como o valor ausente é desenhado na saída.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O <code>psql</code> tem memória: histórico em arquivo, setas e <code>Ctrl+R</code> para achar, <code>\s</code>
+para ver. Tem editor (<code>\e</code>), execução de arquivo (<code>\i</code> e <code>psql -f</code>) e
+cronômetro (<code>\timing</code>), sendo que a pergunta “por que está lento?” se responde com
+<code>explain analyze</code>. A saída se ajusta com <code>\x</code> e <code>\pset</code>, e o
+<code>~/.psqlrc</code> mantém esses ajustes entre sessões. Quando a conexão cai, <code>\c</code> reconecta; o
+histórico fica, o estado do servidor não. Na próxima aula a Ana volta ao <code>SELECT</code> para aprender a
+anatomia completa da consulta: aliases, expressões, <code>distinct</code>, <code>limit</code> e a ordem em que o
+banco lê o que você escreveu.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

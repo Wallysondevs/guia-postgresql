@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RANK e DENSE_RANK | Guia PostgreSQL</title>
+<meta name="description" content="RANK e DENSE_RANK no PostgreSQL: o que acontece no empate, por que o rank pula números, a diferença para a row_number e quando cada uma serve no relatório.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">RANK</span> e <span class="hl">DENSE_RANK</span></h1>
+<p class="intro">A Ana montou o ranking dos pães mais vendidos da semana e levou um susto: dois produtos
+apareceram empatados em terceiro lugar, e o quarto lugar simplesmente não existia. Ela achou que tinha
+errado a consulta. Não tinha — tinha esbarrado na diferença entre numerar e <em>classificar</em>. Na aula
+passada, a <code>row_number</code> deu um número diferente para cada linha, como quem conta lugares numa
+fila. Agora a Ana conhece as duas funções que respeitam o empate: a <code>rank</code>, que trata empate
+como esporte (dois terceiros e nenhum quarto), e a <code>dense_rank</code>, que trata empate como faixa
+(dois terceiros e o próximo é quarto). Saber qual usar é a diferença entre um relatório honesto e um
+relatório que mente sem querer.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é empate, tecnicamente, e por que ele não é um defeito dos dados.</li>
+  <li>Como a <code>rank</code> numera e por que ela pula números.</li>
+  <li>Como a <code>dense_rank</code> numera e quando o “sem buraco” é o que você quer.</li>
+  <li>As três funções lado a lado, com os mesmos dados.</li>
+  <li>O que acontece com <code>rank() over ()</code>, sem <code>order by</code>.</li>
+  <li>Como escolher entre as três olhando a pergunta do relatório, e não o gosto pessoal.</li>
+</ul>
+</div>
+
+<h2>1. A cena: dois terceiros lugares e nenhum quarto</h2>
+
+<p>O ranking da padaria é simples: cada produto, quantas unidades vendeu, do mais vendido para o menos
+vendido. Na semana passada, o pão francês vendeu 10, o bolo de fubá 3, e o café coado e o suco de laranja
+empataram com 2 cada. A consulta da Ana usou <code>row_number</code>, como na aula anterior, e o
+resultado saiu 1, 2, 3 e 4 — sem empate nenhum, porque a <code>row_number</code> nunca empata. O
+problema é que ela escolheu, sem querer, que o café fosse o terceiro e o suco o quarto. Os dois venderam
+a mesma coisa; a diferença de posição é invenção da consulta.</p>
+
+<p>Quando o dono da padaria olhou, perguntou: “por que o suco é pior que o café, se venderam igual?”. Não
+havia resposta. A consulta tinha transformado um empate em uma hierarquia. Num relatório que decide
+compra de estoque, isso importa: o suco poderia ser cortado do cardápio por “estar em quarto”, quando na
+verdade está empatado com o terceiro.</p>
+
+<p>É para isso que existem <code>rank</code> e <code>dense_rank</code>. As duas reconhecem o empate; elas
+só discordam sobre o que fazer com o espaço que o empate ocupa.</p>
+
+<h2>2. Empate é regra, não acidente</h2>
+
+<p>Em SQL, empate tem nome: as linhas que têm o mesmo valor na coluna da ordem são <em>pares</em>
+(do inglês <em>peers</em>). Sempre que duas linhas são pares, qualquer função que dependa de ordem precisa
+decidir o que fazer — e cada função decide de um jeito:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três posições de cinco linhas empatadas duas a duas</caption>
+<thead><tr><th>Valor</th><th><code>row_number</code></th><th><code>rank</code></th><th><code>dense_rank</code></th></tr></thead>
+<tbody>
+<tr><td>10</td><td>1</td><td>1</td><td>1</td></tr>
+<tr><td>10</td><td>2</td><td>1</td><td>1</td></tr>
+<tr><td>8</td><td>3</td><td>3</td><td>2</td></tr>
+<tr><td>5</td><td>4</td><td>4</td><td>3</td></tr>
+<tr><td>5</td><td>5</td><td>4</td><td>3</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Leia a tabela em voz alta e a diferença aparece. A <code>row_number</code> é uma contagem: 1, 2, 3, 4,
+5, sem repetir e sem pular. A <code>rank</code> é uma classificação de competição: os dois primeiros
+empatados levam 1, o próximo leva 3 (porque duas posições já foram ocupadas), e o empate seguinte leva 4.
+A <code>dense_rank</code> é uma classificação por faixa: 1, 1, 2, 3, 3 — cada valor diferente ganha o
+número seguinte, sem buraco.</p>
+
+<p>A palavra “dense” quer dizer “denso”, no sentido de compacto: não sobra espaço entre os números. O
+contrário de esparso, que é o que a <code>rank</code> faz de propósito. Nenhuma das duas está errada —
+elas respondem perguntas diferentes com os mesmos dados, e a escolha é de quem escreve o relatório.</p>
+
+<dl class="anatomy">
+<dt>rank()</dt>
+<dd>Posição de competição: soma 1 ao número de linhas estritamente melhores. Empate divide o lugar e o
+seguinte pula.</dd>
+<dt>dense_rank()</dt>
+<dd>Posição por faixa: cada valor distinto recebe o número seguinte, sem pular. Empate divide a faixa e
+o próximo continua de onde parou.</dd>
+<dt>empate (peer)</dt>
+<dd>Duas linhas com o mesmo valor na coluna do <code>order by</code>. É o que faz <code>rank</code> e
+<code>dense_rank</code> divergirem.</dd>
+<dt>buraco</dt>
+<dd>O número que não aparece porque o empate ocupou duas posições. A <code>rank</code> tem buracos; a
+<code>dense_rank</code> não.</dd>
+<dt>ordem da janela</dt>
+<dd>O <code>order by</code> de dentro do <code>over</code>. É ele que define quem empata com quem.</dd>
+<dt>desempate</dt>
+<dd>Coluna extra na ordem (<code>, id</code>) para decidir quem vem primeiro entre iguais. Muda o
+resultado da <code>row_number</code>, mas não o da <code>rank</code>.</dd>
+</dl>
+
+<h2>3. rank(): o lugar que a competição ocupa</h2>
+
+<p>A lógica da <code>rank</code> é a de uma tabela de classificação de campeonato: se dois competidores
+empatam em primeiro, o próximo é terceiro. O número não conta linhas, conta <em>posições ocupadas</em>. No
+SQL, isso quer dizer que o valor é 1 + quantas linhas vêm antes da linha atual com valor estritamente
+menor. Duas linhas empatadas veem o mesmo “antes”, então recebem o mesmo número; a linha seguinte vê duas
+linhas antes, então começa em 3.</p>
+
+<p>É a função certa quando o número representa uma colocação de verdade. Se o regulamento do concurso de
+pães diz “o primeiro leva um brinde, o segundo leva outro”, dois primeiros empatados consomem o brinde do
+primeiro e do segundo lugares, e o próximo concorrente é o quarto colocado da lista — não o terceiro. Quem
+organiza concursos pensa assim há séculos; a <code>rank</code> só seguiu a convenção.</p>
+
+<p>Um detalhe que engana: <code>rank()</code> sem <code>order by</code> é aceito pelo banco, mas não faz o
+que você imagina. Sem ordem, <em>todas</em> as linhas são pares entre si, e todas recebem 1:</p>
+
+<pre class="term">loja=# select id, rank() over () as posicao from pedidos order by id;
+ id | posicao
+----+---------
+  1 |       1
+  2 |       1
+  3 |       1
+  4 |       1
+(4 rows)</pre>
+
+<p>Nenhum erro, nenhum aviso, um resultado inútil. Vale decorar esse padrão: função de classificação sem
+<code>order by</code> devolve “todo mundo em primeiro”. Se o ranking saiu todo igual, o problema quase
+sempre está na janela, não nos dados.</p>
+
+<h2>4. Missão 1: o empate do café com o suco</h2>
+
+<p>Na caixa, o ranking da Ana está com <code>row_number</code>: 1, 2, 3 e 4, com o suco inventado em
+quarto. A missão é trocar pela função que reconhece o empate e ver os dois produtos de 2 unidades
+dividirem o terceiro lugar.</p>
+
+<div class="trypg" data-goal="texto:3 | Suco de laranja;;texto:3 | Café coado;;texto:(4 rows)">
+  <p class="try-task">Os dois últimos produtos venderam a mesma coisa, mas aparecem em 3º e 4º. Troque
+  <code>row_number</code> por <code>rank</code> dentro do <code>over</code> e clique em Rodar: o café e o
+  suco precisam ficar com a posição 3.</p>
+<pre class="sql">select row_number() over (order by vendidos desc) as posicao,
+       produto, vendidos
+  from (select p.nome as produto, sum(i.quantidade) as vendidos
+          from itens_pedido i
+          join produtos p on p.id = i.produto_id
+         group by p.nome) t
+ order by posicao, produto;</pre>
+<pre class="out">
+posicao | produto         | vendidos
+--------+-----------------+---------
+      1 | Pão francês     |       10
+      2 | Bolo de fubá    |        3
+      3 | Café coado      |        2
+      4 | Suco de laranja |        2
+(4 rows)
+</pre>
+<pre class="solucao">select rank() over (order by vendidos desc) as posicao,
+       produto, vendidos
+  from (select p.nome as produto, sum(i.quantidade) as vendidos
+          from itens_pedido i
+          join produtos p on p.id = i.produto_id
+         group by p.nome) t
+ order by posicao, produto;</pre>
+</div>
+
+<pre class="term">loja=# select rank() over (order by vendidos desc) as posicao, produto
+loja-#   from (select p.nome as produto, sum(i.quantidade) as vendidos
+loja(#           from itens_pedido i join produtos p on p.id = i.produto_id
+loja(#          group by p.nome) t
+loja-#  order by posicao, produto;
+ posicao | produto
+---------+----------------
+       1 | Pão francês
+       2 | Bolo de fubá
+       3 | Café coado
+       3 | Suco de laranja
+(4 rows)</pre>
+
+<p>O resultado tem quatro linhas e nenhuma posição 4 — o que é o comportamento correto, e o ponto da aula.
+O <code>order by posicao, produto</code> do fim existe só para a tela ser previsível: como o café e o suco
+são pares, a ordem entre os dois não está definida pela janela, e sem o desempate a tabela poderia sair
+com o suco em cima. Repare que esse desempate <em>não muda a posição</em> dos dois: ambos continuam
+3. Ele só arruma a apresentação.</p>
+
+<p>Aqui aparece uma diferença sutil em relação à aula passada. Na <code>row_number</code>, acrescentar
+<code>, produto</code> ao <code>order by</code> mudaria a numeração (alguém passaria a ser 4). Na
+<code>rank</code>, acrescentar uma coluna que nunca empata faz cada linha ser única — e aí o empate
+desaparece, porque não há mais pares. Ou seja: <strong>se você quer que o empate apareça, a ordem da
+janela precisa conter só a coluna do critério</strong>. O desempate mora no <code>order by</code> de fora.</p>
+
+<h2>5. dense_rank(): a faixa sem buraco</h2>
+
+<p>A <code>dense_rank</code> conta <em>valores diferentes</em>, não posições. Com 10, 10, 8, 5, 5, ela
+devolve 1, 1, 2, 3, 3: dois primeiros, um segundo, dois terceiros. Não existe buraco porque ela não está
+distribuindo lugares — está etiquetando faixas.</p>
+
+<p>Essa é a função certa quando o número é usado como <strong>grupo</strong>, e não como colocação. Se a
+Ana quer “os produtos da faixa 1” e “os produtos da faixa 2”, o buraco da <code>rank</code> atrapalha: ela
+pediria faixa 1 e faixa 2 e veria a faixa 3 aparecer, sem nunca ter existido uma faixa 2 no relatório.
+Com <code>dense_rank</code>, as faixas são consecutivas e nada some no caminho.</p>
+
+<p>Um exemplo com números deixa isso concreto. Com as notas 10, 10, 8 e 5, a <code>rank</code>
+devolve 1, 1, 3, 4 e a <code>dense_rank</code> devolve 1, 1, 2, 3. Se a Ana filtrar
+<code>where pos &lt;= 2</code>, a primeira versão traz só os dois 10 — a “faixa 2” não devolve nada,
+porque o 2 não existe naquela numeração. A segunda traz os dois 10 e o 8. Numa tela de relatório, a
+diferença é a diferença entre um filtro que funciona e um filtro que parece quebrado.</p>
+
+<p>O uso clássico é o “top N por faixa”: as três primeiras faixas de preço, os dois melhores de cada
+categoria, os cinco produtos mais vendidos por faixa. Quando o número vira filtro
+(<code>where faixa &lt;= 3</code>), você quer <code>dense_rank</code>; quando vira exibição de pódio,
+provavelmente quer <code>rank</code>.</p>
+
+<h2>6. Missão 2: a faixa que não tem buraco</h2>
+
+<p>Para ver a diferença sem depender dos dados da padaria, a Ana montou uma tabela de mentirinha com
+quatro notas: <code>(values (10), (10), (8), (5)) as v(qtd)</code>. Duas notas 10, depois 8, depois 5. É o
+suficiente para o empate ocupar duas posições e uma nota ficar no meio do buraco. A consulta usa
+<code>rank</code>, então o 8 sai como posição 3.</p>
+
+<p>O <code>values</code> é um jeito de escrever linhas sem criar tabela: cada parêntese é uma linha, e
+<code>as v(qtd)</code> dá nome à tabela (<code>v</code>) e à coluna (<code>qtd</code>). Serve para testar
+uma ideia antes de aplicá-la aos dados de verdade — e é o que veremos na caixa.</p>
+
+<div class="trypg" data-goal="texto:8 |   2;;texto:(4 rows)">
+  <p class="try-task">Com <code>rank</code>, o 8 ficou em terceiro. Troque por <code>dense_rank</code> e
+  clique em Rodar: o 8 tem de virar a faixa 2, e o 5 a faixa 3 — sem buraco no meio.</p>
+<pre class="sql">select qtd, rank() over (order by qtd desc) as pos
+  from (values (10), (10), (8), (5)) as v(qtd)
+ order by pos, qtd;</pre>
+<pre class="out">
+qtd | pos
+----+----
+ 10 |   1
+ 10 |   1
+  8 |   3
+  5 |   4
+(4 rows)
+</pre>
+<pre class="solucao">select qtd, dense_rank() over (order by qtd desc) as pos
+  from (values (10), (10), (8), (5)) as v(qtd)
+ order by pos, qtd;</pre>
+</div>
+
+<p>Com <code>dense_rank</code>, o resultado é 1, 1, 2, 3: os dois 10 dividem a faixa 1, o 8 é a faixa 2 e o
+5 é a faixa 3. Nenhum número falta. É essa continuidade que faz a função ser a certa quando o número vira
+filtro: <code>where pos &lt;= 2</code> devolve as duas primeiras faixas, sem risco de pegar uma faixa que
+não existe — coisa que, com <code>rank</code>, aconteceria se você pedisse “até a faixa 2” e recebesse
+apenas os dois 10.</p>
+
+<p>O mesmo raciocínio vale para contar. “Quantas faixas de nota existem?” é
+<code>max(pos)</code>: 3 com <code>dense_rank</code>, 4 com <code>rank</code>. Se a legenda do relatório
+diz “faixa 1, faixa 2, faixa 3”, o número 4 aparece do nada e alguém vai perguntar quem é o
+terceiro.</p>
+
+<h2>7. As três lado a lado</h2>
+
+<p>Nada fixa melhor a diferença do que colocar as três na mesma consulta, com os mesmos dados. As três
+aceitam o mesmo <code>over</code>, então é só escrever três colunas:</p>
+
+<pre class="file" data-file="ranking.sql">select quantidade as qtd,
+       row_number() over (order by quantidade desc) as rn,
+       rank()       over (order by quantidade desc) as rk,
+       dense_rank() over (order by quantidade desc) as dr
+  from itens_pedido
+ order by qtd desc, rn;</pre>
+
+<p>Cada coluna conta uma história diferente sobre a mesma linha. A <code>rn</code> diz “esta é a terceira
+linha da lista”. A <code>rk</code> diz “esta linha está na quarta colocação”. A <code>dr</code> diz “esta
+linha está na terceira faixa”. Se o relatório precisa identificar uma linha, você quer a primeira; se
+precisa dizer a colocação, a segunda; se precisa agrupar por faixa, a terceira.</p>
+
+<p>Vale um aviso sobre custo: as três são calculadas na mesma passada de ordenação, porque compartilham o
+mesmo <code>order by</code>. Se você escrevesse três <code>over</code> com ordens diferentes, o banco
+teria de ordenar mais de uma vez. No relatório de quatro linhas da Ana isso é irrelevante; num relatório
+de verdade, vale agrupar as janelas de mesma ordem — é o que a aula de janela nomeada faz com a cláusula
+<code>window</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Guia de bolso: a pergunta decide a função</caption>
+<thead><tr><th>Se o relatório precisa de…</th><th>Use</th><th>Porque</th></tr></thead>
+<tbody>
+<tr><td>uma linha por grupo, sem repetir</td><td><code>row_number</code></td><td>o número nunca se repete</td></tr>
+<tr><td>a colocação no pódio</td><td><code>rank</code></td><td>empate ocupa duas posições, como no esporte</td></tr>
+<tr><td>faixas numeradas sem buraco</td><td><code>dense_rank</code></td><td>os números são consecutivos</td></tr>
+<tr><td>a posição em porcentagem, de 0 a 1</td><td><code>percent_rank</code></td><td>já devolve a fração pronta</td></tr>
+<tr><td>a fração de linhas até aqui</td><td><code>cume_dist</code></td><td>distribuição acumulada</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>As duas últimas — <code>percent_rank</code> e <code>cume_dist</code> — são primas das que você acabou de
+ver e devolvem número entre 0 e 1 em vez de posição. Elas não são assunto desta aula, mas vale saber que
+existem: quando o relatório pede “os 20% melhores”, é para lá que você olha, e não para uma divisão feita
+na mão.</p>
+
+<h2>8. Missão 3: a tabela de comparação</h2>
+
+<p>Agora a missão que fecha o assunto, com os dados de verdade: a consulta da caixa já tem
+<code>rn</code> e <code>rk</code> sobre as seis linhas de itens de pedido, e falta a terceira coluna.
+Acrescente <code>dense_rank()</code> com o apelido <code>dr</code> e leia a tabela: as três linhas de
+quantidade 1 mostram 4, 5 e 6 na primeira coluna, 4 nas duas seguintes e 3 na última.</p>
+
+<div class="trypg" data-goal="texto:rn | rk | dr;;texto:4 |  4 |  3">
+  <p class="try-task">Acrescente a terceira função, com apelido <code>dr</code>, no fim da lista de
+  colunas. A comparação tem de mostrar, nas linhas de quantidade 1, <code>rn</code> 4 e
+  <code>rk</code> 4 com <code>dr</code> 3.</p>
+<pre class="sql">select quantidade as qtd,
+       row_number() over (order by quantidade desc) as rn,
+       rank() over (order by quantidade desc) as rk
+  from itens_pedido
+ order by qtd desc, rn;</pre>
+<pre class="out">
+qtd | rn | rk
+----+----+---
+ 10 |  1 |  1
+  2 |  2 |  2
+  2 |  3 |  2
+  1 |  4 |  4
+  1 |  5 |  4
+  1 |  6 |  4
+(6 rows)
+</pre>
+<pre class="solucao">select quantidade as qtd,
+       row_number() over (order by quantidade desc) as rn,
+       rank() over (order by quantidade desc) as rk,
+       dense_rank() over (order by quantidade desc) as dr
+  from itens_pedido
+ order by qtd desc, rn;</pre>
+</div>
+
+<p>As linhas de quantidade 1 são a síntese da aula: a mesma linha, três respostas. Ela é a quarta da
+lista (<code>rn</code> 4), está na quarta colocação (<code>rk</code> 4, porque o empate dos dois 2 ocupou
+duas posições e o 3 não existe) e pertence à terceira faixa (<code>dr</code> 3, porque só dois valores
+diferentes vêm antes). Nenhuma está errada; cada uma responde uma pergunta.</p>
+
+<p>Repare no <code>order by qtd desc, rn</code> do fim: ele não decide a classificação, só a ordem de
+leitura da tabela. Sem ele, as três linhas de quantidade 1 apareceriam em ordem arbitrária — e a
+comparação, que já é sutil, ficaria mais difícil de conferir. Ordenar a saída por uma coluna calculada é
+uma das poucas situações em que repetir a janela no <code>order by</code> vale a pena.</p>
+
+<h2>9. Quando cada uma importa</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O pódio do concurso de pães</p>
+<p>A padaria fez um concurso de receitas e três jurados deram notas. Duas receitas tiraram 9,5 e o
+regulamento diz “o primeiro leva o brinde grande, o segundo o pequeno”. A Ana usou <code>rank</code>: as
+duas receitas ficaram em primeiro, e a próxima receita ficou em terceiro — o que ela explicou ao público
+como “empate técnico no primeiro lugar”. Se tivesse usado <code>dense_rank</code>, a próxima receita
+seria “segunda”, e o público entenderia que havia um segundo lugar em disputa. Com
+<code>row_number</code>, uma das duas empatadas seria escolhida ao acaso como campeã — e a Ana teria de
+explicar o sorteio.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">As faixas de preço do cardápio</p>
+<p>Para montar o cardápio em faixas (“até 5 reais”, “de 5 a 15”, “acima de 15”), a Ana agrupou os produtos
+por preço e numerou com <code>dense_rank</code>. Se tivesse usado <code>rank</code>, dois produtos com o
+mesmo preço gerariam um buraco, e a faixa 2 poderia não existir — o que quebra qualquer legenda de gráfico
+que diga “faixa 1, 2 e 3”. Regra prática: número que vira filtro ou legenda pede <code>dense_rank</code>;
+número que vira colocação pede <code>rank</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O “melhor de cada cliente” que virou dois</p>
+<p>A Ana quis o pedido mais caro de cada cliente e tentou <code>rank() over (partition by cliente_id
+order by total desc)</code>. O cliente 1 tinha dois pedidos de valores diferentes, então deu certo. Mas
+numa semana em que dois pedidos do mesmo cliente saíram com o mesmo total, o filtro
+<code>where posicao = 1</code> devolveu duas linhas para o mesmo cliente, e a soma do relatório dobrou.
+Quando o objetivo é escolher <em>uma</em> linha, quem serve é <code>row_number</code> — e o empate se
+resolve com um desempate na ordem, nunca com sorte.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Cinco linhas com valores 10, 10, 8, 5, 5. Que números a
+<code>rank</code> devolve?</p>
+<label><input type="radio" name="q1"> 1, 2, 3, 4, 5</label>
+<label><input type="radio" name="q1"> 1, 1, 3, 4, 4</label>
+<label><input type="radio" name="q1"> 1, 1, 2, 3, 3</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. E a <code>dense_rank</code>, nos mesmos
+dados?</p>
+<label><input type="radio" name="q2"> 1, 1, 3, 4, 4</label>
+<label><input type="radio" name="q2"> 1, 2, 3, 4, 5</label>
+<label><input type="radio" name="q2"> 1, 1, 2, 3, 3</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Você quer só um pedido por cliente, mesmo quando dois
+empatam no valor. Qual função evita devolver duas linhas?</p>
+<label><input type="radio" name="q3"> <code>row_number</code>, com uma coluna de desempate na ordem</label>
+<label><input type="radio" name="q3"> <code>rank</code></label>
+<label><input type="radio" name="q3"> <code>dense_rank</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a faixa</p>
+<div class="ex-code">select quantidade as qtd,
+       <input data-answer="dense_rank">() over (order by quantidade desc) as pos
+  from itens_pedido
+ group by quantidade
+ order by qtd desc;</div>
+<p class="ex-dica">Dica: é a função cujas posições não têm buraco — a que devolve 1, 2 e 3 para as três
+quantidades distintas. O <code>()</code> e o <code>over</code> já estão escritos.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>As três funções recebem o mesmo <code>over</code> e discordam só no empate. <code>row_number</code>
+conta linhas: sempre distinta, sempre 1, 2, 3, mesmo quando os valores são iguais — e por isso é a escolha
+quando você precisa de <em>uma</em> linha por grupo. <code>rank</code> dá a colocação de competição:
+empate divide o lugar e o seguinte pula (1, 1, 3). <code>dense_rank</code> dá a faixa: empate divide a
+faixa e o seguinte continua (1, 1, 2).</p>
+
+<p>Sem <code>order by</code> na janela, <code>rank</code> e <code>dense_rank</code> devolvem 1 para todo
+mundo, porque todas as linhas são pares. E lembre do efeito de acrescentar um desempate dentro do
+<code>order by</code>: ele elimina o empate — o que é o que você quer na <code>row_number</code> e o que
+você <em>não</em> quer quando o empate é o assunto do relatório. Na próxima aula, a Ana usa
+<code>sum</code> com <code>order by</code> para fazer o total crescer linha por linha — a soma
+acumulada.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

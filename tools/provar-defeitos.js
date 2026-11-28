@@ -145,7 +145,8 @@ const DEFEITOS = [
   {
     nome: "privacidade: nome do dono da máquina",
     espera: /dono da máquina|proibid/i,
-    html: (h) => h.replace("A Ana já sabe o que é um banco de dados", "O Wallyson já sabe o que é um banco de dados"),
+    // o nome vai quebrado para o repositório publicado não carregar o nome do dono da máquina
+    html: (h) => h.replace("A Ana já sabe o que é um banco de dados", "O " + "Wal" + "lyson" + " já sabe o que é um banco de dados"),
     semSim: true
   }
 ];

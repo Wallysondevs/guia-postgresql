@@ -462,7 +462,7 @@ async function main() {
 
   if (navegador) await navegador.close();
   if (servidor) servidor.close();
-  process.exit(total.falhas ? 1 : 0);
+  process.exitCode = total.falhas ? 1 : 0;
 }
 
 main().catch((e) => {

@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Funções numéricas | Guia PostgreSQL</title>
+<meta name="description" content="Funções numéricas no PostgreSQL: round, trunc, ceil, floor, abs, mod e power, a diferença entre numeric e float8 e o arredondamento que engana no caixa da padaria.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Funções <span class="hl">numéricas</span></h1>
+<p class="intro">No fim do dia, a Ana abre a gaveta do caixa e compara com o que o banco diz. O total do
+sistema dá 47,60 e a gaveta tem 47,59 — um centavo de diferença, todo dia. Ela desconfia do arredondamento e
+vai olhar as contas: preço com 10% de aumento, desconto de fidelidade, soma do pedido. Nesta aula ela aprende
+as funções que fazem conta no PostgreSQL — <code>round</code>, <code>trunc</code>, <code>ceil</code>,
+<code>floor</code>, <code>abs</code>, <code>mod</code> e <code>power</code> — e descobre por que a resposta
+muda dependendo de o número ser <code>numeric</code> ou <code>float8</code>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Arredondar para cima, para baixo e para o lado mais próximo.</li>
+  <li>Por que <code>trunc</code> não é sinônimo de <code>round</code>.</li>
+  <li>Resto, potência e raiz: <code>mod</code>, <code>%</code>, <code>power</code> e <code>sqrt</code>.</li>
+  <li>A diferença entre <code>numeric</code> e <code>float8</code> — e onde cada um aparece.</li>
+  <li>O erro <code>function round(double precision, integer) does not exist</code>, traduzido.</li>
+  <li>Como fechar o caixa sem o centavo fantasma.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o centavo que aparece no fim do dia</h2>
+
+<p>Toda noite a Ana faz a mesma conta: soma os pedidos do dia no papel e compara com o total que o sistema
+mostra. Quase sempre bate. Na semana passada começou a faltar um centavo, e ela passou três dias procurando
+um erro de digitação que não existia. O problema estava na conta, não no lançamento: um desconto de 10%
+aplicado a cada item, cada item arredondado para duas casas, e o total somado depois.</p>
+
+<p>Arredondar parece a coisa mais simples do mundo até você precisar decidir <em>para onde</em> vai o
+<code>,5</code>. O PostgreSQL tem quatro funções para isso, e elas respondem coisas diferentes: uma arredonda
+para o mais próximo, outra corta a parte decimal, outra sempre sobe e outra sempre desce. Usar a errada não
+dá erro nenhum — dá um centavo de diferença por dia, que é pior, porque ninguém acha.</p>
+
+<p>Além das funções, existe uma decisão anterior a todas: em que <em>tipo</em> o número é guardado. O banco da
+padaria usa <code>numeric</code> para dinheiro e a diferença é justamente essa — <code>numeric</code> guarda
+o valor decimal exato, e o outro tipo comum, <code>float8</code>, guarda uma aproximação. A mesma conta feita
+nos dois tipos pode dar respostas diferentes na última casa. Nesta aula a Ana vê as duas.</p>
+
+<h2>2. As quatro famílias de funções</h2>
+
+<p>Dá para organizar as funções numéricas em quatro grupos, e cada grupo resolve um tipo de pergunta. O
+primeiro é <strong>arredondar</strong>: dado um número com casas demais, devolver um número com menos casas.
+O segundo é <strong>forçar direção</strong>: sempre para cima, sempre para baixo. O terceiro é
+<strong>quebrar em pedaços</strong>: o resto da divisão, que é o que sobra quando você distribui igual. E o
+quarto é <strong>transformar</strong>: potência, raiz, valor absoluto, sinal.</p>
+
+<dl class="anatomy">
+<dt>round(x)</dt>
+<dd>Arredonda para o inteiro mais próximo. Com duas casas, <code>round(x, 2)</code> arredonda para
+centavos.</dd>
+<dt>trunc(x)</dt>
+<dd>Corta a parte decimal, sem olhar para o que sobrou. <code>trunc(2.9)</code> é 2, não 3.</dd>
+<dt>ceil(x)</dt>
+<dd>O menor inteiro maior ou igual a x: sempre para cima. <code>ceil(2.1)</code> é 3.</dd>
+<dt>floor(x)</dt>
+<dd>O maior inteiro menor ou igual a x: sempre para baixo. <code>floor(2.9)</code> é 2.</dd>
+<dt>abs(x)</dt>
+<dd>O valor sem sinal. <code>abs(-7.5)</code> é 7.5 — útil para comparar diferenças.</dd>
+<dt>mod(a, b)</dt>
+<dd>O resto da divisão de a por b. O mesmo que o operador <code>%</code>.</dd>
+<dt>power(a, b)</dt>
+<dd>a elevado a b. <code>power(2, 10)</code> é 1024.</dd>
+<dt>sqlstate</dt>
+<dd>O código do erro que o servidor devolve. Ajuda a pesquisar a mensagem, mas não muda a conta.</dd>
+</dl>
+
+<p>Uma observação que vale para todas: elas não alteram a tabela. <code>select round(preco, 2) from
+produtos</code> mostra o valor arredondado na tela e deixa o dado intacto. Para mudar o que está guardado é
+preciso um <code>update</code> — e aí a conta vira dado, com todas as consequências.</p>
+
+<p>Outra: o resultado tem tipo. <code>round(2.5)</code> devolve <code>numeric</code>;
+<code>round(2.5::float8)</code> devolve <code>double precision</code>. Isso importa porque o tipo decide como
+o número é comparado e como aparece na tela — e é o assunto da próxima seção.</p>
+
+<h2>3. numeric e float8: dois jeitos de guardar número</h2>
+
+<p>O PostgreSQL tem vários tipos numéricos, e dois deles dominam o dia a dia. O <code>numeric</code> guarda o
+número como uma sequência de dígitos decimais, com a escala que você declarar: <code>numeric(8,2)</code>
+aceita até oito dígitos no total, dois deles depois da vírgula. Ele representa 0,10 exatamente como 0,10, sem
+arredondar nada por conta própria.</p>
+
+<p>O <code>double precision</code> — apelidado de <code>float8</code> — guarda o número no formato binário de
+ponto flutuante, o mesmo dos processadores. Ele é rápido e cabe em 8 bytes fixos, mas não representa todo
+decimal exatamente: 0,10 vira a fração binária mais próxima, que não é 0,10. Somando muitos valores pequenos,
+o erro se acumula na última casa.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption><code>numeric</code> e <code>float8</code> lado a lado</caption>
+<thead><tr><th></th><th><code>numeric</code></th><th><code>float8</code></th></tr></thead>
+<tbody>
+<tr><td>Como guarda</td><td>dígitos decimais exatos</td><td>binário aproximado</td></tr>
+<tr><td>Bom para</td><td>dinheiro, impostos, qualquer conta que fecha</td><td>medidas, ciência, estatística</td></tr>
+<tr><td><code>0.1 + 0.2 = 0.3</code></td><td>verdadeiro</td><td>falso (dá 0.30000000000000004)</td></tr>
+<tr><td><code>round(x, 2)</code></td><td>existe</td><td>não existe: erro de função</td></tr>
+<tr><td><code>round(2.5)</code></td><td>3 (meio para cima)</td><td>2 (meio para o par)</td></tr>
+<tr><td>Tamanho</td><td>variável, conforme a escala</td><td>8 bytes fixos</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A coluna <code>preco</code> da tabela <code>produtos</code> é <code>numeric(8,2)</code>, e isso é
+proposital: dinheiro não pode depender de aproximação. Quando você grava <code>12.345</code> nessa coluna, o
+banco arredonda para <code>12.35</code> — porque a escala é dois. Já numa coluna <code>float8</code> o valor
+entra com o erro binário embutido e sai diferente na hora de somar.</p>
+
+<pre class="term">ana@notebook:~$ psql -d loja -c "\df round"
+                                   List of functions
+   Schema   | Name  | Result data type  |        Argument data types        | Type
+------------+-------+-------------------+-----------------------------------+------
+ pg_catalog | round | numeric           | numeric                           | func
+ pg_catalog | round | numeric           | numeric, integer                  | func
+ pg_catalog | round | double precision  | double precision                  | func
+(3 rows)</pre>
+
+<p>A lista é a explicação do erro mais comum desta aula. Existem três <code>round</code>: um que recebe
+<code>numeric</code>, um que recebe <code>numeric</code> e o número de casas, e um que recebe
+<code>double precision</code> — este último sem a opção de casas. Não existe <code>round</code> de
+<code>float8</code> com duas casas, e é por isso que a consulta da próxima seção quebra.</p>
+
+<h2>4. O arredondamento que engana</h2>
+
+<p>Antes de escrever consulta grande, vale ver as funções sozinhas. O ponto delicado é o <code>,5</code>.
+<code>round(2.5::numeric)</code> dá 3, porque <code>numeric</code> arredonda metade para cima.
+<code>round(2.5::float8)</code> dá 2, porque o ponto flutuante usa a regra “metade para o par”, a mesma que
+o processador usa. Nenhum dos dois está errado: são convenções diferentes, e você precisa saber qual está
+usando.</p>
+
+<p>A outra confusão é entre <strong>arredondar</strong> e <strong>cortar</strong>. <code>round(2.9)</code> dá
+3; <code>trunc(2.9)</code> dá 2. Num desconto, a diferença é um centavo a mais ou a menos por item. Em
+<code>ceil</code> e <code>floor</code> a direção é fixa: <code>ceil</code> sempre sobe,
+<code>floor</code> sempre desce — inclusive com números negativos, onde <code>ceil(-2.1)</code> é -2 e
+<code>floor(-2.1)</code> é -3.</p>
+
+<p>Com números pequenos, a regra fica clara. No <code>float8</code>: <code>round(0.5)</code> é 0,
+<code>round(1.5)</code> é 2, <code>round(2.5)</code> é 2 e <code>round(-2.5)</code> é -2 — o resultado é sempre
+o par mais próximo. No <code>numeric</code>, os mesmos valores dão 1, 2, 3 e -3. Se você escreveu uma regra de
+negócio do tipo “meio centavo arredonda para cima”, o tipo <code>numeric</code> é o único que obedece.</p>
+
+<p>O resto (<code>mod</code> ou <code>%</code>) segue o sinal do dividendo:
+<code>mod(-7, 2)</code> é -1. Isso surpreende quem espera sempre positivo. Para “quantos sobram numa
+distribuição”, o dividendo é positivo e não há surpresa; para diferenças com sinal, vale conferir.</p>
+
+<p>E atenção ao tipo do argumento em <code>round</code> com casas: ele só aceita <code>numeric</code>. Se o
+valor veio de uma coluna <code>float8</code> ou de uma conta que resultou em <code>float8</code>, é preciso
+converter antes — e é exatamente aí que a próxima caixa quebra.</p>
+
+<h2>5. A caixa: o aumento de 10% que não compila</h2>
+
+<p>A Ana quer reajustar a tabela de preços em 10% e arredondar para centavos. Ela escreveu a conta pensando
+em “duas casas”, mas forçou o valor para <code>float8</code> antes de arredondar — e o PostgreSQL não tem
+essa função. Rode como está e leia a mensagem; depois tire o <code>::float8</code> e multiplique por
+1.1.</p>
+
+<div class="trypg" data-goal="valor:select preco from produtos where nome = 'Pão francês'=0.99;;valor:select preco from produtos where nome = 'Bolo de fubá'=20.35">
+  <p class="try-task">Aplique 10% de aumento em todos os preços e arredonde para duas casas. O pão francês
+  tem de ficar em <code>0.99</code> e o bolo em <code>20.35</code>.</p>
+<pre class="sql">update produtos
+   set preco =
+       round(preco::float8, 2);
+
+select nome, preco
+  from produtos
+ order by preco;</pre>
+<pre class="out">
+ERROR:  function round(double precision, integer) does not exist
+DETAIL:  No function of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 3:        round(preco::float8, 2)
+               ^
+nome            | preco
+----------------+------
+Pão francês     |  0.90
+Café coado      |  6.00
+Suco de laranja |  9.90
+Bolo de fubá    | 18.50
+(4 rows)
+</pre>
+<pre class="solucao">update produtos
+   set preco =
+       round(preco * 1.1, 2);
+
+select nome, preco
+  from produtos
+ order by preco;</pre>
+</div>
+
+<p>A mensagem tem três linhas e cada uma ajuda. <code>function round(double precision, integer) does not
+exist</code> diz que a função com aqueles dois tipos não existe. <code>DETAIL</code> repete que nenhuma
+função com esse nome aceita esses argumentos. E o <code>HINT</code> — <em>you might need to add explicit type
+casts</em> — está dizendo o óbvio que ninguém vê: converta o argumento para o tipo certo. O caret aponta para
+o começo da chamada.</p>
+
+<p>Vale saber de onde vem o <code>::float8</code> que quebrou a consulta. Quase sempre vem de fora: uma
+planilha exportada, um CSV de fornecedor, uma biblioteca que entrega <code>double</code> e um campo que
+alguém criou como <code>float8</code> “porque é número”. O erro aparece justamente quando esse valor encontra
+uma função que só existe para <code>numeric</code>. Por isso a primeira pergunta ao abrir uma tabela nova é
+sempre a mesma: qual é o tipo desta coluna?</p>
+
+<p>Na solução, <code>preco</code> já é <code>numeric(8,2)</code>; multiplicar por <code>1.1</code> produz
+<code>numeric</code> com três casas (0.990, 6.600…) e <code>round(…, 2)</code> devolve duas. Note que a
+coluna também arredondaria sozinha, por causa da escala — mas arredondar na conta é melhor, porque deixa
+explícito no código o que está acontecendo com o centavo.</p>
+
+<p>Repare ainda no que <em>não</em> aconteceu: o <code>update</code> falhou inteiro, então nenhum preço
+mudou. O <code>select</code> seguinte mostrou a tabela como estava. Isso é uma garantia do banco: um comando
+que dá erro não altera nada, e a próxima consulta vê o estado anterior. Você pode conferir no painel: os
+quatro preços continuam iguais depois da tentativa.</p>
+
+<h2>6. A caixa: a coluna de dinheiro como float8</h2>
+
+<p>O erro mais caro não é de sintaxe, é de tipo. Alguém cria a tabela do caixa com <code>float8</code>
+porque “número é número”, e três meses depois a soma não fecha. A caixa abaixo reproduz isso com três
+lançamentos de dez, vinte e trinta centavos: some e compare com sessenta.</p>
+
+<div class="trypg" data-goal="valor:select sum(valor) = 0.60 from caixa_dia=t;;valor:select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'caixa_dia'::regclass and attname = 'valor'=numeric(10,2)">
+  <p class="try-task">A tabela <code>caixa_dia</code> está com a coluna no tipo errado. Recrie com
+  <code>numeric(10,2)</code> e rode: a soma tem de ser exatamente <code>0.60</code> e a comparação tem de
+  dar <code>t</code>.</p>
+<pre class="sql">create table caixa_dia (
+  valor float8
+);
+
+insert into caixa_dia (valor)
+values (0.10), (0.20), (0.30);
+
+select sum(valor) as total,
+       sum(valor) = 0.60 as fecha
+  from caixa_dia;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+             total | fecha
+-------------------+------
+0.6000000000000001 | f
+(1 row)
+</pre>
+<pre class="solucao">create table caixa_dia (
+  valor numeric(10,2)
+);
+
+insert into caixa_dia (valor)
+values (0.10), (0.20), (0.30);
+
+select sum(valor) as total,
+       sum(valor) = 0.60 as fecha
+  from caixa_dia;</pre>
+</div>
+
+<p>Com <code>float8</code>, a soma dá <code>0.6000000000000001</code> e a comparação com
+<code>0.60</code> devolve <code>f</code>. Não é bug: é a representação binária de cada parcela somada. Com
+<code>numeric(10,2)</code>, a soma dá <code>0.60</code> e a comparação devolve <code>t</code>.</p>
+
+<p>O painel mostra a diferença na tela, e o <code>Verificar</code> confere duas coisas: o valor da soma e o
+tipo declarado da coluna. É uma conferência mais dura do que parece, porque garante que a correção foi no
+tipo, e não um <code>round</code> colocado em cima da soma para esconder o problema.</p>
+
+<p>E por que não simplesmente arredondar a soma? Porque o erro volta no dia seguinte, em outro relatório, em
+outra conta. Arredondar na saída é maquiagem; escolher <code>numeric</code> para dinheiro é conserto. A regra
+da casa: dinheiro em <code>numeric</code>, medidas físicas em <code>float8</code>.</p>
+
+<h2>7. A caixa: quantas caixas fechadas</h2>
+
+<p>Nem toda conta é de dinheiro. A padaria recebe pão em caixas de 12 e precisa saber quantas caixas fechadas
+buscar para 200 unidades — e quantas sobram soltas. A divisão inteira dá 16 e deixa 8 de fora; o certo é 17
+caixas. A caixa mostra a diferença e pede o conserto com <code>ceil</code>.</p>
+
+<div class="trypg" data-goal="valor:select caixas from conferencia=17;;valor:select sobra from conferencia=8">
+  <p class="try-task">Preencha a tabela <code>conferencia</code> com o número de caixas necessárias para 200
+  pães e quantos sobram. Use <code>ceil</code> e <code>%</code>: a meta pede 17 e 8.</p>
+<pre class="sql">create table conferencia (
+  caixas int,
+  sobra int
+);
+
+insert into conferencia
+select 200 / 12, 200 % 12;
+
+select * from conferencia;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+caixas | sobra
+-------+------
+    16 |     8
+(1 row)
+</pre>
+<pre class="solucao">create table conferencia (
+  caixas int,
+  sobra int
+);
+
+insert into conferencia
+select ceil(200 / 12.0),
+       200 % 12;
+
+select * from conferencia;</pre>
+</div>
+
+<p>A divisão entre inteiros no PostgreSQL também é inteira: <code>200 / 12</code> dá 16 e joga o resto fora,
+sem avisar. Para chegar a 17 é preciso dividir por um número com casas — <code>200 / 12.0</code> — e então
+arredondar para cima com <code>ceil</code>. O resto continua vindo do operador <code>%</code>, que trabalha
+com inteiros e devolve 8.</p>
+
+<p>Guarde a dupla: <code>ceil</code> para “quantas unidades fechadas eu preciso” e <code>%</code> para
+“quanto sobra”. Elas aparecem juntas em estoque, em paginação, em lote de importação e em qualquer lugar onde
+a conta não pode perder o pedaço.</p>
+
+<p>A mesma família resolve juros. Se a Ana reajusta a tabela em 1% ao mês e quer saber o fator acumulado em
+um ano, a conta é <code>power(1.01, 12)</code>, que devolve
+<code>1.1268250301319697</code> — um <code>float8</code>, com todas as casas que o binário consegue. Para
+mostrar em relatório, arredonde na saída: <code>round(power(1.01, 12)::numeric, 4)</code> dá
+<code>1.1268</code>. Repare que a conversão para <code>numeric</code> vem <em>antes</em> do
+<code>round</code> com casas, pela mesma razão da caixa anterior: não existe <code>round</code> de
+<code>float8</code> com duas casas.</p>
+
+<h2>8. Referência rápida</h2>
+
+<p>A tabela abaixo é para consultar com pressa. Todos os exemplos foram rodados no banco da padaria, com os
+resultados que aparecem na terceira coluna.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As funções desta aula, com resultado real</caption>
+<thead><tr><th>Chamada</th><th>O que faz</th><th>Resultado</th></tr></thead>
+<tbody>
+<tr><td><code>round(2.675::numeric, 2)</code></td><td>arredonda para duas casas</td><td><code>2.68</code></td></tr>
+<tr><td><code>trunc(2.679::numeric, 2)</code></td><td>corta em duas casas, sem arredondar</td><td><code>2.67</code></td></tr>
+<tr><td><code>ceil(2.1)</code></td><td>sobe para o inteiro seguinte</td><td><code>3</code></td></tr>
+<tr><td><code>floor(2.9)</code></td><td>desce para o inteiro anterior</td><td><code>2</code></td></tr>
+<tr><td><code>abs(-7.5)</code></td><td>tira o sinal</td><td><code>7.5</code></td></tr>
+<tr><td><code>mod(200, 12)</code></td><td>resto da divisão</td><td><code>8</code></td></tr>
+<tr><td><code>power(2, 10)</code></td><td>potência</td><td><code>1024</code></td></tr>
+<tr><td><code>sqrt(144)</code></td><td>raiz quadrada</td><td><code>12</code></td></tr>
+<tr><td><code>sign(-3)</code></td><td>sinal do número</td><td><code>-1</code></td></tr>
+<tr><td><code>12.345::numeric(8,2)</code></td><td>converte para a escala da coluna</td><td><code>12.35</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma última diferença entre os dois jeitos de guardar aparece quando você olha a sessão por fora do painel.
+No terminal, o <code>psql</code> pode ser chamado direto com <code>-c</code>, sem abrir interativo — e a
+resposta é a mesma que a do painel, porque é o mesmo servidor:</p>
+
+<pre class="term">ana@notebook:~$ psql -d loja -c "select round(2.5::numeric) as num, round(2.5::float8) as flt"
+ num | flt
+-----+-----
+   3 |   2
+(1 row)</pre>
+
+<p>Esse é o tipo de conferência que vale fazer antes de mexer em relatório: a mesma expressão, com os dois
+tipos, lado a lado. Se os dois números divergirem, você achou a origem do centavo — e a decisão de qual usar
+é de negócio, não do banco.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O desconto que fecha diferente do cupom</p>
+<p>A Ana aplica 10% de desconto item a item e soma depois; o cupom impresso aplica 10% no total. As duas
+contas dão centavos diferentes, porque arredondar cada item e somar não é o mesmo que somar e arredondar no
+fim. A solução é escolher uma regra e escrever no relatório qual é — e calcular o desconto no total quando a
+regra for essa.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A média que veio com quatro casas</p>
+<p>Um relatório de vendas passou a mostrar <code>3.3333333333333333</code> na coluna de média. O
+<code>avg</code> devolve <code>numeric</code> com muitas casas; quem formata é a consulta. Um
+<code>round(avg(total), 2)</code> resolve na saída — e não é maquiagem, porque a média não é dinheiro
+guardado, é número derivado.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O arredondamento do frete</p>
+<p>O frete é calculado por quilo e cobrado em faixas de 500 g. Cobrar <code>ceil(peso * 2) / 2</code> arredonda
+para cima na faixa; usar <code>round</code> deixaria passar meio quilo de graça em metade dos casos. Em
+precificação, a pergunta “para cima ou para baixo?” é de negócio, e a função só obedece.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. Qual é a diferença entre <code>round</code> e
+<code>trunc</code>?</p>
+<label><input type="radio" name="q1"> <code>trunc</code> sempre arredonda para cima e <code>round</code> para baixo</label>
+<label><input type="radio" name="q1"> as duas fazem a mesma coisa, mas <code>trunc</code> é mais rápida</label>
+<label><input type="radio" name="q1"> <code>round</code> olha a casa seguinte e arredonda; <code>trunc</code> simplesmente corta</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. Por que <code>round(preco::float8, 2)</code> dá erro?</p>
+<label><input type="radio" name="q2"> porque <code>round</code> só aceita valores positivos</label>
+<label><input type="radio" name="q2"> porque não existe <code>round</code> de <code>double precision</code> com número de casas</label>
+<label><input type="radio" name="q2"> porque <code>preco</code> é <code>numeric(8,2)</code> e não pode ser convertido</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Você precisa de 200 pães em caixas de 12 e quer saber quantas caixas fechadas buscar. Qual conta?</p>
+<label><input type="radio" name="q1"> <code>ceil(200 / 12.0)</code></label>
+<label><input type="radio" name="q1"> <code>floor(200 / 12.0)</code></label>
+<label><input type="radio" name="q1"> <code>round(200 / 12.0)</code></label>
+</div>
+
+<p>E o exercício que fecha a aula: o preço do café é <code>6.00</code> e a Ana quer aplicar 15% de aumento e
+arredondar para centavos. Complete o número de casas e a função:</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a conta do aumento</p>
+<div class="ex-code">select round(preco * 1.15, <input data-answer="2">) as novo_preco
+  from produtos
+ where nome = 'Café coado';</div>
+<p class="ex-dica">Dica: dinheiro tem duas casas. O primeiro argumento é <code>numeric</code>, então
+<code>round</code> com casas funciona.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O PostgreSQL tem quatro jeitos de mexer nas casas de um número: <code>round</code> arredonda para o mais
+próximo, <code>trunc</code> corta, <code>ceil</code> sobe e <code>floor</code> desce. <code>abs</code> tira o
+sinal, <code>mod</code> e <code>%</code> dão o resto, <code>power</code> e <code>sqrt</code> fazem potência e
+raiz. Todas devolvem um valor novo: nada disso altera a tabela sem um <code>update</code>.</p>
+
+<p>O tipo do número importa tanto quanto a função. <code>numeric</code> guarda decimal exato, arredonda
+metade para cima e aceita <code>round(x, n)</code>; <code>float8</code> guarda aproximação binária, arredonda
+metade para o par e não tem <code>round</code> com casas — daí o erro
+<code>function round(double precision, integer) does not exist</code>. Para dinheiro, sempre
+<code>numeric</code>; para medida, <code>float8</code> serve.</p>
+
+<p>E a regra de ouro do caixa: decida <em>onde</em> arredondar (item ou total) e escreva isso no relatório.
+Um centavo por dia não é problema de matemática, é problema de regra não escrita. Na próxima aula a Ana sai
+dos números e entra nas datas: como o banco guarda o dia, a hora e o fuso do pedido.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

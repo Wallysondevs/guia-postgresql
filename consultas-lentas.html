@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Consultas lentas | Guia PostgreSQL</title>
+<meta name="description" content="Como caçar a consulta cara: o que o catálogo registra, como comparar planos, o efeito do índice e do ANALYZE, e o que fazer quando o culpado não é o banco.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Consultas <span class="hl">lentas</span></h1>
+<p class="intro">A Ana reclama que o site da padaria ficou pesado. Não é uma tela só: é o site inteiro,
+de vez em quando. O banco tem umas quarenta consultas diferentes rodando por dia, e ela não faz ideia de
+qual delas é a culpada. Nesta aula ela aprende o ofício de <strong>caçar</strong> a consulta cara: onde o
+PostgreSQL anota o que aconteceu, como comparar dois planos sem achismo, o que o índice resolve, o que o
+<code>analyze</code> conserta e — o mais importante — como descobrir que o problema não estava no banco.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>As três perguntas da caçada: quem varre demais, quem demora, quem espera.</li>
+  <li>O que <code>pg_stat_user_tables</code> e <code>pg_stat_activity</code> contam.</li>
+  <li>Como comparar planos pelo custo, sem olhar milissegundos.</li>
+  <li>O que <code>explain (analyze)</code> mostra e o <code>explain</code> simples esconde.</li>
+  <li>Por que a estimativa errada estraga o plano — e o que o <code>analyze</code> muda.</li>
+  <li>Os quatro suspeitos que não são o banco.</li>
+</ul>
+</div>
+
+<h2>1. A cena: não é uma consulta, é o site</h2>
+
+<p>Quando uma consulta específica está lenta, o problema é fácil de nomear: é aquela tela, é aquele
+relatório, é aquele botão. O caso da Ana é pior. O site inteiro dá aquela travada de dois segundos, e
+some. Ela já testou: às vezes é a vitrine, às vezes é o carrinho. Parece que o banco tem um humor.</p>
+
+<p>O banco não tem humor. Ele tem estatística, cache e um planejador que decide, a cada consulta, por
+onde começar a procurar. O que muda de um momento para outro é a combinação dessas três coisas. E como
+nada disso aparece na tela, a única forma de investigar é perguntar ao próprio banco — ele guarda um
+caderno de ocorrências.</p>
+
+<p>A diferença entre esta aula e a de <a href="lento-demais.html">lento demais</a> é o ponto de partida.
+Lá, a Ana já sabia qual consulta era a suspeita e aprendeu a lê-la. Aqui ela não sabe: tem quarenta
+candidatas e precisa de um método para chegar às três ou quatro que importam. É a diferença entre
+examinar um paciente e fazer um mutirão.</p>
+
+<h2>2. O caderno de ocorrências do banco</h2>
+
+<p>O PostgreSQL coleta estatísticas de uso o tempo todo, em segundo plano, e as guarda em tabelas do
+catálogo que você consulta como qualquer outra. Elas começam com <code>pg_stat_</code>. São muitas, mas
+quatro resolvem a caçada:</p>
+
+<dl class="anatomy">
+<dt>pg_stat_activity</dt>
+<dd>Uma linha por sessão ligada agora: quem está conectado, o que está rodando e em que estado. É o
+retrato do momento.</dd>
+<dt>pg_stat_user_tables</dt>
+<dd>Uma linha por tabela sua: quantas varreduras completas (<code>seq_scan</code>), quantas leituras
+por índice (<code>idx_scan</code>) e quantas linhas vivas.</dd>
+<dt>pg_stat_user_indexes</dt>
+<dd>A mesma ideia por índice: <code>idx_scan</code> diz se aquele índice já foi usado alguma vez na
+vida.</dd>
+<dt>seq_scan</dt>
+<dd>Quantas vezes a tabela foi lida inteira. Ler inteira não é crime — é suspeito quando a tabela é
+grande e a consulta devolve poucas linhas.</dd>
+<dt>idx_scan</dt>
+<dd>Quantas vezes um índice foi consultado. Zero em índice recém-criado é normal; zero depois de uma
+semana significa índice inútil.</dd>
+<dt>pg_stat_statements</dt>
+<dd>A extensão que soma tempo por tipo de consulta. É a ferramenta certa para &quot;quem gasta mais
+tempo&quot;, e ela não vem ligada por padrão.</dd>
+</dl>
+
+<p>Duas ressalvas que evitam conclusão errada. A primeira: as estatísticas são <em>assíncronas</em>.
+O banco anota em memória e escreve de tempo em tempo, então um <code>seq_scan</code> pode demorar alguns
+segundos para aparecer — e dentro da mesma sessão, muitas vezes, não aparece. A segunda: elas zeram no
+reinício. Um número baixo pode significar &quot;acabou de ligar&quot; e não &quot;não acontece&quot;.</p>
+
+<p>A consulta mais útil do caderno é a que cruza tamanho com varredura. Você quer saber onde há muito
+trabalho: uma tabela grande varrida muitas vezes é a definição de consulta cara.</p>
+
+<pre class="term">loja=# select relname, seq_scan, idx_scan,
+loja-#        n_live_tup as linhas
+loja-# from pg_stat_user_tables
+loja-# order by seq_scan desc;
+ relname      | seq_scan | idx_scan | linhas
+--------------+----------+----------+--------
+ itens_pedido |     1284 |        9 |   6210
+ pedidos      |      902 |      112 |   3120
+ produtos     |      311 |       41 |     48
+ clientes     |      288 |       17 |     95
+(4 rows)</pre>
+
+<p>Leia assim: <code>itens_pedido</code> foi varrida inteira 1.284 vezes e teve o índice usado 9 vezes.
+Para uma tabela de 6.210 linhas, isso é uma montanha de trabalho repetido. <code>produtos</code>, com 48
+linhas, também é varrida sempre — e não há nada de errado nisso, porque ler 48 linhas inteiras é mais
+barato que consultar um índice.</p>
+
+<h2>3. As três perguntas da caçada</h2>
+
+<p>Caçar consulta lenta sem método vira tentativa e erro, e tentativa e erro em banco tem um custo: você
+mexe em coisa que estava certa. O método é fazer três perguntas, sempre nesta ordem.</p>
+
+<p><strong>Quem varre demais?</strong> É a pergunta de volume: que tabela é lida inteira muitas vezes
+para devolver pouca coisa? <strong>Quem demora?</strong> É a pergunta de tempo: das consultas que rodam,
+qual concentra o tempo total? <strong>Quem espera?</strong> É a pergunta de fila: alguém está parado
+esperando um lock, uma conexão livre, um disco?</p>
+
+<p>As duas primeiras precisam de números que o banco guarda; a terceira precisa de olhar o agora. E há
+uma quarta pergunta, que não é sobre o banco: <em>o tempo está sendo gasto aqui ou em outro lugar?</em>
+Ela vem no fim da aula, porque é a que mais economiza trabalho errado.</p>
+
+<h2>4. Quem varre demais: o Seq Scan que ninguém vê</h2>
+
+<p>A primeira caixa monta o cenário que a Ana precisa enxergar: uma tabela de 20 mil linhas, do tamanho
+que já começa a doer. Ela roda um <code>explain</code> simples e o plano mostra o custo — mas não mostra
+o tamanho do desperdício. Só o <code>explain analyze</code> executa de verdade e conta quantas linhas
+foram lidas e jogadas fora.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:Rows Removed by Filter;;texto:19996">
+  <p class="try-task">A tabela tem 20.000 linhas e a consulta devolve 4. Troque o
+  <code>explain</code> simples por <code>explain (analyze, buffers off, timing off, summary off)</code> e
+  veja quantas linhas o filtro descartou.</p>
+<pre class="sql">create table chamadas (
+  id serial primary key,
+  cliente_id int not null
+);
+
+insert into chamadas (cliente_id)
+select n % 5000
+from generate_series(1, 20000) n;
+
+explain
+select * from chamadas
+where cliente_id = 42;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 20000
+QUERY PLAN
+----------------------------------------------------------
+Seq Scan on chamadas  (cost=0.00..340.43 rows=101 width=8)
+  Filter: (cliente_id = 42)
+(2 rows)
+</pre>
+<pre class="solucao">create table chamadas (
+  id serial primary key,
+  cliente_id int not null
+);
+
+insert into chamadas (cliente_id)
+select n % 5000
+from generate_series(1, 20000) n;
+
+explain (analyze,
+         buffers off,
+         timing off,
+         summary off)
+select * from chamadas
+where cliente_id = 42;</pre>
+</div>
+
+<p>O número que aparece é <code>Rows Removed by Filter: 19996</code>: o banco leu 20 mil linhas para
+devolver quatro. Só o plano com <code>analyze</code> mostra isso, porque só ele executa a consulta. O
+plano sem <code>analyze</code> é uma promessa; com <code>analyze</code>, é a nota fiscal do que
+aconteceu.</p>
+
+<p>Repare também nas opções que a caixa usa: <code>buffers off</code>, <code>timing off</code> e
+<code>summary off</code>. Elas desligam justamente as partes que mudam de uma execução para outra — o
+tempo, os contadores de página e o rodapé. O que sobra é o desenho do plano e as contagens de linha, que
+são estáveis. Comparar planos assim é honesto; comparar milissegundos no painel deste guia não seria,
+porque o motor roda dentro do navegador.</p>
+
+<h2>5. Comparar planos: o custo é a bússola</h2>
+
+<p>Com o suspeito na mão, a pergunta seguinte é: existe um jeito mais barato? A resposta vem de comparar
+o plano antes e depois de uma mudança. E o número para comparar não é o tempo — é o <strong>custo
+estimado</strong>, aquele <code>cost=0.00..339.00</code> no começo da linha. O custo é uma unidade
+interna, sem relação com segundos: serve para comparar planos entre si, não para prometer duração.</p>
+
+<p>A caixa do índice faz a comparação que interessa. Primeiro o plano varre a tabela inteira, custo 339.
+Depois de criar o índice na coluna do filtro, o mesmo <code>explain</code> passa a mostrar um
+<code>Bitmap Heap Scan</code> pelo índice, custo 17.82 — vinte vezes menor. A consulta não mudou uma
+letra; o que mudou foi o caminho.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:Bitmap Heap Scan;;existe:indice:chamadas_cliente_idx">
+  <p class="try-task">Crie um índice na coluna <code>cliente_id</code> — antes do <code>explain</code> —
+  e veja o plano trocar de <code>Seq Scan</code> para <code>Bitmap Heap Scan</code>. O índice tem de se
+  chamar <code>chamadas_cliente_idx</code>.</p>
+<pre class="sql">create table chamadas (
+  id serial primary key,
+  cliente_id int not null
+);
+
+insert into chamadas (cliente_id)
+select n % 5000
+from generate_series(1, 20000) n;
+
+analyze chamadas;
+
+explain
+select * from chamadas
+where cliente_id = 42;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 20000
+ANALYZE
+QUERY PLAN
+--------------------------------------------------------
+Seq Scan on chamadas  (cost=0.00..339.00 rows=4 width=8)
+  Filter: (cliente_id = 42)
+(2 rows)
+</pre>
+<pre class="solucao">create table chamadas (
+  id serial primary key,
+  cliente_id int not null
+);
+
+insert into chamadas (cliente_id)
+select n % 5000
+from generate_series(1, 20000) n;
+
+analyze chamadas;
+
+create index chamadas_cliente_idx
+on chamadas (cliente_id);
+
+explain
+select * from chamadas
+where cliente_id = 42;</pre>
+</div>
+
+<p>Dois detalhes que confundem na primeira vez. O primeiro: o nó que aparece é um
+<code>Bitmap Heap Scan</code>, não um <code>Index Scan</code>. São parentes: o índice primeiro monta um
+mapa das páginas que interessam (o <code>Bitmap Index Scan</code>) e depois lê só essas páginas. Para
+poucas linhas espalhadas pela tabela, esse caminho é mais barato que ir ao índice linha por linha. O
+segundo: numa tabela pequena o índice não muda nada — vieram 4 linhas, o banco prefere ler as 4. É o
+assunto da aula <a href="quando-o-indice-nao-usa.html">quando o índice não é usado</a>, e é a razão de
+eu ter feito a tabela com 20 mil linhas aqui.</p>
+
+<h2>6. O ANALYZE e a estimativa que engana</h2>
+
+<p>Existe uma lentidão que nenhum índice conserta: a do plano escolhido com informação errada. O
+planejador não conta as linhas da tabela a cada consulta — ele consulta as estatísticas coletadas pelo
+<code>analyze</code>. Se ninguém rodou o <code>analyze</code> depois de uma carga grande, ele chuta pelo
+padrão: uma igualdade devolve, na cabeça dele, meio por cento das linhas. Numa tabela de 20 mil linhas,
+isso dá 100. O número real era 4.</p>
+
+<p>Os dois planos abaixo são do mesmo comando, na mesma tabela; a única diferença é que entre eles rodou
+um <code>analyze</code>. Repare no <code>rows=</code>: 101 antes, 4 depois. O custo quase não muda porque
+a operação é a mesma — mas a estimativa errada é o que faz o planejador escolher o caminho errado em
+consultas maiores, com junções.</p>
+
+<pre class="term">                       QUERY PLAN
+----------------------------------------------------------
+Seq Scan on chamadas  (cost=0.00..340.43 rows=101 width=8)
+  Filter: (cliente_id = 42)
+(2 rows)
+
+loja=# analyze chamadas;
+ANALYZE
+loja=# explain select * from chamadas where cliente_id = 42;
+                      QUERY PLAN
+--------------------------------------------------------
+Seq Scan on chamadas  (cost=0.00..339.00 rows=4 width=8)
+  Filter: (cliente_id = 42)
+(2 rows)</pre>
+
+<p>A lição prática: quando o plano diz <code>rows=101</code> e o <code>explain analyze</code> diz
+<code>actual rows=4</code>, o plano está trabalhando com ficção. Estatística velha é uma das causas mais
+comuns de plano ruim, e a mais barata de consertar. A caixa abaixo prova isso no seu navegador.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:rows=4 width=8">
+  <p class="try-task">Insira as 20 mil linhas e rode o <code>explain</code> antes de qualquer estatística:
+  ele vai chutar <code>rows=101</code>. Acrescente <code>analyze chamadas;</code> antes do
+  <code>explain</code> e a estimativa passa a bater com a realidade.</p>
+<pre class="sql">create table chamadas (
+  id serial primary key,
+  cliente_id int not null
+);
+
+insert into chamadas (cliente_id)
+select n % 5000
+from generate_series(1, 20000) n;
+
+explain
+select * from chamadas
+where cliente_id = 42;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 20000
+QUERY PLAN
+----------------------------------------------------------
+Seq Scan on chamadas  (cost=0.00..340.43 rows=101 width=8)
+  Filter: (cliente_id = 42)
+(2 rows)
+</pre>
+<pre class="solucao">create table chamadas (
+  id serial primary key,
+  cliente_id int not null
+);
+
+insert into chamadas (cliente_id)
+select n % 5000
+from generate_series(1, 20000) n;
+
+analyze chamadas;
+
+explain
+select * from chamadas
+where cliente_id = 42;</pre>
+</div>
+
+<p>Uma nota sobre o dia a dia: em um servidor normal, o <code>autovacuum</code> roda o
+<code>analyze</code> sozinho, e você quase nunca precisa chamar. Ele atrasa em dois casos — carga muito
+grande de uma vez, ou tabela que muda o tempo todo — e é aí que o plano começa a errar. Rodar
+<code>analyze</code> na mão depois de uma importação é hábito de gente cuidadosa, não sinal de
+problema.</p>
+
+<h2>7. O que não é o banco</h2>
+
+<p>Antes de mexer em índice, vale descartar os quatro suspeitos que não são o banco. O primeiro é o
+<strong>lock</strong>: uma sessão segurando uma linha que outra precisa. O segundo é a
+<strong>conexão</strong>: o site abre conexão nova a cada clique e a fila do servidor não dá conta. O
+terceiro é a <strong>consulta repetida</strong>: o mesmo <code>select</code> rodando 300 vezes na mesma
+página porque ninguém guardou o resultado. O quarto é o <strong>volume</strong>: a consulta está ótima, o
+que cresceu foi a quantidade de dados devolvidos.</p>
+
+<p>O retrato do momento está em <code>pg_stat_activity</code>. As colunas que interessam são
+<code>state</code> (o que a sessão está fazendo: <code>active</code> rodando, <code>idle</code>
+esperando) e <code>wait_event_type</code> (por que ela está parada, quando está). Numa sessão sozinha,
+o resultado é sempre modesto: uma linha, ativa, sem espera.</p>
+
+<pre class="term">loja=# select pid, state, wait_event_type,
+loja-#        now() - query_start as tempo,
+loja-#        left(query, 40) as comeco
+loja-# from pg_stat_activity
+loja-# where state = 'active';
+ pid  | state  | wait_event_type |    tempo     | comeco
+------+--------+-----------------+--------------+--------------------------
+ 3141 | active | Lock            | 00:00:42.31  | select * from itens_pedido
+ 3142 | active |                 | 00:00:00.02  | select pid, state, wait_ev
+(2 rows)</pre>
+
+<p>Esse <code>Lock</code> é a assinatura do primeiro suspeito: uma consulta esperando outra terminar. No
+servidor real, o próximo passo é <code>pg_blocking_pids(3141)</code>, que devolve o pid do dono do lock —
+e a conversa deixa de ser sobre índice e passa a ser sobre uma transação aberta esquecida em algum
+lugar.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde olhar quando a lentidão não é do plano</caption>
+<thead><tr><th>Suspeito</th><th>Onde olhar</th><th>Sinal</th></tr></thead>
+<tbody>
+<tr><td>lock</td><td><code>pg_stat_activity</code>, coluna <code>wait_event_type</code></td><td><code>Lock</code> parado há segundos</td></tr>
+<tr><td>conexão</td><td>o log do servidor e a configuração <code>max_connections</code></td><td><code>too many clients</code></td></tr>
+<tr><td>consulta repetida</td><td>o código da aplicação, não o banco</td><td>a mesma consulta 300 vezes por página</td></tr>
+<tr><td>volume</td><td>o <code>rows=</code> do plano contra o que a tela mostra</td><td>o plano está bom, o resultado é enorme</td></tr>
+<tr><td>rede</td><td>o tempo da aplicação e o tempo do banco, lado a lado</td><td>o banco responde em 2 ms e a tela leva 2 s</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A consulta que ficou lenta depois da Black Friday</p>
+<p>A tabela de itens quadruplicou de tamanho em uma semana e a consulta da vitrine, que antes lia 500
+linhas, passou a ler 8 mil para devolver 12. O plano mudou sozinho: com a tabela pequena, varredura
+completa era barata; com a tabela grande, virou o gargalo. A consulta não regrediu — o mundo em volta
+cresceu. O conserto foi índice na coluna do filtro e <code>analyze</code> logo depois da carga.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice que existia e não servia para nada</p>
+<p>Ela criou três índices na mesma tabela, por precaução, e o site continuou lento. Consultando
+<code>pg_stat_user_indexes</code>, dois deles tinham <code>idx_scan = 0</code> depois de uma semana: só
+ocupavam espaço e atrasavam cada <code>insert</code>. O terceiro era usado 900 vezes por dia, mas em uma
+coluna que não era a do filtro. Índice não é amuleto: é caminho, e caminho só ajuda se a consulta passa
+por ali.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A lentidão que era do wifi</p>
+<p>Depois de otimizar duas consultas e não ver diferença, ela mediu o tempo do banco e o tempo da tela:
+o banco respondia em 3 milissegundos e a página levava 4 segundos. O problema era a imagem de 6 MB que
+ninguém tinha comprimido, mais o javascript de terceiros. O banco era o único suspeito que ela sabia
+interrogar — e era inocente. Medir os dois lados antes de otimizar é o que separa diagnóstico de
+palpite.</p>
+</div>
+
+<h2>9. A tabela de referência da caçada</h2>
+
+<p>Uma tabela para deixar aberta enquanto investiga. Cada linha é uma pergunta e a consulta que a
+responde. Elas funcionam no painel deste guia e em qualquer PostgreSQL.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As perguntas da caçada e onde respondê-las</caption>
+<thead><tr><th>Pergunta</th><th>Consulta</th><th>O que procura</th></tr></thead>
+<tbody>
+<tr><td>quem está rodando agora?</td><td><code>select pid, state, query from pg_stat_activity;</code></td><td>sessão ativa, espera, consulta</td></tr>
+<tr><td>quem varre demais?</td><td><code>select relname, seq_scan, idx_scan from pg_stat_user_tables order by seq_scan desc;</code></td><td>tabela grande com muita varredura</td></tr>
+<tr><td>quem usa o índice?</td><td><code>select indexrelname, idx_scan from pg_stat_user_indexes;</code></td><td>índice com zero usos</td></tr>
+<tr><td>quem está esperando lock?</td><td><code>select pid, pg_blocking_pids(pid) from pg_stat_activity;</code></td><td>fila de bloqueio</td></tr>
+<tr><td>quanto custa o plano?</td><td><code>explain select …;</code></td><td>o <code>cost=</code> para comparar</td></tr>
+<tr><td>onde o plano desperdiça?</td><td><code>explain (analyze, …) select …;</code></td><td><code>Rows Removed by Filter</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select relname, seq_scan
+from pg_stat_user_tables
+where seq_scan &gt; <input data-answer="100">
+order by seq_scan desc;</div>
+<p class="ex-dica">Dica: você quer só as tabelas varridas inteiras muitas vezes. Um número na casa das
+centenas deixa de fora a tabela pequena que todo mundo lê — e que não é problema.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>seq_scan</code> conta?</p>
+<label><input type="radio" name="q1"> quantas linhas a tabela tem agora</label>
+<label><input type="radio" name="q1"> quantas vezes a tabela foi lida inteira</label>
+<label><input type="radio" name="q1"> quantas vezes um índice foi usado</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Qual número serve para comparar dois planos?</p>
+<label><input type="radio" name="q2"> o <code>Execution Time</code> do rodapé</label>
+<label><input type="radio" name="q2"> a quantidade de linhas devolvidas na tela</label>
+<label><input type="radio" name="q2"> o <code>cost=</code> estimado de cada nó</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O plano diz <code>rows=101</code> e o
+<code>analyze</code> mostra <code>actual rows=4</code>. O que fazer?</p>
+<label><input type="radio" name="q3"> rodar <code>analyze</code>: a estatística está velha</label>
+<label><input type="radio" name="q3"> criar outro índice na mesma coluna</label>
+<label><input type="radio" name="q3"> reiniciar o servidor para zerar o plano</label>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>A caçada tem um roteiro e ele não muda: olhar o caderno (<code>pg_stat_user_tables</code>,
+<code>pg_stat_activity</code>), escolher os suspeitos pelo volume de trabalho, comparar o plano antes e
+depois da mudança pelo custo, conferir se a estimativa bate com a realidade e, por fim, descartar as
+causas que não são do banco. Em cada etapa, medir antes de mexer.</p>
+
+<p>O erro mais caro do iniciante é o contrário: mexer antes de medir. Criar índice por precaução, subir
+memória por precaução, reescrever a consulta por precaução — e depois não saber qual das três mudanças
+ajudou, nem se alguma ajudou. Um índice a mais custa espaço e escrita; uma estatística atualizada custa
+um comando.</p>
+
+<h2>Resumo</h2>
+
+<p>Consultas lentas se caçam com três perguntas: quem varre demais, quem demora, quem espera. O banco
+guarda a resposta em <code>pg_stat_user_tables</code> (varreduras completas contra leituras por índice),
+<code>pg_stat_user_indexes</code> (índice sem uso) e <code>pg_stat_activity</code> (o que roda agora e
+quem espera lock). O número para comparar planos é o <code>cost=</code>, não o tempo; o
+<code>explain analyze</code> mostra o desperdício real em <code>Rows Removed by Filter</code>; e o
+<code>analyze</code> conserta a estimativa que fazia o plano chutar 101 linhas onde havia 4. Quando nada
+disso mudar, o culpado costuma estar fora do banco: lock esquecido, conexão demais, consulta repetida,
+volume ou rede.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

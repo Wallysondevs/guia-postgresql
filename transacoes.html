@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transações | Guia PostgreSQL</title>
+<meta name="description" content="O que é uma transação no PostgreSQL: begin, commit e rollback explicados com a transferência entre contas, a atomicidade, a transação condenada por um erro e o prompt do psql.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Transações</span></h1>
+<p class="intro">A Ana pagou o fornecedor de farinha pelo sistema da padaria e o dinheiro desapareceu. Não
+foi para o fornecedor: saiu da conta da padaria e não chegou a lugar nenhum. O programa fazia duas
+operações em seguida — tirar de uma conta, pôr na outra — e a segunda morreu no meio do caminho com um
+erro de coluna inexistente. O banco fez exatamente o que foi mandado: aplicou a primeira e recusou a
+segunda. O problema não é do banco, é do pedido: faltou dizer que as duas operações eram
+<em>uma só</em>. Nesta aula a Ana aprende a dizer isso, com três palavras — <code>begin</code>,
+<code>commit</code> e <code>rollback</code> — e vê o dinheiro voltar ao lugar.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma transação e por que ela existe.</li>
+  <li>Que todo comando solto já é uma transação de uma linha só.</li>
+  <li>Como abrir com <code>begin</code> e assinar com <code>commit</code>.</li>
+  <li>Como desfazer tudo com <code>rollback</code>.</li>
+  <li>Por que, dentro da transação, você vê o que ainda não é de ninguém.</li>
+  <li>O que é uma transação condenada e por que o banco recusa continuar.</li>
+  <li>Como ler os sinais <code>*</code> e <code>!</code> no prompt do <code>psql</code>.</li>
+  <li>O que acontece quando a sessão fecha no meio de uma transação.</li>
+  <li>O que conferir antes de confiar num programa que mexe em dinheiro.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a transferência que sumiu</h2>
+
+<p>Transferir dinheiro entre duas contas é a coisa mais simples do mundo para uma pessoa e a mais
+traiçoeira para um programa. Para a pessoa, é um gesto: sai daqui, entra ali. Para o banco, são duas
+ordens separadas: <code>update</code> numa linha, <code>update</code> em outra. Se as duas ordens
+acontecem, tudo bem. Se a primeira acontece e a segunda não, o dinheiro fica no meio do caminho — e
+ninguém percebe até o cliente reclamar.</p>
+
+<p>Foi o que aconteceu com a Ana. O sistema dela mandou tirar 100 reais da conta da padaria e pôr na
+conta do fornecedor. A primeira ordem passou. A segunda tinha um nome de coluna digitado errado e o
+banco a recusou, como devia. Resultado: a padaria ficou com 100 reais a menos, o fornecedor com os
+mesmos 50 de antes, e ninguém entendeu nada. O banco não errou; ele obedeceu com precisão cada pedido
+isolado.</p>
+
+<p>O que faltou foi uma palavra que amarrasse os dois pedidos. Essa palavra existe, e a ideia por trás
+dela tem nome: <strong>atomicidade</strong> — do grego <em>átomo</em>, “que não se divide”. Ou as duas
+operações acontecem inteiras, ou nenhuma acontece. Não existe meio caminho. É esse o assunto desta
+aula, e é também a razão pela qual bancos de dados existem há mais tempo do que planilhas.</p>
+
+<h2>2. O que é uma transação</h2>
+
+<p>Uma transação é um <strong>grupo de comandos que vale como um comando só</strong>. Você abre o grupo,
+faz o que precisa, e no fim decide: confirmar (publicar tudo) ou desfazer (jogar tudo fora). Enquanto o
+grupo está aberto, ninguém mais vê o que você fez; o banco guarda as mudanças num lugar só seu. No
+instante em que você confirma, o conjunto inteiro aparece para todo mundo de uma vez.</p>
+
+<p>A analogia da padaria: o pedido do cliente vai para a cozinha numa comanda só. Se a comanda tem o
+pão e o café, a cozinha não entrega o pão e depois descobre que o café acabou — ela olha a comanda
+inteira antes. Se falta um item, a comanda volta para o balcão e nada é preparado. O que não pode
+acontecer é o pão sair para a mesa e o café não, com o cliente pagando os dois.</p>
+
+<p>O detalhe que quase todo mundo ignora no começo: <strong>você já usa transações sem saber</strong>.
+Cada comando solto — um <code>update</code>, um <code>insert</code>, um <code>delete</code> — roda
+dentro de uma transação implícita de uma linha só: o banco abre, executa e confirma sozinho. É por isso
+que a primeira metade da transferência da Ana ficou gravada: para o banco, ela era um pedido completo,
+terminado e confirmado antes de o segundo pedido chegar.</p>
+
+<p>Entender isso resolve metade das dúvidas de quem está começando. “Por que o banco aceitou uma parte
+e recusou a outra?” Porque eram dois pedidos. “Por que preciso de <code>begin</code>?” Porque, sem ele,
+você nunca disse que os dois formavam um pedido só. O comando explícito não muda o banco; muda o
+tamanho do prato.</p>
+
+<h2>3. begin, commit e rollback</h2>
+
+<p>Três palavras resolvem a aula inteira. <code>begin</code> abre o grupo. <code>commit</code> confirma
+e publica. <code>rollback</code> desfaz e volta atrás. Depois de qualquer um dos dois últimos, a sessão
+volta ao normal e o próximo comando começa um grupo novo, sozinho.</p>
+
+<dl class="anatomy">
+<dt>begin</dt>
+<dd>Abre a transação. A partir daqui, nada é definitivo — o banco só anota as mudanças no seu rascunho.
+O comando equivalente é <code>start transaction</code>.</dd>
+<dt>commit</dt>
+<dd>Confirma tudo o que foi feito desde o <code>begin</code> e publica de uma vez. Se algo deu errado
+antes, o <code>commit</code> não conserta: ele se transforma em <code>rollback</code>.</dd>
+<dt>rollback</dt>
+<dd>Descarta o rascunho inteiro. É o botão de desfazer do banco, e ele funciona mesmo em transações
+grandes, com muitos comandos.</dd>
+<dt>a sessão</dt>
+<dd>A transação pertence à conexão, não ao banco. Duas pessoas conectadas têm duas transações
+independentes; se a conexão cai, o banco desfaz o que estava aberto.</dd>
+<dt>transação implícita</dt>
+<dd>O <code>begin</code> e o <code>commit</code> automáticos em volta de cada comando solto. É o modo
+normal do <code>psql</code> e da maioria dos programas.</dd>
+</dl>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que fica gravado em cada situação</caption>
+<thead><tr><th>Como os comandos rodaram</th><th>Deu erro no segundo?</th><th>O que fica no banco</th></tr></thead>
+<tbody>
+<tr><td>sem <code>begin</code>: um comando por vez</td><td>sim</td><td>o primeiro, para sempre; o segundo,
+nada</td></tr>
+<tr><td><code>begin</code> … <code>commit</code></td><td>não</td><td>os dois, publicados juntos</td></tr>
+<tr><td><code>begin</code> … <code>commit</code></td><td>sim</td><td>nenhum: o <code>commit</code> vira
+<code>rollback</code></td></tr>
+<tr><td><code>begin</code> … <code>rollback</code></td><td>tanto faz</td><td>nenhum: o rascunho é
+descartado</td></tr>
+<tr><td><code>begin</code> e a conexão cai</td><td>tanto faz</td><td>nenhum: o banco desfaz sozinho</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare na terceira linha, porque é a que mais surpreende: um <code>commit</code> depois de um erro
+<em>não</em> confirma nada. O PostgreSQL responde <code>ROLLBACK</code> e o rascunho inteiro vai embora.
+A lógica é a da atomicidade: no momento em que um comando falhou, ninguém sabe se o conjunto ainda faz
+sentido — então o conjunto não vale mais.</p>
+
+<h2>4. A transferência feita do jeito certo</h2>
+
+<p>Voltemos ao dinheiro da Ana. As duas contas ficam numa tabela com nome e saldo. A transferência são
+dois <code>update</code>: um tira 100 de quem paga, o outro põe 100 em quem recebe. A caixa abaixo começa
+com os dois soltos, como o sistema dela fazia, e o erro no segundo. A missão é envolver o par numa
+transação.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="erro:column &quot;nao_existe&quot; does not exist;;valor:select saldo::text from contas where id = 1=100.00;;valor:select saldo::text from contas where id = 2=50.00;;texto:ROLLBACK">
+  <p class="try-task">A primeira ordem passou e a segunda morreu: a padaria ficou com
+  <code>0.00</code> e o fornecedor com <code>50.00</code>. Abra uma transação antes do primeiro
+  <code>update</code> e feche com <code>commit</code> depois do segundo: os saldos têm de voltar a
+  <code>100.00</code> e <code>50.00</code>.</p>
+<pre class="sql">create table contas (
+  id int primary key,
+  nome text not null,
+  saldo numeric(10,2)
+    not null check (saldo &gt;= 0)
+);
+
+insert into contas values
+  (1, 'Padaria', 100.00),
+  (2, 'Fornecedor', 50.00);
+
+update contas
+set saldo = saldo - 100
+where id = 1;
+
+update contas
+set saldo = saldo + 100
+where id = 2
+  and nao_existe = 1;
+
+select * from contas
+order by id;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+UPDATE 1
+ERROR:  column "nao_existe" does not exist
+LINE 4:   and nao_existe = 1
+              ^
+id | nome       | saldo
+---+------------+------
+ 1 | Padaria    |  0.00
+ 2 | Fornecedor | 50.00
+(2 rows)
+</pre>
+<pre class="solucao">create table contas (
+  id int primary key,
+  nome text not null,
+  saldo numeric(10,2)
+    not null check (saldo &gt;= 0)
+);
+
+insert into contas values
+  (1, 'Padaria', 100.00),
+  (2, 'Fornecedor', 50.00);
+
+begin;
+
+update contas
+set saldo = saldo - 100
+where id = 1;
+
+update contas
+set saldo = saldo + 100
+where id = 2
+  and nao_existe = 1;
+
+commit;
+
+select * from contas
+order by id;</pre>
+</div>
+
+<p>A saída conta a história em cinco linhas. O <code>begin</code> abre o rascunho. O primeiro
+<code>update</code> tira os 100 — mas só no rascunho. O segundo comando falha com
+<code>column "nao_existe" does not exist</code>, porque o <em>where</em> cita uma coluna que não existe.
+O <code>commit</code> chega e o banco responde <code>ROLLBACK</code>: a transação já estava condenada, e
+o que estava no rascunho foi descartado. No fim, o <code>select</code> mostra os saldos originais,
+<code>100.00</code> e <code>50.00</code>.</p>
+
+<p>Compare com o começo: sem a transação, a mesma sequência deixava <code>0.00</code> e
+<code>50.00</code> — o dinheiro desaparecia. Com ela, o erro não apaga o problema de digitação, mas
+impede o estrago. É essa a promessa da atomicidade: <strong>um erro no meio não deixa meio
+feito</strong>.</p>
+
+<p>Falta combinar uma coisa com quem programa. A transação não impede o erro; ela impede o resíduo. Quem
+escreve o programa precisa saber que a operação falhou — e o jeito de saber é justamente a mensagem de
+erro, que o programa deve tratar em vez de ignorar. Um <code>try/catch</code> que engole o erro e segue
+em frente é pior do que não ter transação, porque cria a ilusão de que algo foi salvo.</p>
+
+<h2>5. Ver o que ainda não é de ninguém</h2>
+
+<p>Enquanto a transação está aberta, você vê as próprias mudanças. Isso é essencial: o programa precisa
+conferir o que fez antes de confirmar. O <code>select</code> dentro da transação mostra o preço novo; o
+<code>rollback</code> mostra que ele nunca existiu.</p>
+
+<div class="trypg" data-goal="valor:select preco::text from produtos where id = 1=0.90;;texto:ROLLBACK">
+  <p class="try-task">A caixa baixa o preço do pão francês para <code>1.00</code> e mostra o resultado —
+  sem transação, e por isso a mudança fica. Abra a transação antes do <code>update</code> e desfaça com
+  <code>rollback</code> no fim: o preço tem de voltar a <code>0.90</code>.</p>
+<pre class="sql">update produtos
+set preco = 1.00
+where id = 1;
+
+select id, nome, preco
+from produtos
+where id = 1;</pre>
+<pre class="out">
+UPDATE 1
+id | nome        | preco
+---+-------------+------
+ 1 | Pão francês |  1.00
+(1 row)
+</pre>
+<pre class="solucao">begin;
+
+update produtos
+set preco = 1.00
+where id = 1;
+
+select id, nome, preco
+from produtos
+where id = 1;
+
+rollback;
+
+select id, nome, preco
+from produtos
+where id = 1;</pre>
+</div>
+
+<p>Depois de rodar, o painel mostra duas tabelas iguais em formato e diferentes em conteúdo: a primeira,
+dentro da transação, com <code>1.00</code>; a segunda, depois do <code>rollback</code>, com
+<code>0.90</code>. Entre as duas aparece a palavra <code>ROLLBACK</code>, que é o banco dizendo “descartei
+o rascunho”.</p>
+
+<p>Esse é o gesto que salva quem está aprendendo: antes de confirmar algo grande — um
+<a href="update.html">update</a> sem <code>where</code>, um <code>delete</code> de uma tabela inteira —, envolva o
+comando em <code>begin</code>, rode, <code>select</code> para conferir e só então decida entre
+<code>commit</code> e <code>rollback</code>. A transação é o cinto de segurança do banco, e ela é de graça:
+não ocupa espaço extra nem deixa o banco mais lento por existir.</p>
+
+<h2>6. Quando o erro contamina a transação</h2>
+
+<p>Tem um comportamento do PostgreSQL que assusta na primeira vez e é, na verdade, um aviso de
+segurança. Depois de um erro dentro de uma transação aberta, <strong>todo comando seguinte é recusado</strong>
+até você desfazer. O banco não tenta adivinhar o que ainda faz sentido: ele para a fila inteira.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from produtos=4;;erro:current transaction is aborted">
+  <p class="try-task">O primeiro <code>insert</code> tem preço zero e viola a regra da tabela; o segundo
+  está correto. Sem transação, o segundo entra e a tabela fica com cinco produtos. Abra a transação,
+  deixe o erro acontecer e desfaça com <code>rollback</code>: os quatro produtos originais voltam a ser
+  todos.</p>
+<pre class="sql">insert into produtos
+  (nome, categoria, preco)
+values ('Pão de queijo',
+        'padaria', 0);
+
+insert into produtos
+  (nome, categoria, preco)
+values ('Broa de milho',
+        'padaria', 5.00);
+
+select count(*) from produtos;</pre>
+<pre class="out">
+ERROR:  new row for relation "produtos" violates check constraint "produtos_preco_check"
+DETAIL:  Failing row contains (5, Pão de queijo, padaria, 0.00, 0).
+INSERT 0 1
+count
+-----
+    5
+(1 row)
+</pre>
+<pre class="solucao">begin;
+
+insert into produtos
+  (nome, categoria, preco)
+values ('Pão de queijo',
+        'padaria', 0);
+
+insert into produtos
+  (nome, categoria, preco)
+values ('Broa de milho',
+        'padaria', 5.00);
+
+select count(*) from produtos;
+
+rollback;
+
+select count(*) from produtos;</pre>
+</div>
+
+<p>A saída tem três erros e você deve ler os três. O primeiro é o problema de verdade:
+<code>new row for relation "produtos" violates check constraint "produtos_preco_check"</code>, com o
+<code>DETAIL</code> mostrando a linha recusada. O segundo e o terceiro são consequência:
+<code>current transaction is aborted, commands ignored until end of transaction block</code> — “a
+transação está abortada, os comandos são ignorados até o fim do bloco”. O <code>insert</code> correto e o
+<code>select</code> que vinha depois caíram os dois nessa parede.</p>
+
+<p>Por que o banco faz isso? Porque, depois de um erro, ele não sabe se o estado intermediário ainda
+respeita as regras. Continuar seria aceitar comandos sobre um rascunho que talvez esteja inconsistente.
+A saída é sempre a mesma: <code>rollback</code> e começar de novo, ou marcar um ponto de retorno antes do
+comando arriscado — o <code>savepoint</code>, que tem aula própria e é o jeito de desfazer só um pedaço.</p>
+
+<p>Na prática, isso explica um erro que aparece em log de aplicação e parece aleatório: um programa que
+trata exceção e continua usando a mesma conexão passa a receber
+<code>current transaction is aborted</code> em toda query seguinte. O conserto é do programa: desfazer a
+transação antes de tentar de novo. Não é o banco sendo ranzinza; é ele se recusando a seguir com um
+rascunho que ninguém sabe se está inteiro.</p>
+
+<h2>7. O prompt do psql conta a história</h2>
+
+<p>O <code>psql</code> avisa o tempo todo em que estado você está, e o aviso é um caractere —
+lembra do <a href="primeiro-psql.html">primeiro psql</a>, com o prompt <code>loja=#</code>? Quando não
+há transação aberta, o prompt é <code>loja=#</code>. Quando há, aparece um asterisco:
+<code>loja=*#</code>. E quando a transação foi condenada por um erro, o asterisco vira exclamação:
+<code>loja=!#</code>. É a transcrição de uma sessão real, com o <code>\d</code> substituído por consultas
+para você ver o mesmo comportamento nas caixas:</p>
+
+<pre class="term">ana@notebook:~$ psql -d loja
+psql (19.0)
+Type "help" for help.
+
+loja=# begin;
+BEGIN
+loja=*# update produtos set preco = 1.00 where id = 1;
+UPDATE 1
+loja=*# update produtos set preco = 0 where id = 1;
+ERROR:  new row for relation "produtos" violates check constraint "produtos_preco_check"
+DETAIL:  Failing row contains (1, Pão francês, padaria, 0.00, 200).
+loja=!# select 1;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+loja=!# rollback;
+ROLLBACK
+loja=#</pre>
+
+<p>Leia o prompt de cada linha e você sabe exatamente o que aconteceu sem olhar a saída. <code>=#</code>
+é sessão limpa. <code>=*#</code> é transação aberta e saudável. <code>=!#</code> é transação condenada,
+onde nada mais passa. O <code>\d</code> não mostra isso; nenhum comando mostra. É no canto da tela, no
+lugar onde você digita, que está a informação mais útil da sessão inteira.</p>
+
+<p>Agora o outro lado, o do <code>commit</code> que publica. Uma segunda conexão não vê o que a primeira
+ainda não confirmou — e passa a ver no instante em que ela confirma. Também é transcrição de duas
+sessões reais abertas ao mesmo tempo:</p>
+
+<pre class="term">-- sessão 1
+loja=# begin;
+BEGIN
+loja=*# update produtos set preco = 1.00 where id = 1;
+UPDATE 1
+
+-- sessão 2
+loja=# select preco from produtos where id = 1;
+ preco
+-------
+  0.90
+(1 row)
+
+-- sessão 1
+loja=*# commit;
+COMMIT
+
+-- sessão 2
+loja=# select preco from produtos where id = 1;
+ preco
+-------
+  1.00
+(1 row)</pre>
+
+<p>Essa invisibilidade temporária tem nome — <strong>isolamento</strong> — e tem níveis, cada um com
+regras diferentes sobre o que uma sessão pode ver do trabalho da outra. O padrão do PostgreSQL,
+<code>read committed</code>, é o que você acabou de ver: cada comando enxerga só o que já foi
+confirmado antes dele. Os outros níveis, e o preço de cada um, ficam para as próximas aulas deste
+bloco.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O programa que perde dinheiro de vez em quando</p>
+<p>É o caso da Ana: dois <code>update</code> sem transação. Na maioria das vezes funciona, porque quase
+nunca há erro — e é isso que torna o defeito tão caro. Ele aparece uma vez por semana, sempre no dia
+movimentado, e o suporte não consegue reproduzir. O conserto é envolver o par em
+<code>begin</code>/<code>commit</code> e tratar a exceção. Uma vez dentro da transação, qualquer falha
+devolve as duas contas ao estado anterior.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A importação de planilha que entrou pela metade</p>
+<p>A Ana importou 4.000 linhas de um arquivo e, na linha 3.812, apareceu um preço com vírgula. Sem
+transação, 3.811 linhas entraram e o resto não. O conserto não é “rodar de novo”: é apagar o que entrou e
+refazer dentro de uma transação só, para que a importação seja tudo ou nada. Em carga grande, o
+<code>begin</code> no começo e o <code>commit</code> no fim também deixam o banco mais rápido, porque ele
+grava uma vez só no fim em vez de esperar o disco a cada linha.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A transação que ficou aberta e travou a padaria</p>
+<p>Alguém abriu uma transação, deu <code>update</code> numa linha e foi almoçar. A linha ficou travada
+para os outros até a sessão terminar — e o sistema do balcão, que mexia no mesmo produto, ficou
+esperando. Transação não é gratuita: enquanto está aberta, ela segura as linhas que tocou. A regra prática
+é abrir, fazer e fechar no mesmo fôlego; transação longa é uma das poucas formas de deixar o banco
+lento sem consulta pesada nenhuma.</p>
+</div>
+
+<h2>9. Referência rápida e um exercício</h2>
+
+<p>As mensagens que você vai encontrar nesta semana, com a tradução e o que fazer. Guarde a tabela: no
+começo, o trabalho é quase todo leitura de recado do banco.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Mensagens de transação e o que fazer</caption>
+<thead><tr><th>O que aparece</th><th>O que quer dizer</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>current transaction is aborted</code></td><td>Um comando anterior falhou dentro desta
+transação</td><td><code>rollback</code> e refazer, ou <code>savepoint</code> antes do trecho
+arriscado</td></tr>
+<tr><td><code>ROLLBACK</code> depois de um <code>commit</code></td><td>A transação estava condenada; o
+<code>commit</code> não confirma nada</td><td>Ler o erro anterior e corrigir a causa</td></tr>
+<tr><td><code>there is already a transaction in progress</code></td><td>Você mandou <code>begin</code>
+duas vezes</td><td>Fechar a atual com <code>commit</code> ou <code>rollback</code></td></tr>
+<tr><td><code>WARNING: there is no transaction in progress</code></td><td>Você mandou
+<code>rollback</code> sem transação aberta</td><td>Nada quebrou: cada comando já tinha sido
+confirmado</td></tr>
+<tr><td><code>violates check constraint</code> dentro de <code>begin</code></td><td>O dado não passou na
+regra da tabela</td><td>Corrigir o valor e refazer a transação inteira</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício é a transferência da Ana, reduzida ao essencial: duas contas, dois <code>update</code> e
+as duas palavras que faltam para que o par valha como um pedido só.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a transferência atômica</p>
+<div class="ex-code"><input data-answer="begin">;
+
+update contas set saldo = saldo - 100 where id = 1;
+update contas set saldo = saldo + 100 where id = 2;
+
+<input data-answer="commit">;</div>
+<p class="ex-dica">Dica: a primeira palavra abre o grupo; a segunda confirma o grupo inteiro. Se você
+trocasse a segunda por <code>rollback</code>, a transferência seria desfeita — e é exatamente isso que o
+banco faz sozinho quando um dos dois <code>update</code> falha.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>Três perguntas para conferir se a ideia principal entrou: a transação não é sobre velocidade nem sobre
+sintaxe, é sobre o que fica gravado quando algo dá errado no meio.</p>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que acontece com a primeira metade de uma
+transferência se a segunda metade falhar em um comando sem transação?</p>
+<label><input type="radio" name="q1"> o banco desfaz a primeira sozinho</label>
+<label><input type="radio" name="q1"> as duas metades ficam pendentes até o próximo
+<code>commit</code></label>
+<label><input type="radio" name="q1"> a primeira fica gravada e a segunda não, porque cada comando é
+uma transação própria</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. O que o <code>commit</code> faz depois de um erro
+dentro da mesma transação?</p>
+<label><input type="radio" name="q2"> confirma só os comandos que deram certo</label>
+<label><input type="radio" name="q2"> vira <code>ROLLBACK</code>: a transação está condenada e nada é
+publicado</label>
+<label><input type="radio" name="q2"> repete o comando que falhou</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que o <code>rollback</code> faz com o que você
+mudou dentro da transação?</p>
+<label><input type="radio" name="q3"> descarta tudo o que foi feito desde o <code>begin</code></label>
+<label><input type="radio" name="q3"> publica as mudanças e fecha a transação</label>
+<label><input type="radio" name="q3"> apaga a tabela e recria do zero</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Transação é um grupo de comandos que vale como um comando só: ou tudo, ou nada. <code>begin</code>
+abre o grupo, <code>commit</code> publica, <code>rollback</code> descarta. Todo comando solto já roda numa
+transação implícita de uma linha, e é por isso que a primeira metade da transferência da Ana ficou
+gravada. Dentro do grupo você vê o que fez; os outros só veem depois do <code>commit</code> — o nome
+disso é isolamento. Um erro no meio condena a transação: o banco recusa os comandos seguintes com
+<code>current transaction is aborted</code>, e um <code>commit</code> nesse estado responde
+<code>ROLLBACK</code>. No <code>psql</code>, o prompt mostra onde você está: <code>=#</code> limpo,
+<code>=*#</code> com transação aberta, <code>=!#</code> condenada. E se a conexão cair no meio, o banco
+desfaz sozinho o que estava no rascunho.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

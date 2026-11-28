@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Constraints | Guia PostgreSQL</title>
+<meta name="description" content="O que é uma constraint: as seis regras que o PostgreSQL faz cumprir sozinho (not null, unique, primary key, foreign key, check e exclusion) e por que a regra no banco vale mais.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Constraints</span>: as regras que o banco faz cumprir</h1>
+<p class="intro">A Ana importou uma planilha para o banco da padaria e ficou satisfeita: tudo entrou. No
+dia seguinte, descobriu que dois clientes tinham o mesmo e-mail, um produto estava com preço negativo e
+havia um pedido apontando para um cliente que não existia mais. O banco não reclamou de nada — ele
+apenas gravou o que ela mandou. Nesta aula a Ana conhece as <em>constraints</em>, as regras que ficam
+dentro do banco e valem para todo mundo que escreve nele, e entende por que uma regra que mora no
+código da aplicação é uma promessa, enquanto a regra no banco é uma garantia.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma constraint e o que acontece quando ela é violada.</li>
+  <li>As seis que resolvem quase tudo: <code>not null</code>, <code>unique</code>, <code>primary key</code>, <code>foreign key</code>, <code>check</code> e <code>exclude</code>.</li>
+  <li>Onde ver as regras de uma tabela com <code>\d</code> e com <code>pg_constraint</code>.</li>
+  <li>Por que <code>null</code> escapa do <code>unique</code> e o que isso muda na prática.</li>
+  <li>Qual é o erro real de cada regra violada e o que ele ensina.</li>
+  <li>Por que a validação no código da aplicação não substitui a do banco.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a planilha que entrou sem reclamar</h2>
+
+<p>O banco da padaria tem quatro tabelas: <code>clientes</code>, <code>produtos</code>,
+<code>pedidos</code> e <code>itens_pedido</code>. A Ana exportou a planilha de clientes para um arquivo e
+mandou para dentro com uma ferramenta de importação. Cento e vinte linhas entraram em dois segundos. Ela
+comemorou — e depois passou a semana consertando.</p>
+
+<p>O primeiro problema foi o e-mail repetido. A planilha tinha a Ana duas vezes, com
+<code>ana@loja.test</code> nas duas linhas, porque uma tinha o telefone antigo e a outra o novo. O banco
+aceitou: nada ali dizia que e-mail não podia repetir. O segundo foi um preço negativo, de uma linha que
+veio com sinal trocado. O terceiro foi um pedido com <code>cliente_id = 47</code>, e o cliente 47 não
+existe. Nenhuma dessas três coisas é erro de SQL: são dados errados que passaram porque ninguém conferiu.</p>
+
+<p>Quem confere? Poderia ser o programa que a Ana usa para cadastrar. E é, em parte — mas só enquanto o
+programa estiver no meio do caminho. Quando alguém abre o <code>psql</code> e escreve um
+<code>insert</code> à mão, quando a importação de planilha roda, quando um script de migração mexe nas
+linhas de madrugada, o programa não está lá. A regra que fica no banco está.</p>
+
+<p>É essa diferença que dá nome ao assunto. Uma <strong>constraint</strong> é uma regra declarada no
+banco de dados, que o próprio PostgreSQL verifica em toda escrita, para sempre, sem depender de quem
+escreveu. O nome vem do inglês <em>constraint</em>, “restrição”. Os brasileiros usam o termo em inglês
+mesmo, e é assim que ele aparece na documentação e nas mensagens de erro.</p>
+
+<h2>2. O que é uma constraint, na prática</h2>
+
+<p>Toda constraint tem três partes: um nome, uma condição e um momento de checagem. O nome é gerado
+automaticamente quando você não escolhe um (<code>produtos_preco_check</code>, por exemplo), e é ele que
+aparece na mensagem de erro. A condição é a regra em si. O momento é sempre o mesmo: antes de gravar a
+linha, e também antes de apagar ou alterar uma linha quando a regra envolve outra tabela.</p>
+
+<p>Se a regra não for cumprida, o comando inteiro falha. Não é um aviso, não é um registro num log: as
+linhas daquele comando não entram, e o banco devolve <code>ERROR</code>. A Ana aprendeu isso do jeito
+difícil, quando tentou apagar um cliente com pedidos e recebeu uma recusa. A recusa é o recurso
+funcionando — o banco preferiu não gravar a bagunça.</p>
+
+<div class="trypg" data-goal="texto:pedidos_status_check;;texto:pedidos_cliente_id_fkey;;texto:CHECK">
+  <p class="try-task">Peça a estrutura de <code>produtos</code> e depois a de <code>pedidos</code> e
+  compare a lista de <em>Constraints</em> no fim de cada uma. A de <code>pedidos</code> tem uma chave
+  primária, uma chave estrangeira e uma regra de valores.</p>
+<pre class="sql">\d produtos</pre>
+<pre class="out">
+Table "public.produtos"
+Column    | Type    | Nullable | Default
+----------+---------+----------+-------------------------------------
+id        | integer | NO       | nextval('produtos_id_seq'::regclass)
+nome      | text    | NO       |
+categoria | text    | NO       |
+preco     | numeric | NO       |
+estoque   | integer | NO       | 0
+(5 rows)
+Indexes:
+    "produtos_pkey"
+Constraints:
+    produtos_pkey PRIMARY KEY (id)
+    produtos_preco_check CHECK ((preco &gt; (0)::numeric))
+</pre>
+<pre class="solucao">\d pedidos</pre>
+</div>
+
+<p>O fim da saída é a parte que interessa nesta aula. Em <em>Constraints</em>, cada linha é uma regra com
+nome e definição: <code>pedidos_pkey PRIMARY KEY (id)</code> diz que o id é a identidade;
+<code>pedidos_cliente_id_fkey FOREIGN KEY (cliente_id) REFERENCES clientes(id)</code> diz que todo
+pedido aponta para um cliente que existe; e <code>pedidos_status_check CHECK (...)</code> diz que o
+status só pode ser um dos quatro valores combinados.</p>
+
+<p>Repare que a coluna <code>total</code> tem <code>0</code> em <em>Default</em> e nenhuma regra em
+<em>Constraints</em>: o banco aceita qualquer número ali, inclusive um que não bata com a soma dos itens.
+Isso não é esquecimento do guia — é o retrato de um banco em que só algumas regras foram declaradas. A
+aula de desnormalização volta exatamente nesse ponto.</p>
+
+<dl class="anatomy">
+<dt>constraint</dt>
+<dd>Regra declarada no banco e verificada por ele em toda escrita. Violou, o comando inteiro falha.</dd>
+<dt>nome da constraint</dt>
+<dd>O identificador da regra. Se você não escolher, o PostgreSQL inventa um no formato
+<code>tabela_coluna_tipo</code>.</dd>
+<dt>coluna</dt>
+<dd>Onde a regra mora quando ela olha uma coluna só (não nulo, único, maior que zero).</dd>
+<dt>tabela</dt>
+<dd>Onde a regra mora quando ela envolve duas ou mais colunas da mesma linha
+(<code>check (desconto &lt;= preco)</code>) ou a união de duas colunas.</dd>
+<dt>violação</dt>
+<dd>O ato de tentar gravar algo que a regra proíbe. O resultado é um <code>ERROR</code> e nenhuma
+gravação.</dd>
+<dt>validação</dt>
+<dd>A checagem em si. Ela roda também para os dados que já estavam na tabela, quando a regra é criada
+com <code>alter table</code>.</dd>
+</dl>
+
+<p>Existe um detalhe que separa quem já passou por migração de quem ainda não: o <code>ERROR</code> vem
+com a frase em inglês e, às vezes, com <code>DETAIL</code> mostrando o valor que falhou. É por isso que
+vale ler a mensagem inteira. <code>duplicate key value violates unique constraint
+"clientes_email_key"</code> não diz só que algo repetiu: diz <em>qual</em> regra e <em>onde</em>.</p>
+
+<h2>3. NOT NULL e UNIQUE: as duas regras da coluna</h2>
+
+<p>As duas mais simples olham uma coluna de cada vez. <code>not null</code> diz “esta coluna precisa ter
+valor”. Não precisa ser um valor bonito nem verdadeiro: precisa existir. E aqui mora a primeira
+confusão, que o guia trata em detalhe na aula de <code>NULL</code>: nulo não é zero, não é texto vazio e
+não é a palavra “null”. É a ausência de informação, o campo que ninguém preencheu.</p>
+
+<p>Uma coluna <code>text</code> sem <code>not null</code> aceita <code>null</code> — e aceita quantas
+vezes você quiser. Já uma coluna <code>not null</code> recusa, com uma mensagem bem específica:
+<code>null value in column "nome" of relation "produtos" violates not-null constraint</code>. Repare que
+o PostgreSQL conta qual coluna, de qual tabela, e mostra a linha inteira no <code>DETAIL</code>. Nada foi
+gravado.</p>
+
+<p>A segunda regra é <code>unique</code>: “este valor não se repete”. Ela também cria, por baixo, um
+índice — é por isso que procurar um e-mail é rápido e é por isso que a checagem não custa caro. Uma
+tabela pode ter quantas <code>unique</code> você quiser; uma chave primária, só uma. E há uma pegadinha
+que vale o preço da aula: <code>null</code> escapa do <code>unique</code>. Duas linhas com e-mail nulo
+convivem na mesma tabela, porque o banco não considera que “ausente” seja igual a “ausente”.</p>
+
+<p>Isso raramente é problema e às vezes é a solução: em uma coluna de “cpf opcional”, os clientes que não
+informaram ficam todos nulos, sem brigar entre si. Se você precisa proibir dois nulos, o caminho é
+combinar <code>not null</code> com <code>unique</code>, ou usar um <code>check</code> que trate o caso.
+O importante é saber que a regra tem essa fresta, para não confiar nela onde ela não vale.</p>
+
+<h2>4. PRIMARY KEY e FOREIGN KEY: as regras que ligam</h2>
+
+<p>A chave primária é a soma de duas regras com um índice: <code>not null</code> mais
+<code>unique</code>, na mesma coluna, identificando a linha. Toda tabela do banco da padaria tem uma
+coluna <code>id</code> assim. Ela nunca é nula e nunca se repete, e é por isso que dá para apontar para
+uma linha específica sem ambiguidade. A aula de chave primária mostra o que acontece sem ela; aqui
+basta guardar que a <code>primary key</code> é o alvo das setas do desenho.</p>
+
+<p>A chave estrangeira é a regra que faz a seta valer. <code>pedidos.cliente_id</code> guarda números, e
+sozinho um número pode ser qualquer coisa. Com <code>references clientes (id)</code>, ele passa a ser
+uma promessa: o número precisa existir em <code>clientes.id</code>. O banco verifica nas duas direções —
+recusa um pedido para o cliente 99 e recusa apagar um cliente que ainda tem pedidos.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from clientes=2;;texto:DELETE 1">
+  <p class="try-task">Tente apagar o cliente 3, que tem um pedido em aberto. Leia a recusa e depois
+  apague na ordem certa: primeiro o pedido dele, depois o cliente.</p>
+<pre class="sql">delete from clientes where id = 3;</pre>
+<pre class="out">
+ERROR:  update or delete on table "clientes" violates foreign key constraint "pedidos_cliente_id_fkey" on table "pedidos"
+DETAIL:  Key (id)=(3) is still referenced from table "pedidos".
+</pre>
+<pre class="solucao">delete from pedidos where cliente_id = 3;
+delete from clientes where id = 3;</pre>
+</div>
+
+<p>A recusa é <code>update or delete on table "clientes" violates foreign key constraint
+"pedidos_cliente_id_fkey" on table "pedidos"</code>, com um <code>DETAIL</code> que diz
+<code>Key (id)=(3) is still referenced from table "pedidos"</code>. Traduzindo: a chave 3 ainda é
+referenciada. O banco não escolhe por você o que fazer com os pedidos — apagar junto? deixar órfão? — e
+por isso recusa. Quem decide é você, na ordem dos comandos, ou na declaração da chave, como a aula de
+chave estrangeira a fundo mostra em detalhe.</p>
+
+<p>Vale notar o que a chave estrangeira <em>não</em> faz. Ela não garante que o pedido é “do cliente
+certo”, só que o cliente existe. Ela não copia nome nem e-mail para o pedido. E ela não impede que
+alguém grave um pedido no cliente 2 quando o cliente era o 1 — isso é regra de negócio, e regra de
+negócio cobre-se com <code>check</code> quando é simples, ou com a aplicação quando é complexa.</p>
+
+<h2>5. CHECK e EXCLUDE: as regras que pensam</h2>
+
+<p><code>check</code> é a regra que aceita uma expressão booleana. Tudo o que você escreveria num
+<code>where</code> pode virar <code>check</code>, desde que a expressão olhe só a linha que está sendo
+gravada: <code>preco &gt; 0</code>, <code>quantidade &gt; 0</code>,
+<code>status in ('aberto', 'pago', 'entregue', 'cancelado')</code>,
+<code>desconto &lt;= preco</code>, <code>entregue_em is null or entregue_em &gt;= feito_em</code>. É a
+regra mais versátil das seis e a que mais aparece em projeto de verdade.</p>
+
+<p>O erro dela é <code>new row for relation "produtos" violates check constraint
+"produtos_preco_check"</code>, com o <code>DETAIL</code> mostrando a linha que falhou. O nome
+<code>produtos_preco_check</code> já conta a história: tabela, coluna, tipo. Quando a regra envolve duas
+colunas, vale dar um nome à mão (<code>constraint desconto_valido check (...)</code>) para a mensagem
+ficar legível daqui a seis meses.</p>
+
+<p>A sexta regra é a menos conhecida e a mais poderosa: <code>exclude</code>. Ela compara a linha nova com
+<em>todas</em> as outras da tabela e recusa se houver conflito segundo um operador. O caso clássico é
+reserva de horário: duas fornadas não podem ocupar o mesmo intervalo no mesmo forno. O
+<code>check</code> não resolve isso, porque ele só vê a linha nova; o <code>exclude</code> vê o conjunto.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="existe:constraint:fornadas_periodo_excl;;valor:select count(*) from fornadas=2">
+  <p class="try-task">Crie a agenda do forno e tente marcar duas fornadas que se sobrepõem. Leia a
+  recusa e depois marque a segunda fornada em um horário livre.</p>
+<pre class="sql">create table fornadas (
+  id int generated always
+    as identity primary key,
+  periodo tstzrange not null,
+  exclude using gist (periodo
+    with &amp;&amp;)
+);
+insert into fornadas (periodo)
+values (tstzrange(
+  '2026-12-01 06:00',
+  '2026-12-01 07:00'));
+insert into fornadas (periodo)
+values (tstzrange(
+  '2026-12-01 06:30',
+  '2026-12-01 07:30'));</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+ERROR:  conflicting key value violates exclusion constraint "fornadas_periodo_excl"
+DETAIL:  Key (periodo)=(["2026-12-01 06:30:00-03","2026-12-01 07:30:00-03")) conflicts with existing key (periodo)=(["2026-12-01 06:00:00-03","2026-12-01 07:00:00-03")).
+</pre>
+<pre class="solucao">create table fornadas (
+  id int generated always
+    as identity primary key,
+  periodo tstzrange not null,
+  exclude using gist (periodo
+    with &amp;&amp;)
+);
+insert into fornadas (periodo)
+values (tstzrange(
+  '2026-12-01 06:00',
+  '2026-12-01 07:00'));
+insert into fornadas (periodo)
+values (tstzrange(
+  '2026-12-01 07:00',
+  '2026-12-01 08:00'));</pre>
+</div>
+
+<p>A mensagem é <code>conflicting key value violates exclusion constraint
+"fornadas_periodo_excl"</code>, e o <code>DETAIL</code> mostra os dois intervalos em conflito — o novo e
+o que já estava lá. O <code>with &amp;&amp;</code> é o operador “se sobrepõe”: ele vem do tipo
+<code>tstzrange</code>, que guarda um intervalo com começo e fim. No servidor de verdade dá para
+combinar duas colunas na mesma regra (a mesa <em>e</em> o horário), mas isso exige a extensão
+<code>btree_gist</code>, que não vem carregada no painel deste guia; por isso o exemplo daqui usa só o
+período.</p>
+
+<h2>6. Por que a regra no banco vale mais que a regra no código</h2>
+
+<p>Programar a validação na aplicação é natural: você já está escrevendo a tela, aproveita e confere ali.
+O problema é que a aplicação não é o único caminho até a tabela. Existe o <code>psql</code> do plantão às
+duas da manhã, existe o script de importação, existe a migração que copia dados de um sistema antigo,
+existe o colega que abriu o banco para “só corrigir uma linha”. Cada um desses caminhos passa por fora da
+validação da aplicação — e nenhum passa por fora de uma constraint.</p>
+
+<p>Há também a questão da concorrência, que é onde a validação no código falha de um jeito difícil de
+enxergar. Dois caixas cadastram o mesmo e-mail ao mesmo tempo. O programa de cada um consulta o banco,
+não encontra nada, e os dois gravam. A consulta “existe alguém com este e-mail?” acontece antes da
+gravação, e entre uma coisa e outra existe uma janela. O <code>unique</code> não tem janela: ele é um
+índice, e o índice é atualizado na hora da gravação. Um dos dois inserts falha, sempre.</p>
+
+<p>Tem ainda o valor de documentação. Quem abre a tabela pela primeira vez vê as regras sem ler o código
+da aplicação: o <code>\d</code> lista as constraints, e cada nome conta o que aquela tabela aceita. Uma
+regra no código é uma promessa que o próximo programador pode não conhecer; uma constraint é uma frase
+que o banco repete para todo mundo que tenta escrever.</p>
+
+<p>Isso não quer dizer que o código não deva validar. Ele deve, por um motivo diferente: para dar uma
+mensagem boa antes de tentar. “Este e-mail já está cadastrado, quer recuperar a senha?” é atendimento;
+<code>duplicate key value violates unique constraint</code> é diagnóstico. A regra certa é dupla: o banco
+garante, a aplicação explica.</p>
+
+<pre class="term">loja=# \set VERBOSITY verbose
+loja=# insert into clientes (nome, email) values ('Dora', 'ana@loja.test');
+ERROR:  23505: duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(ana@loja.test) already exists.</pre>
+
+<p>O <code>23505</code> é o código do padrão SQL para violação de unicidade. O painel deste guia mostra a
+mensagem sem o código; num <code>psql</code> com <code>VERBOSITY verbose</code> ele aparece, e é o que
+você pesquisa na documentação. Os códigos da família <code>23</code> são todos de integridade:
+<code>23502</code> é nulo proibido, <code>23503</code> é chave estrangeira, <code>23514</code> é
+<code>check</code> e <code>23P01</code> é <code>exclude</code>. Decorar os cinco economiza tempo.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A importação que parou no meio</p>
+<p>A Ana rodou a importação e recebeu <code>duplicate key value violates unique constraint</code> na
+linha 87. O comando inteiro foi recusado: nada entrou. Parece pior do que entrar tudo errado, e é
+melhor — o banco manteve a tabela coerente. A saída é corrigir a planilha e rodar de novo, ou usar
+<code>insert ... on conflict do nothing</code> quando a intenção é “pula o que já existe”. O que não
+serve é apagar a constraint para a importação passar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O preço que virou zero e ninguém viu</p>
+<p>Um cadastro rápido salvou um produto com <code>preco = 0</code>. Nenhuma regra proibia zero — só
+número negativo. Semanas depois, o relatório de margem ficou estranho. A correção foi
+<code>alter table produtos add constraint preco_positivo check (preco &gt; 0)</code>, que falha se já
+existir linha inválida; nesse caso, a ordem é corrigir os dados e só então criar a regra. Constraint
+não conserta dado antigo, ela impede dado novo.</p>
+</div>
+
+<p>Quando a tabela já tem dado antigo, existe um caminho do meio que evita travar a tabela inteira e evita
+que uma linha suspeita impeça a regra de nascer. Ele tem duas etapas, e a segunda é a que quase todo mundo
+esquece:</p>
+
+<pre class="term">loja=# alter table avaliacoes add constraint nota_valida check (nota between 1 and 5) not valid;
+ALTER TABLE
+loja=# select convalidated from pg_constraint where conname = 'nota_valida';
+ convalidated
+--------------
+ f
+(1 row)
+
+loja=# alter table avaliacoes validate constraint nota_valida;
+ERROR:  check constraint "nota_valida" of relation "avaliacoes" is violated by some row</pre>
+
+<p>A transcrição acima é de um servidor real: <code>not valid</code> cria a regra valendo para as
+gravações novas e marca <code>convalidated</code> como <code>f</code>, ou seja, “ainda não conferi o
+passado”. O <code>validate constraint</code> confere, e recusa com a frase mais útil do capítulo: existe
+pelo menos uma linha antiga que não passa. Enquanto isso, os dados novos já estão protegidos — e nenhuma
+linha foi apagada para a regra caber.</p>
+
+<div class="cenario">
+<p class="cen-titulo">A constraint que a aplicação não conhecia</p>
+<p>O time mudou a regra de status para incluir <code>'separando'</code> e esqueceu de alterar o
+<code>check</code>. O programa passou a receber recusa em uma tela que “funcionava ontem”. É o efeito
+colateral bem-vindo: a regra do banco é o contrato, e o contrato mudou nos dois lados ou não mudou. Em
+projeto maduro, a alteração da regra e a da tela entram na mesma migração.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar</h2>
+
+<p>A primeira resume as seis regras com o efeito prático de cada uma; a segunda mostra onde elas ficam
+guardadas quando você precisa investigar um banco que já existe.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As seis constraints e o que cada uma impede</caption>
+<thead><tr><th>Constraint</th><th>Impede</th><th>Exemplo no banco da padaria</th><th>Erro</th></tr></thead>
+<tbody>
+<tr><td><code>not null</code></td><td>linha sem valor na coluna</td><td><code>produtos.nome</code></td><td><code>23502</code></td></tr>
+<tr><td><code>unique</code></td><td>valor repetido (nulo escapa)</td><td><code>clientes.email</code></td><td><code>23505</code></td></tr>
+<tr><td><code>primary key</code></td><td>id repetido ou nulo</td><td><code>pedidos.id</code></td><td><code>23505</code></td></tr>
+<tr><td><code>foreign key</code></td><td>apontar para linha inexistente</td><td><code>pedidos.cliente_id</code></td><td><code>23503</code></td></tr>
+<tr><td><code>check</code></td><td>valor fora da expressão</td><td><code>produtos.preco &gt; 0</code></td><td><code>23514</code></td></tr>
+<tr><td><code>exclude</code></td><td>conflito com outra linha</td><td>duas fornadas no mesmo horário</td><td><code>23P01</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde ver as regras de um banco que já existe</caption>
+<thead><tr><th>O que você quer</th><th>Comando</th><th>O que vem</th></tr></thead>
+<tbody>
+<tr><td>As regras de uma tabela</td><td><code>\d pedidos</code></td><td>colunas, índices e a lista de constraints</td></tr>
+<tr><td>Todas as regras, com tipo</td><td><code>select conname, contype from pg_constraint</code></td><td>uma linha por regra</td></tr>
+<tr><td>A definição em SQL</td><td><code>pg_get_constraintdef(oid)</code></td><td>o texto que recriaria a regra</td></tr>
+<tr><td>Só as de uma tabela</td><td><code>where conrelid = 'pedidos'::regclass</code></td><td>as regras daquela tabela</td></tr>
+<tr><td>Se a regra já validou tudo</td><td><code>convalidated</code></td><td><code>t</code> ou <code>f</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O <code>contype</code> é uma letra só: <code>p</code> é chave primária, <code>f</code> é chave
+estrangeira, <code>u</code> é <code>unique</code>, <code>c</code> é <code>check</code>,
+<code>x</code> é <code>exclude</code> e <code>n</code> é <code>not null</code>. Consultar
+<code>pg_constraint</code> é o jeito de descobrir, em um banco desconhecido, quais promessas ele está
+fazendo — e, olhando as que faltam, quais promessas ninguém está fazendo.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer deixar a tabela de avaliações de produtos com três regras: a nota vai de 1 a 5, o produto
+precisa existir e ninguém avalia o mesmo produto duas vezes na mesma compra. Antes de escrever, ela
+traduz cada frase falada para uma constraint. “De 1 a 5” é um intervalo numa coluna só:
+<code>check (nota between 1 and 5)</code>. “O produto precisa existir” é
+<code>references produtos (id)</code>. “Ninguém avalia duas vezes” é <code>unique</code> na combinação
+das colunas que identificam a avaliação — e, se essa combinação for a identidade da linha, ela é a
+própria chave primária.</p>
+
+<p>Repare no raciocínio: a frase em português não vira SQL de uma vez, ela vira uma decisão por pedaço.
+“De 1 a 5” olha uma linha, então é <code>check</code>. “Precisa existir” olha outra tabela, então é
+chave estrangeira. “Não repete” olha o conjunto, então é <code>unique</code>. Quem começa tende a
+resolver tudo com <code>check</code>, e descobre no primeiro teste que <code>check</code> não enxerga
+outra linha nem outra tabela.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a criação da tabela</p>
+<div class="ex-code">create table avaliacoes (
+  produto_id int not null references produtos (id),
+  cliente_id int not null references clientes (id),
+  nota int not null <input data-answer="check (nota between 1 and 5)">,
+  primary key (produto_id, cliente_id)
+);</div>
+<p class="ex-dica">Dica: a regra que olha uma coluna só da própria linha começa com a palavra que
+significa “confira”. Use <code>between</code> para o intervalo, sem aspas nos números.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Constraint é a regra que o banco faz cumprir sozinho. As seis que resolvem quase tudo são
+<code>not null</code>, <code>unique</code>, <code>primary key</code>, <code>foreign key</code>,
+<code>check</code> e <code>exclude</code>, e cada uma tem um momento e um alcance: a coluna, a linha, o
+conjunto ou outra tabela. A violação sempre termina em <code>ERROR</code> e nenhuma gravação, e a
+mensagem traz o nome da regra — que é o que você lê antes de reclamar.</p>
+
+<p>E o mais importante não é a lista, é a mudança de hábito: quando a Ana pensa “isso não pode
+acontecer”, a pergunta seguinte passa a ser “como eu escrevo isso no banco?”. A aplicação continua
+validando, mas para explicar; o banco valida para garantir.</p>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que acontece quando um <code>insert</code> viola uma
+constraint?</p>
+<label><input type="radio" name="q1"> a linha entra e o banco grava um aviso no log</label>
+<label><input type="radio" name="q1"> a linha entra com o valor trocado pelo padrão</label>
+<label><input type="radio" name="q1"> o comando falha com <code>ERROR</code> e nada é gravado</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. Duas linhas com o e-mail nulo convivem em uma coluna
+<code>email text unique</code>. Por quê?</p>
+<label><input type="radio" name="q2"> porque o banco só compara os cinco primeiros caracteres</label>
+<label><input type="radio" name="q2"> porque nulo não é considerado igual a nulo na checagem de
+unicidade</label>
+<label><input type="radio" name="q2"> porque o <code>unique</code> foi desligado por padrão</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual regra impede marcar duas fornadas no mesmo
+horário?</p>
+<label><input type="radio" name="q3"> <code>exclude</code>, porque ela compara a linha nova com as
+outras</label>
+<label><input type="radio" name="q3"> <code>check</code>, porque ele olha a linha inteira</label>
+<label><input type="radio" name="q3"> <code>not null</code>, porque o horário é obrigatório</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Uma constraint é uma regra declarada no banco e verificada por ele em toda escrita, venha ela do
+programa, do <code>psql</code> ou de uma importação. São seis: <code>not null</code> exige valor,
+<code>unique</code> proíbe repetição (e deixa o nulo de fora), <code>primary key</code> identifica a
+linha, <code>foreign key</code> exige que a linha apontada exista, <code>check</code> confere uma
+expressão na própria linha e <code>exclude</code> proíbe conflito com as outras linhas.</p>
+
+<p>A violação sempre devolve <code>ERROR</code> com o nome da regra, e nada é gravado. Você vê as regras
+com <code>\d tabela</code> ou consultando <code>pg_constraint</code>. A regra no código da aplicação é
+uma promessa que só vale enquanto aquele caminho for o único; a regra no banco é uma garantia que
+atravessa aplicação, importação, script e plantão. Na próxima aula, a Ana escreve as duas regras que
+mais usam expressão — <code>check</code> e <code>unique</code> — e aprende a diferença entre as duas
+formas de “não repete”.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Locks | Guia PostgreSQL</title>
+<meta name="description" content="Locks no PostgreSQL: o que cada comando trava sozinho, for update e for share, lock table, nowait e skip locked, pg_locks e as travas de aplicação com advisory lock.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Locks</span></h1>
+<p class="intro">O estoque da padaria da Ana tem uma porta com chaveiro. Quem vai buscar farinha pega a chave, entra,
+volta e devolve — e enquanto isso ninguém mais entra. Só que a maior parte do trabalho não precisa da porta
+inteira: precisa de uma prateleira. O PostgreSQL funciona exatamente assim, com dois níveis de chave: locks de
+<em>linha</em>, que reservam só o que você está mexendo, e locks de <em>tabela</em>, que reservam o
+compartimento todo. Quase todos eles você nunca escreve: o banco pega e devolve sozinho, no começo e no fim de
+cada transação. Entender quem trava o quê é o que permite responder à pergunta que todo mundo faz em produção —
+“por que essa consulta está parada?”.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Que lock automático cada comando pega sem você pedir.</li>
+  <li>Como <code>for update</code> e <code>for share</code> reservam linhas.</li>
+  <li>Quando travar a tabela inteira com <code>lock table</code> — e por que quase nunca.</li>
+  <li>Como não esperar: <code>nowait</code>, <code>skip locked</code> e <code>lock_timeout</code>.</li>
+  <li>Como ler <code>pg_locks</code> e descobrir quem está esperando por quem.</li>
+  <li>O que é uma trava de aplicação e como o <code>advisory lock</code> resolve fila de job.</li>
+  <li>Por que um <code>alter table</code> pode parar a padaria inteira.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o chaveiro do estoque</h2>
+
+<p>A Ana precisa conferir a validade dos ovos enquanto a Bia repõe farinha. Se as duas usassem a mesma chave
+da porta do estoque, uma esperaria a outra sem necessidade: são prateleiras diferentes. Se nenhuma usasse
+chave, as duas mexeriam na mesma pilha e a contagem sairia errada. O equilíbrio é esse — travar o mínimo
+possível, pelo tempo mínimo possível, e sempre na mesma ordem (como a aula de deadlock mostrou).</p>
+
+<p>No PostgreSQL, o lock é <em>por transação</em>, não por comando. Você não diz “trave esta linha agora e
+solte depois”; você diz “estou mexendo nesta linha” e o banco mantém a reserva até o
+<code>commit</code> ou o <code>rollback</code>. Essa é a razão de a transação longa ser um problema: ela não
+segura uma linha por um instante, segura até terminar. Um <code>begin</code> esquecido aberto numa janela do
+terminal pode travar a loja inteira sem que ninguém tenha escrito nada de errado.</p>
+
+<p>E existem duas famílias de trava. As <em>de linha</em> aparecem quando você atualiza, apaga ou pede
+explicitamente com <code>for update</code>, e servem para impedir que duas transações mudem a mesma linha ao
+mesmo tempo. As <em>de tabela</em> aparecem em quase todo comando, inclusive no <code>select</code> mais
+inofensivo, e servem para proteger a estrutura: não faz sentido alguém apagar uma coluna no meio de uma
+consulta que está lendo essa coluna.</p>
+
+<h2>2. O que é um lock, em detalhe</h2>
+
+<p>Cada lock tem um <em>modo</em>, e os modos definem quem pode conviver com quem. Dois <code>select</code>
+convivem; um <code>select</code> e um <code>drop table</code> não. O banco mantém uma fila por recurso: quem
+chega e não pode entrar espera, em ordem, até o lock ser liberado ou o tempo estourar. Quem olha essa fila de
+fora vê <code>pg_locks</code>, com a coluna <code>granted</code> dizendo quem já entrou e quem está na porta.</p>
+
+<dl class="anatomy">
+<dt>lock de linha</dt>
+<dd>Reserva uma linha específica. Só existe enquanto a transação que a pegou não termina.</dd>
+<dt>lock de tabela</dt>
+<dd>Reserva a tabela num dos oito modos. Protege a estrutura e organiza quem pode ler e escrever ao mesmo tempo.</dd>
+<dt>AccessShareLock</dt>
+<dd>O lock de todo <code>select</code>. Conflita apenas com <code>AccessExclusiveLock</code>.</dd>
+<dt>RowExclusiveLock</dt>
+<dd>O lock de <code>insert</code>, <code>update</code> e <code>delete</code>. Conflita com quem quer mudar a estrutura.</dd>
+<dt>AccessExclusiveLock</dt>
+<dd>O lock mais forte: <code>alter table</code>, <code>drop table</code>, <code>truncate</code>. Conflita com todo mundo, inclusive com leitura.</dd>
+<dt>for update</dt>
+<dd>Pede, no <code>select</code>, o lock de escrita das linhas lidas. Impede que outra transação as altere ou reserve.</dd>
+<dt>for share</dt>
+<dd>Pede um lock mais fraco: ninguém altera nem apaga, mas outras transações também podem reservar para leitura.</dd>
+<dt>nowait</dt>
+<dd>Não espera: se o lock não estiver livre, falha na hora com erro.</dd>
+<dt>skip locked</dt>
+<dd>Ignora as linhas travadas por outras transações e devolve só as livres. Ideal para fila de trabalho.</dd>
+<dt>lock table</dt>
+<dd>Trava a tabela inteira explicitamente, num modo escolhido por você.</dd>
+<dt>pg_locks</dt>
+<dd>A janela para a fila: uma linha por lock, com <code>pid</code>, <code>mode</code> e <code>granted</code>.</dd>
+<dt>advisory lock</dt>
+<dd>Trava com número escolhido por você, sem relação com tabela nenhuma. Serve para combinar entre processos.</dd>
+<dt>pg_advisory_xact_lock</dt>
+<dd>Advisory lock que se solta sozinho no fim da transação. É a versão que não vaza.</dd>
+</dl>
+
+<h2>3. O que cada comando trava sozinho</h2>
+
+<p>Antes de aprender a pedir lock, vale saber o que você já está pedindo sem perceber. A tabela abaixo é a
+referência que responde “por que essa consulta está esperando?”: encontre o comando, veja o lock de tabela que
+ele pega e descubra com quem ele não combina.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Locks de tabela que cada comando pega</caption>
+<thead><tr><th>Comando</th><th>Lock de tabela</th><th>Conflita com</th></tr></thead>
+<tbody>
+<tr><td><code>select</code></td><td><code>AccessShareLock</code></td><td>só com
+<code>AccessExclusiveLock</code></td></tr>
+<tr><td><code>select ... for update</code></td><td><code>RowShareLock</code></td><td><code>ExclusiveLock</code> e
+<code>AccessExclusiveLock</code></td></tr>
+<tr><td><code>insert</code>, <code>update</code>, <code>delete</code></td><td><code>RowExclusiveLock</code></td><td>quem
+muda estrutura: <code>ShareLock</code> em diante</td></tr>
+<tr><td><code>create index</code></td><td><code>ShareLock</code></td><td>escritas na tabela durante a
+construção</td></tr>
+<tr><td><code>vacuum</code></td><td><code>ShareUpdateExclusiveLock</code></td><td>outro <code>vacuum</code>,
+<code>alter table</code></td></tr>
+<tr><td><code>alter table</code>, <code>drop table</code>, <code>truncate</code></td><td><code>AccessExclusiveLock</code></td><td>tudo:
+leitura, escrita, outro DDL</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare na assimetria: um <code>select</code> incomoda pouquíssima gente, e um <code>alter table</code>
+incomoda todo mundo. É por isso que a operação de manutenção mais perigosa do dia a dia não é o
+<code>delete</code> mal feito: é o <code>alter table</code> numa tabela quente, sem pensar. Ele precisa de
+<code>AccessExclusiveLock</code>, espera todas as consultas em andamento terminarem e, enquanto espera, faz
+fila — as consultas novas ficam atrás dele.</p>
+
+<h2>4. for update: a linha reservada</h2>
+
+<p><code>for update</code> é a forma explícita de dizer “estas linhas são minhas até eu terminar”. Ele aparece
+no fim do <code>select</code> e trava cada linha devolvida. A utilidade clássica é o padrão ler-decidir-gravar:
+ler o saldo, decidir se dá para vender, gravar a venda. Sem a reserva, outra transação pode mudar o saldo entre
+a leitura e a gravação; com ela, a segunda transação espera a primeira terminar e lê o valor já atualizado.</p>
+
+<p>O detalhe que quase todos erram na primeira vez: fora de uma transação, o <code>for update</code> não
+protege nada. Cada comando solto é uma transação própria, então o lock nasce e morre no mesmo instante — antes
+de qualquer outra sessão tentar entrar. A reserva só faz sentido com <code>begin</code> antes e
+<code>commit</code> (ou <code>rollback</code>) depois.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_locks where relation = 'produtos'::regclass and mode = 'RowShareLock'=1">
+  <p class="try-task">A reserva abaixo não protege nada: ela nasce e morre dentro do próprio comando. Coloque o
+  <code>for update</code> dentro de uma transação e rode de novo — o Verificar olha o lock que ficou na tabela
+  enquanto a transação está aberta.</p>
+<pre class="sql">select nome from produtos
+where id = 1
+for update;
+
+select mode, granted
+from pg_locks
+where relation =
+  'produtos'::regclass;</pre>
+<pre class="out">
+nome
+-----------
+Pão francês
+(1 row)
+mode | granted
+-----+--------
+(0 rows)
+</pre>
+<pre class="solucao">begin;
+
+select nome from produtos
+where id = 1
+for update;
+
+select mode, granted
+from pg_locks
+where relation =
+  'produtos'::regclass;</pre>
+</div>
+
+<p>Na versão corrigida, a segunda consulta mostra uma linha <code>RowShareLock</code> com
+<code>granted = t</code>. A transação fica aberta no fim de propósito — é o único jeito de o verificador ver o
+lock, já que o painel deste guia tem uma sessão só. Se você acrescentar <code>commit;</code> no fim, o lock
+some na hora: é assim que ele deve viver, o menor tempo possível.</p>
+
+<p>Existe uma variante mais fraca, <code>for share</code>, para quando você quer impedir alteração sem
+impedir que outra transação também leia com reserva. E existem duas opções que mudam o comportamento da espera:
+<code>nowait</code>, que falha em vez de esperar, e <code>skip locked</code>, que pula as linhas já travadas —
+o que transforma uma tabela de pedidos pendentes numa fila em que vários workers trabalham sem brigar.</p>
+
+<h2>5. Travar a tabela inteira</h2>
+
+<p><code>lock table</code> existe, funciona e quase nunca é a resposta certa. Ele pede o lock no modo que você
+escolher, para a tabela toda, até o fim da transação. O uso legítimo é raro: garantir que nada mude durante uma
+conferência longa, por exemplo. O uso ilegítimo é o mais comum: “vou travar tudo para não ter surpresa”, que
+transforma uma padaria em fila única.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_locks where relation = 'produtos'::regclass and mode = 'ShareLock'=1;;valor:select count(*) from pg_locks where relation = 'produtos'::regclass and mode = 'AccessExclusiveLock'=0">
+  <p class="try-task">A conferência de estoque travou a tabela no modo mais forte que existe, e agora ninguém
+  consegue nem ler os produtos. Troque para <code>share mode</code>, que impede escrita mas deixa a leitura
+  acontecer, e rode de novo.</p>
+<pre class="sql">begin;
+
+lock table produtos
+  in access exclusive mode;</pre>
+<pre class="out">
+BEGIN
+LOCK
+</pre>
+<pre class="solucao">begin;
+
+lock table produtos
+  in share mode;</pre>
+</div>
+
+<p>O verificador cobra as duas metades da lição: existe um <code>ShareLock</code> na tabela e <em>não</em>
+existe um <code>AccessExclusiveLock</code>. Na primeira versão, o modo escolhido bloqueia até
+<code>select</code>; na segunda, leituras continuam passando e só a escrita espera. Escolher o modo é escolher
+quem vai ficar na fila.</p>
+
+<p>E é justamente essa fila que explica o acidente mais comum de manutenção. Quando um <code>alter table</code>
+pede <code>AccessExclusiveLock</code> e encontra uma consulta em andamento, ele entra na fila — e as consultas
+que chegam depois entram atrás dele, mesmo sendo leituras que conviveriam com a consulta original. Uma consulta
+de dois segundos pode virar uma parada de dois minutos se o <code>alter table</code> estiver na frente.</p>
+
+<pre class="term">sessão 1                             sessão 2
+loja=# begin;                        loja=# alter table produtos
+BEGIN                                loja-#   add column promo boolean;
+loja=# select count(*) from produtos;
+ count
+-------
+     4
+(1 row)
+
+                                     (esperando o AccessExclusiveLock)
+
+                                     -- sessão 3, uma leitura simples:
+                                     loja=# select * from produtos;
+                                     (esperando atrás do alter table)
+
+loja=# commit;
+COMMIT
+                                     ALTER TABLE</pre>
+
+<p>Transcrição de um servidor real, com a fila visível. A sessão 2 quer mudar a estrutura e espera a sessão 1
+terminar; a sessão 3, que só queria ler, espera atrás do <code>alter table</code> — mesmo que leitura e leitura
+convivam perfeitamente. A lição prática: em tabela quente, prefira <code>create index concurrently</code>,
+constraints com <code>not valid</code> e janelas de manutenção; e nunca deixe um <code>alter table</code>
+esperando enquanto o site está no ar.</p>
+
+<h2>6. Esperar, desistir ou pular</h2>
+
+<p>O comportamento padrão é esperar. Isso é bom quando a espera é curta e ruim quando a transação da frente
+está esquecida. Existem três formas de não esperar para sempre, e cada uma serve a um caso. <code>nowait</code>
+falha na hora, e é o certo quando existe outra coisa a fazer; <code>skip locked</code> pula as linhas ocupadas,
+e é o certo para fila de trabalho; <code>lock_timeout</code> limita a paciência da transação inteira, e é o
+certo como rede de segurança global — o mesmo ajuste da aula de deadlock.</p>
+
+<p>Para saber quem está esperando, a janela é <code>pg_locks</code>, filtrada por <code>granted = false</code>.
+Cada linha ali é uma transação dormindo na porta. Combinando com <code>pg_stat_activity</code>, você vê o
+processo, o estado e o tipo de espera.</p>
+
+<pre class="term">loja=# select pid, locktype, mode, granted
+loja-#   from pg_locks
+loja-#  where not granted;
+ pid  | locktype      | mode      | granted
+------+---------------+-----------+---------
+ 4211 | transactionid | ShareLock | f
+(1 row)
+
+loja=# select pid, state, wait_event_type, wait_event
+loja-#   from pg_stat_activity
+loja-#  where wait_event_type = 'Lock';
+ pid  | state  | wait_event_type | wait_event
+------+--------+-----------------+------------
+ 4211 | active | Lock            | transactionid
+(1 row)</pre>
+
+<p>Transcrição de servidor real. A primeira consulta mostra a espera do ponto de vista do lock: o processo
+4211 não recebeu (<code>granted = f</code>) um lock no identificador de transação de outra sessão. A segunda
+mostra do ponto de vista da sessão: ela está ativa, com <code>wait_event_type = 'Lock'</code>. Guarde as duas:
+são as consultas que se roda quando o telefone toca dizendo que “o sistema está lento”.</p>
+
+<h2>7. Travas de aplicação: advisory locks</h2>
+
+<p>Nem toda exclusão mútua é sobre uma linha. Às vezes dois processos não podem rodar ao mesmo tempo coisa
+nenhuma — o fechamento do dia, a importação de preços, o envio do relatório. Não existe linha para travar nesse
+caso, e criar uma tabela só para isso é remendo. O PostgreSQL oferece <em>advisory locks</em>: travas
+identificadas por um número que você escolhe, sem vínculo com tabela, visíveis em <code>pg_locks</code> com
+<code>locktype = 'advisory'</code>.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_locks where locktype = 'advisory'=1">
+  <p class="try-task">O fechamento do dia pode ser disparado duas vezes ao mesmo tempo — um pelo relógio, outro
+  pelo botão do painel. Pegue a trava de aplicação número 42 dentro da transação, para o segundo processo
+  esperar, e rode de novo.</p>
+<pre class="sql">begin;
+
+select count(*) as pedidos
+from pedidos;</pre>
+<pre class="out">
+BEGIN
+pedidos
+-------
+      4
+(1 row)
+</pre>
+<pre class="solucao">begin;
+
+select pg_advisory_xact_lock(42);
+
+select count(*) as pedidos
+from pedidos;</pre>
+</div>
+
+<p>A trava aparece em <code>pg_locks</code> com <code>locktype = 'advisory'</code> e o número em
+<code>objid</code>. A escolha do sufixo <code>xact</code> não é detalhe: <code>pg_advisory_xact_lock</code> se
+solta sozinha no <code>commit</code> ou no <code>rollback</code>, enquanto <code>pg_advisory_lock</code> é
+manual e só sai com <code>pg_advisory_unlock</code> — ou quando a conexão morre. Use a versão
+<code>xact</code>; trava manual esquecida é thread parada por horas.</p>
+
+<p>Quando não se quer esperar, as variantes seguem o mesmo vocabulário do resto da aula:
+<code>pg_try_advisory_xact_lock(42)</code> devolve <code>true</code> ou <code>false</code> na hora, e
+<code>pg_try_advisory_lock(42)</code> faz o mesmo sem transação. É o padrão certo para job agendado: se não
+conseguiu a trava, é porque outro processo já está fazendo — saia sem fazer nada.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O ALTER que parou a loja</p>
+<p>Uma migração rodou <code>alter table pedidos add column observacao text</code> às 18h. A consulta que
+alimentava o site estava em andamento, então o <code>alter</code> entrou na fila — e todas as leituras novas
+entraram atrás dele. Por dois minutos o site não respondeu. O conserto não é no <code>alter</code>: é rodar
+migração em janela, com <code>lock_timeout</code> curto para desistir em vez de enfileirar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O for update que virou gargalo</p>
+<p>Um relatório usava <code>select ... for update</code> “por segurança”, e cada execução reservava as linhas
+por trinta segundos, enquanto o arquivo era gerado. As vendas do mesmo produto esperavam. Relatório não
+escreve: não precisa de <code>for update</code>. Trocado por <code>select</code> simples, a fila
+desapareceu.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A transação esquecida numa janela</p>
+<p>Alguém abriu o <code>psql</code>, rodou um <code>update</code> e foi almoçar sem <code>commit</code>. A
+transação continuou viva, segurando <code>RowExclusiveLock</code> na tabela de produtos. Toda venda passou a
+esperar. Depois desse dia, a equipe configurou <code>idle_in_transaction_session_timeout</code> no servidor e
+<code>lock_timeout</code> na aplicação.</p>
+</div>
+
+<h2>9. As mensagens de lock, traduzidas</h2>
+
+<p>O PostgreSQL é econômico ao falar de lock: quando dá certo, silêncio; quando não dá, uma frase curta e
+específica. A tabela reúne as que aparecem no dia a dia e o que cada uma pede de você.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Mensagens de lock</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>could not obtain lock on row in relation "produtos"</code></td><td><code>for update nowait</code>
+encontrou a linha travada</td><td>tratar como “ocupado”: tentar outra linha ou mais tarde</td></tr>
+<tr><td><code>could not obtain lock on relation "produtos"</code></td><td><code>lock table ... nowait</code>
+encontrou a tabela em uso</td><td>não insistir; repensar se a tabela inteira era mesmo
+necessária</td></tr>
+<tr><td><code>canceling statement due to lock timeout</code></td><td>o <code>lock_timeout</code> da sessão ou da
+transação estourou</td><td>repetir depois; investigar quem segura o lock</td></tr>
+<tr><td><code>deadlock detected</code></td><td>ciclo de espera; o banco matou esta transação</td><td>repetir a
+transação inteira, sempre na mesma ordem</td></tr>
+<tr><td><code>cannot execute SELECT FOR UPDATE in a read-only transaction</code></td><td>reserva pedida numa
+transação <code>read only</code></td><td>tirar o <code>read only</code> ou não reservar</td></tr>
+<tr><td><code>permission denied for table produtos</code></td><td>falta de privilégio, não de lock — mas o
+sintoma parece o mesmo</td><td>conferir <code>grant</code> antes de culpar a concorrência</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Note a última linha: nem todo “não consigo mexer nessa tabela” é lock. Privilégio, transação
+<code>read only</code> e tabela em outro esquema produzem erros parecidos na cabeça de quem está com pressa. Ler
+a mensagem inteira, e não só a primeira palavra, economiza meia hora.</p>
+
+<h2>10. Um exercício e três perguntas</h2>
+
+<p>A tradução, como sempre. “Quero que ninguém mude esta linha até eu terminar” é <code>for update</code>
+dentro de uma transação. “Quero pular as linhas que outra pessoa já pegou” é <code>skip locked</code>. “Quero
+impedir que dois fechamentos rodem juntos” é <code>advisory lock</code>. E “quero parar de esperar em três
+segundos” é <code>lock_timeout</code>. O exercício pede a cláusula que reserva as linhas para escrita.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Reserve a linha antes de decidir</p>
+<div class="ex-code">begin;
+
+select estoque from produtos
+where id = 3
+for <input data-answer="update">;
+
+update produtos set estoque = estoque - 1
+where id = 3;
+
+commit;</div>
+<p class="ex-dica">Dica: é a cláusula que combina com <code>update</code> e <code>delete</code> — e o par dela,
+mais fraco, é <code>for share</code>. Sem o <code>begin</code>, a reserva não serve para nada.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>select ... for update</code> faz?</p>
+<label><input type="radio" name="q1"> trava a tabela inteira até o fim da transação</label>
+<label><input type="radio" name="q1"> reserva as linhas devolvidas até o fim da transação, impedindo que outra
+transação as altere</label>
+<label><input type="radio" name="q1"> impede que outras sessões leiam as mesmas linhas</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que acontece com um <code>for update</code> rodado fora de
+uma transação, em autocommit?</p>
+<label><input type="radio" name="q2"> o comando dá erro de sintaxe</label>
+<label><input type="radio" name="q2"> a linha fica travada até a conexão fechar</label>
+<label><input type="radio" name="q2"> o lock nasce e morre no próprio comando, então não protege nada</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual lock de tabela um <code>select</code> comum pega?</p>
+<label><input type="radio" name="q3"> <code>AccessShareLock</code>, que só conflita com
+<code>AccessExclusiveLock</code></label>
+<label><input type="radio" name="q3"> <code>RowExclusiveLock</code>, igual ao do <code>update</code></label>
+<label><input type="radio" name="q3"> nenhum: leitura nunca trava nada</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Lock é reserva por transação, não por comando: dura do <code>begin</code> ao <code>commit</code> ou
+<code>rollback</code>. Quase todos são automáticos. <code>select</code> pega
+<code>AccessShareLock</code>; <code>insert</code>, <code>update</code> e <code>delete</code> pegam
+<code>RowExclusiveLock</code> mais o lock de cada linha; <code>alter table</code> e <code>drop table</code>
+pegam <code>AccessExclusiveLock</code>, o único que conflita com leitura — e por isso o mais perigoso em tabela
+quente, ainda mais porque faz fila atrás de si.</p>
+
+<p><code>for update</code> reserva as linhas para escrita e só faz sentido dentro de uma transação;
+<code>for share</code> é a versão mais fraca; <code>nowait</code> falha em vez de esperar e
+<code>skip locked</code> pula o que já está ocupado, o que combina com fila de trabalho.
+<code>lock table</code> trava a tabela inteira num modo escolhido — raramente é a resposta certa. E
+<code>lock_timeout</code> é a rede de segurança que impede a transação de dormir para sempre.</p>
+
+<p>Para investigar, <code>pg_locks</code> mostra cada lock com <code>granted</code>, e
+<code>pg_stat_activity</code> mostra a sessão com <code>wait_event_type = 'Lock'</code>. Travas de aplicação
+existem como <code>advisory lock</code>: número escolhido por você, visível em <code>pg_locks</code>, com a
+versão <code>xact</code> que se solta sozinha no fim da transação — a que não vaza. Na próxima aula, a
+concorrência sai do banco e vai para o código: onde fica o <code>commit</code>, por que a transação tem de ser
+curta e como escrever o retry.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

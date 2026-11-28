@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Extensões | Guia PostgreSQL</title>
+<meta name="description" content="Extensões no PostgreSQL: o que são pacotes contrib, como o create extension instala funções no banco, como ler o catálogo e por que as receitas de blog não rodam.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Extensões</span></h1>
+<p class="intro">A Ana achou na internet uma receita que resolve um problema dela: gerar um código único
+para cada pedido. O texto começa com <code>create extension pgcrypto;</code> e, no painel do guia, essa
+primeira linha já dá erro. Nesta aula ela entende o que é uma extensão, por que metade das receitas de blog
+não roda, como descobrir o que existe de verdade no banco em que ela está mexendo — e como resolver o
+problema dela sem instalar nada.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma extensão: um pacote que acrescenta funções e tipos ao banco.</li>
+  <li>Como ler o catálogo: o que já está instalado e o que o servidor tem disponível.</li>
+  <li>O comando <code>create extension</code>, com <code>if not exists</code> e com <code>schema</code>.</li>
+  <li>Por que a receita de blog falha, e como reconhecer a mensagem certa no meio dela.</li>
+  <li>O que já vem pronto no PostgreSQL sem instalar nada: UUID e hash.</li>
+  <li>As extensões do pacote contrib e o que cada uma resolve.</li>
+  <li>Os cuidados: extensão é por banco, tem versão e precisa de permissão.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a receita que começa com erro</h2>
+
+<p>O problema da Ana é banal e importante: ela precisa de um número único para cada pedido, e não quer
+depender de o banco contar 1, 2, 3 — porque duas pessoas atendendo ao mesmo tempo podem pegar o mesmo
+número. A receita que ela encontrou na internet resolve isso com um identificador aleatório de 128 bits, o
+UUID, e manda instalar uma extensão antes de usá-lo.</p>
+
+<p>Ela cola o texto no painel do guia e recebe, na primeira linha, uma parede:</p>
+
+<pre class="term">ERROR:  extension "pgcrypto" is not available
+HINT:  The extension must first be installed on the system where
+PostgreSQL is running.</pre>
+
+<p>A reação natural é achar que digitou errado. Não digitou. A mensagem está dizendo outra coisa: a
+extensão existe no mundo PostgreSQL, mas <strong>não está instalada no servidor onde este banco roda</strong>.
+O <code>HINT</code> é literal — “a extensão primeiro precisa ser instalada no sistema onde o PostgreSQL
+roda”. Antes de entender o conserto, vale entender o mecanismo, porque ele explica de uma vez metade dos
+tutoriais que não funcionam.</p>
+
+<h2>2. O que é uma extensão</h2>
+
+<p>Pense na caixa de ferramentas da padaria. Ao comprar o forno, vieram junto a assadeira, a espátula e o
+pincel — o básico para assar. O bico de confeitar, a forma de pão de mel e o cortador de biscoito vêm em
+caixas separadas, que a loja vende à parte. Se a caixa do bico não estiver na prateleira, não adianta o
+caderno de receitas mandar usar o bico: ele simplesmente não existe ali.</p>
+
+<p>No PostgreSQL é igual. O banco já nasce com os tipos (<code>text</code>, <code>numeric</code>,
+<code>date</code>), os operadores, as funções de agregação e a linguagem <code>plpgsql</code>. O resto —
+funções criptográficas, busca por similaridade, tipos para guardar hora com fuso, indexação de texto — vem
+em <strong>extensões</strong>: pacotes de código que o administrador instala no servidor e habilita no
+banco. Uma extensão não é um programa que roda ao lado: é um conjunto de funções, tipos e operadores que
+passam a existir dentro do banco, como se tivessem nascido com ele.</p>
+
+<dl class="anatomy">
+<dt>extensão</dt>
+<dd>Pacote de objetos (funções, tipos, operadores, às vezes índices) que acrescenta capacidade ao banco.
+Exemplos: <code>pgcrypto</code>, <code>citext</code>, <code>pg_trgm</code>.</dd>
+<dt>contrib</dt>
+<dd>A coleção de extensões que acompanha o PostgreSQL, compilada junto com ele ou instalada pelo pacote
+<code>postgresql-contrib</code> da distribuição.</dd>
+<dt><code>create extension</code></dt>
+<dd>O comando que registra a extensão <em>neste banco</em>, criando os objetos dela no schema escolhido.</dd>
+<dt><code>pg_extension</code></dt>
+<dd>O catálogo das extensões instaladas no banco em que você está conectado. Uma linha por extensão.</dd>
+<dt><code>pg_available_extensions</code></dt>
+<dd>A lista do que o servidor tem disponível para instalar. Mostra também qual versão está instalada, se
+estiver.</dd>
+<dt>versão</dt>
+<dd>Toda extensão tem uma versão própria (1.0, 1.3, 1.6). Atualizações do PostgreSQL não atualizam as
+extensões sozinhas: isso é um comando à parte.</dd>
+</dl>
+
+<p>Uma consequência importante dessa arquitetura: como as extensões são arquivos no servidor, a lista do
+que você pode instalar depende de <em>como o servidor foi instalado</em>. Um servidor gerenciado na nuvem
+oferece uma lista; o seu computador oferece outra; o painel deste guia oferece uma lista mínima, com
+<code>plpgsql</code> só. Nada disso é defeito do seu SQL.</p>
+
+<h2>3. O catálogo: o que existe de verdade neste banco</h2>
+
+<p>Antes de escrever qualquer <code>create extension</code>, responda a duas perguntas no próprio banco: o
+que já está instalado aqui, e o que o servidor tem na prateleira. O comando abaixo usa o catálogo, e a
+primeira tentativa erra o nome da view por um “s” — um erro que todo mundo comete uma vez.</p>
+
+<div class="trypg" data-goal="texto:plpgsql | 1.0;;conta:select * from pg_available_extensions=1">
+  <p class="try-task">Liste a extensão já instalada neste banco e o que o servidor tem disponível para
+  instalar. São duas consultas de catálogo, um <code>select</code> cada.</p>
+<pre class="sql">select * from pg_extensions;
+</pre>
+<pre class="out">
+ERROR:  relation "pg_extensions" does not exist
+LINE 1: select * from pg_extensions
+                      ^
+</pre>
+<pre class="solucao">select extname, extversion
+from pg_extension;
+
+select name, default_version,
+       installed_version
+from pg_available_extensions;
+</pre>
+</div>
+
+<p>No painel, a lista tem uma linha só: <code>plpgsql | 1.0</code>. Num servidor de produção a mesma
+consulta devolve uma dúzia ou mais, e a diferença entre as duas views é o que mais confunde. A
+<code>pg_extension</code> responde “o que está ligado neste banco”. A <code>pg_available_extensions</code>
+responde “o que os arquivos do servidor permitem instalar” — por isso ela tem a coluna
+<code>installed_version</code>, que fica vazia quando a extensão está disponível mas não foi ligada no
+banco.</p>
+
+<pre class="term">loja=# select name, default_version,
+  installed_version
+from pg_available_extensions
+order by name;
+        name        | default_version | installed_version
+--------------------+-----------------+-------------------
+ citext             | 1.6             |
+ pg_trgm            | 1.6             |
+ pgcrypto           | 1.3             |
+ plpgsql            | 1.0             | 1.0
+ unaccent           | 1.1             |
+ uuid-ossp          | 1.1             |
+(6 rows)</pre>
+
+<p>A transcrição acima é de um servidor PostgreSQL de verdade com o pacote contrib instalado — não do
+painel do guia, que só tem <code>plpgsql</code>. Repare na coluna vazia: as cinco primeiras extensões estão
+disponíveis e <strong>não</strong> estão instaladas. É exatamente esse estado que faz a receita de blog
+falhar: o arquivo está lá, mas ninguém ligou a chave.</p>
+
+<h2>4. O comando <code>create extension</code></h2>
+
+<p>Ligar a chave é uma linha. A forma completa tem três partes opcionais que vale conhecer:</p>
+
+<pre class="file" data-file="extensoes.sql">-- o mais comum, e o mais seguro de repetir
+create extension if not exists pgcrypto;
+
+-- escolhendo o schema onde os objetos vão morar
+create extension pgcrypto with schema public;
+
+-- atualizando uma extensão já instalada
+alter extension pgcrypto update;
+</pre>
+
+<p>O <code>if not exists</code> não é enfeite: sem ele, rodar o script duas vezes dá
+<code>ERROR: extension "pgcrypto" already exists</code> e, num script de migração, isso aborta o resto.
+Com ele, a segunda execução não faz nada e o script segue. É a mesma ideia do <code>create table if not
+exists</code> que você já viu.</p>
+
+<p>O <code>with schema</code> decide onde as funções da extensão ficam. Por padrão, no schema
+<code>public</code> (ou naquele que estiver no <code>search_path</code>). Isso importa quando o banco tem
+schemas separados por assunto: a extensão instalada em <code>public</code> fica visível para todos, e
+instalada num schema próprio pode ficar restrita. Para quem está começando, o padrão serve.</p>
+
+<p>Duas regras práticas fecham o assunto. Primeira: extensão é <strong>por banco</strong>. Instalar no
+banco <code>loja</code> não instala no banco <code>postgres</code> nem no de testes — cada banco tem o seu
+catálogo <code>pg_extension</code>, e você precisa repetir o comando em cada um. Segunda: a maioria exige
+permissão de superusuário, mas as extensões marcadas como <em>trusted</em> — <code>pgcrypto</code>,
+<code>hstore</code>, <code>ltree</code>, <code>tablefunc</code> — podem ser instaladas por quem é dono do
+banco. É por isso que a receita da Ana funciona no servidor dela e não funciona num banco alheio.</p>
+
+<h2>5. Por que metade das receitas de blog não roda</h2>
+
+<p>Agora o caso concreto. A receita que a Ana copiou quer um identificador único por pedido e um hash para
+o comprovante. Ela usa <code>pgcrypto</code> para as duas coisas — e é aí que o tutorial envelhece, porque
+o PostgreSQL ganhou UUID nativo e funções de hash nativas. Rode a receita como está e veja o que o banco
+responde:</p>
+
+<div class="trypg" data-goal="texto:tamanho;;valor:select count(*) from pg_extension where extname = 'pgcrypto'=0">
+  <p class="try-task">A receita antiga tem duas linhas: instalar <code>pgcrypto</code> e chamar
+  <code>uuid_generate_v4()</code>. Gere o identificador do pedido <em>sem</em> instalar extensão nenhuma e
+  mostre o tamanho do texto gerado.</p>
+<pre class="sql">create extension pgcrypto;
+
+select uuid_generate_v4() as id;
+</pre>
+<pre class="out">
+ERROR:  extension "pgcrypto" is not available
+HINT:  The extension must first be installed on the system where PostgreSQL is running.
+ERROR:  function uuid_generate_v4() does not exist
+DETAIL:  There is no function of that name.
+LINE 1: select uuid_generate_v4() as id
+               ^
+</pre>
+<pre class="solucao">select gen_random_uuid() as id;
+
+select length(gen_random_uuid()::text)
+       as tamanho;
+</pre>
+</div>
+
+<p>O código inicial erra duas vezes, e cada erro ensina uma coisa. O primeiro,
+<code>extension "pgcrypto" is not available</code>, é o pacote fora do servidor. O segundo,
+<code>function uuid_generate_v4() does not exist</code>, é o nome antigo da função — ela morava na
+extensão <code>uuid-ossp</code>, que é outra que o servidor precisa ter. A receita é de 2015 e o mundo
+mudou: <code>gen_random_uuid()</code> está no PostgreSQL desde a versão 13, sem extensão, sem pacote
+extra, sem permissão especial.</p>
+
+<p>A solução mostra também o tamanho do texto: 36 caracteres, contando os quatro hífens, que é o formato
+canônico do UUID — oito dígitos, hífen, quatro, hífen, quatro, hífen, quatro, hífen, doze. Guarde a lição
+de leitura de saída: numa receita copiada, o primeiro erro costuma esconder o segundo. Se o
+<code>create extension</code> falha, o comando seguinte que depende dele também falha, e quem lê a tela
+rápido conclui que “o UUID não funciona no PostgreSQL”. Não é isso: é o nome da função que está
+desatualizado.</p>
+
+<p>Vale guardar o diagnóstico, porque ele vale para qualquer receita copiada. Quando um tutorial começa com
+<code>create extension</code> e falha com <code>is not available</code>, há três desfechos possíveis, e
+nenhum deles é “seu SQL está errado”: o servidor não tem o pacote contrib instalado; a extensão está no
+servidor mas falta habilitar neste banco; ou o recurso que a receita buscava já é nativo e a extensão virou
+desnecessária. Antes de culpar o texto, verifique em que banco você está e o que o catálogo responde.</p>
+
+<p>Há um quarto tropeço, que não gera mensagem de erro mas gera confusão: extensões que precisam ser
+carregadas na inicialização do servidor, antes de qualquer conexão. O caso famoso é a
+<code>pg_stat_statements</code>, a que mostra as consultas mais caras do banco. Nela não basta
+<code>create extension</code>: é preciso acrescentar o nome em
+<code>shared_preload_libraries</code> na configuração e reiniciar o servidor. Sem o reinício, a view existe
+e vem vazia. É mais um motivo para a receita de blog não se comportar igual em todo lugar — e um lembrete
+de que algumas coisas não se resolvem por SQL, por mais bem escrito que ele esteja.</p>
+
+<h2>6. O que já vem pronto, sem instalar nada</h2>
+
+<p>Ao contrário do que muitos tutoriais sugerem, o PostgreSQL moderno resolve sozinho boa parte do que
+antes exigia extensão. Três exemplos que aparecem toda semana: identificador aleatório, hash de conteúdo e
+senha de usuário. O hash é o caso mais instrutivo, porque a receita antiga usa <code>digest()</code> — que
+é do <code>pgcrypto</code> — e a função nativa se chama simplesmente <code>sha256()</code>.</p>
+
+<div class="trypg" data-goal="texto:7b2b3784;;texto:scram-sha-256">
+  <p class="try-task">Troque o <code>digest()</code> da receita pela função nativa de hash e confira que o
+  resultado é o mesmo SHA-256 de sempre. Depois veja como o próprio banco guarda as senhas dele.</p>
+<pre class="sql">select encode(digest('pao','sha256'),
+              'hex') as hex;
+
+select md5('pao') as md5;
+</pre>
+<pre class="out">
+ERROR:  function digest(unknown, unknown) does not exist
+DETAIL:  There is no function of that name.
+LINE 1: select encode(digest('pao','sha256'),
+                      ^
+md5
+--------------------------------
+655ae040aec1d7f78d790580c5ac37ab
+(1 row)
+</pre>
+<pre class="solucao">select encode(sha256('pao'::bytea),
+              'hex') as hex;
+
+select md5('pao') as md5;
+
+show password_encryption;
+</pre>
+</div>
+
+<p>O resultado do primeiro <code>select</code> é
+<code>7b2b378417138a99b73ef4d69262b7e703cacc2bf9f3ee176038bfe03904f4ca</code> — o mesmo que o comando
+<code>sha256sum</code> do Linux devolve para um arquivo com o conteúdo <code>pao</code>. O
+<code>'pao'::bytea</code> não é decoração: <code>sha256()</code> recebe bytes, não texto, e a conversão diz
+isso ao banco. O <code>encode(…, 'hex')</code> transforma o resultado binário na sequência de 64 dígitos
+hexadecimais que estamos acostumados a ver.</p>
+
+<pre class="term">password_encryption
+-------------------
+scram-sha-256
+(1 row)</pre>
+
+<p>Esse <code>show</code> é a resposta do próprio painel, e ele ensina algo que quase ninguém sabe: o
+PostgreSQL nunca guarda a senha de um usuário em texto. Ele guarda um hash SCRAM-SHA-256, e o
+<code>create role … password '…'</code> já faz esse hash na hora de gravar. Ou seja, na padaria, a senha do
+sistema de caixa não depende de a Ana instalar criptografia: o banco já faz a parte dele. O que a extensão
+<code>pgcrypto</code> acrescenta é outro tipo de coisa — <code>digest()</code>,
+<code>crypt()</code>, <code>gen_salt()</code> —, útil quando você precisa de bcrypt ou de hash configurável
+dentro do SQL.</p>
+
+<p>Uma nota honesta sobre o painel: qualquer comando de definição — <code>create table</code>,
+<code>create function</code>, <code>create extension</code> — aparece na saída dele com o rótulo
+<code>CREATE TABLE</code>. É só o rótulo do simulador, não o comando que você rodou. Confie no catálogo:
+se a extensão está em <code>pg_extension</code>, ela foi instalada.</p>
+
+<h2>7. As extensões do pacote contrib</h2>
+
+<p>Não é preciso decorar a lista, mas reconhecer os nomes ajuda a saber o que procurar quando o problema
+aparece. As sete abaixo são as que mais aparecem em receitas e documentação:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Extensões comuns do pacote contrib</caption>
+<thead><tr><th>Extensão</th><th>O que traz</th><th>Problema típico que resolve</th></tr></thead>
+<tbody>
+<tr><td><code>pgcrypto</code></td><td><code>digest</code>, <code>crypt</code>, <code>gen_salt</code>, <code>gen_random_bytes</code></td><td>Hash configurável, bcrypt, bytes aleatórios</td></tr>
+<tr><td><code>uuid-ossp</code></td><td><code>uuid_generate_v1</code>, <code>v4</code>, <code>v5</code></td><td>UUID — hoje o nativo <code>gen_random_uuid</code> cobre o caso comum</td></tr>
+<tr><td><code>citext</code></td><td>tipo <code>citext</code>, texto que ignora maiúsculas</td><td>E-mail e apelido únicos sem <code>lower()</code> em todo lugar</td></tr>
+<tr><td><code>unaccent</code></td><td><code>unaccent()</code>, tira acento</td><td>Busca por “pao” encontrar “pão”</td></tr>
+<tr><td><code>pg_trgm</code></td><td>trigramas, similaridade e índice GIN/GiST</td><td>Busca “parecida com”, tolerar erro de digitação</td></tr>
+<tr><td><code>hstore</code></td><td>tipo chave-valor</td><td>Atributos variáveis antes de existir <code>jsonb</code></td></tr>
+<tr><td><code>postgres_fdw</code></td><td>acesso a tabelas de outro servidor</td><td>Ler dados da filial que tem banco próprio</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Fora do contrib, o nome mais famoso é o <code>postgis</code>, que dá ao banco o vocabulário de mapas:
+pontos, distâncias, polígonos. Ele não vem no pacote do PostgreSQL — exige instalação própria e, em
+servidor gerenciado, costuma ser oferecido à parte. Se um tutorial manda
+<code>create extension postgis</code> e a resposta é <code>is not available</code>, o caminho não é
+desistir do SQL: é pedir ao administrador, exatamente como a Ana fez com o <code>pgcrypto</code>.</p>
+
+<p>Repare que <code>pg_trgm</code> e <code>unaccent</code> são as duas metades da busca “do jeito que o
+cliente digita”: uma tira o acento, a outra tolera letra trocada. Nenhuma das duas está no painel do guia,
+então numa aula futura elas aparecem como conceito e como transcrição de servidor real — a mesma regra
+desta aula: o que não roda no painel não é inventado, é dito.</p>
+
+<h2>8. Os cuidados que economizam uma tarde</h2>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que o <code>create extension</code> faz e o que ele não faz</caption>
+<thead><tr><th>Ação</th><th>Faz?</th><th>Observação</th></tr></thead>
+<tbody>
+<tr><td>Cria as funções no banco atual</td><td>Sim</td><td>Uma linha em <code>pg_extension</code> e os objetos no schema</td></tr>
+<tr><td>Vale para os outros bancos do servidor</td><td>Não</td><td>Cada banco tem o seu catálogo; repita o comando</td></tr>
+<tr><td>Baixa o pacote da internet</td><td>Não</td><td>Os arquivos precisam estar instalados no servidor</td></tr>
+<tr><td>Atualiza sozinha com o PostgreSQL</td><td>Não</td><td>Use <code>alter extension … update</code> depois de atualizar o servidor</td></tr>
+<tr><td>Pode ser removida com <code>drop extension</code></td><td>Sim</td><td>Leva junto os objetos dela; quem usa as funções para de funcionar</td></tr>
+<tr><td>É segura de rodar em script de migração</td><td>Com <code>if not exists</code></td><td>Sem isso, a segunda execução dá erro</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O item do <code>drop extension</code> merece atenção. Remover uma extensão apaga as funções dela, e não
+há aviso sobre colunas que usam o tipo <code>citext</code> ou índices criados com <code>pg_trgm</code>: os
+objetos dependentes impedem a remoção, e você recebe
+<code>cannot drop extension … because other objects depend on it</code>, com a lista do que depende. Leia a
+lista antes de responder <code>cascade</code> — o <code>cascade</code> apaga junto, e “junto” pode incluir
+uma coluna com dados.</p>
+
+<p>E o cuidado que não é técnico: extensão é código que roda dentro do seu banco, com os seus privilégios.
+Instalar uma extensão de origem desconhecida é como aceitar um bolo de cozinha que você não viu — o pacote
+contrib que vem com o PostgreSQL é confiável porque é distribuído junto; qualquer outra coisa merece uma
+pergunta antes. Em servidor gerenciado, normalmente só a lista aprovada pelo provedor pode ser instalada,
+o que resolve o problema por você.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">“Funcionou na minha máquina e não funciona no servidor”</p>
+<p>O clássico. A Ana testou a receita no notebook, onde o PostgreSQL foi instalado com o pacote contrib, e
+ao subir para o servidor da loja recebeu <code>extension "pgcrypto" is not available</code>. O SQL está
+certo; o servidor é que não tem o arquivo. A saída é do administrador: instalar o pacote do contrib
+(<code>postgresql-contrib</code> na maioria das distribuições) e reiniciar. Enquanto isso não acontece, a
+alternativa é usar o que é nativo — <code>gen_random_uuid()</code> e <code>sha256()</code> resolvem a
+maioria dos casos que a receita copiada buscava.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A extensão foi instalada no banco errado</p>
+<p>O time rodou <code>create extension citext;</code> conectado ao banco <code>postgres</code> e depois
+estranhou o erro <code>type "citext" does not exist</code> na aplicação, que usa o banco
+<code>loja</code>. Extensão é por banco: o catálogo <code>pg_extension</code> é local. A conferência é
+rápida — conecte no banco certo e rode <code>select extname from pg_extension;</code>. Se o nome não
+aparece, não está instalada ali, por mais que o colega jure que rodou o comando.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O acento saiu da busca, mas o índice não pode ser criado</p>
+<p>A equipe instalou <code>unaccent</code> e tentou criar um índice em <code>unaccent(nome)</code> para
+acelerar a busca. O banco recusou com <code>functions in index expression must be marked IMMUTABLE</code>:
+<code>unaccent()</code> depende de um dicionário que pode ser trocado, então não é imutável, e índice exige
+função imutável — o mesmo motivo que você viu ao falar de índices em expressão. O contorno conhecido é
+embrulhar a chamada numa função própria marcada <code>immutable</code>, o que também congela o dicionário
+usado. É assunto de quem já escreve funções — a próxima aula do guia.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>create extension pgcrypto;</code> realmente
+faz?</p>
+<label><input type="radio" name="q1"> baixa a extensão da internet e a instala no servidor</label>
+<label><input type="radio" name="q1"> habilita no banco atual os objetos da extensão, que já estão no servidor</label>
+<label><input type="radio" name="q1"> cria uma tabela chamada <code>pgcrypto</code> com as funções dentro</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. A mensagem é <code>extension "pgcrypto" is not
+available</code>. Qual é o problema?</p>
+<label><input type="radio" name="q2"> o nome da extensão está escrito errado no seu SQL</label>
+<label><input type="radio" name="q2"> falta permissão de <code>select</code> na tabela <code>pg_extension</code></label>
+<label><input type="radio" name="q2"> os arquivos da extensão não estão instalados no servidor</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Para gerar um UUID num PostgreSQL 19, o que é
+necessário?</p>
+<label><input type="radio" name="q3"> nada: <code>gen_random_uuid()</code> é nativo</label>
+<label><input type="radio" name="q3"> instalar <code>uuid-ossp</code> em todos os casos</label>
+<label><input type="radio" name="q3"> instalar <code>pgcrypto</code> em todos os casos</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<p>A Ana quer que a busca do site encontre “pão” quando o cliente digita “pao”. A extensão que tira acento
+no servidor dela se chama <code>unaccent</code>. Complete o comando de um jeito que ele possa rodar duas
+vezes sem dar erro.</p>
+<div class="ex-code">create extension if not exists <input data-answer="unaccent" placeholder="...">;</div>
+<p class="ex-dica">Dica: é uma palavra em inglês, toda minúscula, sem aspas e sem parênteses — o mesmo nome
+que apareceria na coluna <code>name</code> de <code>pg_available_extensions</code>.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Extensão é um pacote de funções e tipos que o PostgreSQL entrega à parte, como o bico de confeitar da
+padaria: só funciona se estiver na prateleira do servidor <em>e</em> se alguém ligar a chave no banco. A
+chave é <code>create extension if not exists nome;</code>, que registra a extensão no banco atual — um
+banco por vez, porque o catálogo é local.</p>
+
+<p>O diagnóstico se faz no catálogo, não no chute: <code>pg_extension</code> diz o que está instalado
+neste banco, <code>pg_available_extensions</code> diz o que o servidor tem disponível. Quando a mensagem é
+<code>is not available</code>, o problema está no servidor, não no seu SQL. Quando é
+<code>already exists</code>, falta <code>if not exists</code>.</p>
+
+<p>E antes de instalar qualquer coisa, pergunte se o recurso já é nativo. UUID e SHA-256, que eram
+território do <code>pgcrypto</code>, hoje são funções comuns do banco — e a senha do usuário já é guardada
+como hash SCRAM-SHA-256 sem que ninguém precise instalar nada. Na próxima aula, a Ana escreve a primeira
+função dela em <code>plpgsql</code> e descobre como um gatilho mantém a data de atualização sozinha.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

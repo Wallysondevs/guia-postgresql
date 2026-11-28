@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B-tree | Guia PostgreSQL</title>
+<meta name="description" content="A B-tree é o índice padrão do PostgreSQL: como ela acha valores por igualdade e por faixa, por que já entrega os dados em ordem e por que o prefixo do texto importa.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">B-tree</span></h1>
+<p class="intro">Na aula anterior a Ana criou o primeiro índice e viu o plano trocar de varredura para
+índice. Agora a pergunta é outra: por que esse índice resolve tanto uma busca por valor exato quanto
+uma busca por intervalo de datas, e ainda entrega as linhas em ordem? A resposta tem nome — B-tree — e
+é a estrutura que o <code>create index</code> usa quando você não pede outra coisa. Nesta aula ela
+entende como a árvore é organizada, por que a ordem é o segredo, o que é um <em>bitmap</em> no meio do
+caminho, e por que buscar um pedaço do meio do texto não tem nada a ver com buscar o começo.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma B-tree e por que ela é balanceada.</li>
+  <li>Por que ela é o índice padrão — e o que acontece se você não disser nada.</li>
+  <li>Como um mesmo índice atende igualdade e intervalo.</li>
+  <li>O que é <code>Bitmap Index Scan</code> e quando ele aparece.</li>
+  <li>Como o índice evita o <code>Sort</code> num <code>order by</code>.</li>
+  <li>Por que o prefixo do texto importa, e o que a colação tem a ver com isso.</li>
+  <li>O que uma B-tree não faz — e quando outro tipo de índice é a resposta.</li>
+</ul>
+</div>
+
+<h2>1. A cena: procurar uma faixa, não uma palavra</h2>
+
+<p>A Ana quer duas coisas esta semana. A primeira é um relatório: quanto a padaria vendeu entre 1º e
+10 de fevereiro. A segunda é a lista dos cinco dias mais recentes de movimento, para conferir o caixa.
+Repare que nenhuma das duas perguntas é “qual é o valor exatamente tal”. São perguntas de faixa e de
+ordem — e é aí que o índice da aula passada mostra o que sabe fazer.</p>
+
+<pre class="file" data-file="relatorio.sql">select sum(total) from vendas
+where dia between '2026-02-01' and '2026-02-10';</pre>
+
+<p>Um índice remissivo de livro, daqueles em ordem alfabética no fim do volume, só ajuda quando você
+sabe a palavra exata. A lista telefônica é diferente: como está ordenada por nome, você acha tanto um
+nome exato quanto todos os “Silva” de uma vez, e ainda lê os nomes em ordem. O índice que o PostgreSQL
+cria por padrão é desse segundo tipo: mantém os valores ordenados de um jeito que permite entrar pelo
+meio e caminhar para os lados.</p>
+
+<h2>2. O que é uma B-tree</h2>
+
+<p>B-tree quer dizer “árvore balanceada” (o B não é de “binary”). A imagem é uma árvore invertida: no
+topo, uma página raiz com chaves ordenadas; abaixo dela, páginas internas; embaixo, as folhas, que
+guardam os valores e o endereço da linha correspondente na tabela. Para achar um valor, o banco
+compara com as chaves da raiz, escolhe o galho certo, desce um nível, repete — e chega à folha.</p>
+
+<p>O “balanceada” é a parte importante: todas as folhas ficam na mesma profundidade. Isso garante que
+toda busca percorra o mesmo número de páginas, e esse número é pequeno. Uma B-tree com três níveis
+guarda milhões de entradas, porque cada página guarda centenas de chaves. É por isso que a busca por
+índice custa poucas leituras, independentemente do tamanho da tabela — enquanto a varredura custa
+proporcionalmente ao número de linhas.</p>
+
+<p>Nas folhas, as entradas ficam em ordem e ligadas umas às outras, como uma fita. Essa ligação é o que
+permite responder “todos os dias entre 1º e 10 de fevereiro”: o banco desce a árvore até o primeiro
+dia do intervalo e depois caminha pela fita até o último. Sem a fita, ele teria que voltar à raiz para
+cada valor procurado. Com ela, a faixa inteira é lida em sequência.</p>
+
+<dl class="anatomy">
+<dt>b-tree</dt>
+<dd>Árvore balanceada e ordenada, com chaves nas páginas internas e entradas nas folhas. O índice
+padrão do PostgreSQL.</dd>
+<dt>página</dt>
+<dd>A unidade em que o banco lê e grava, normalmente 8 kB. Um índice é um conjunto de páginas
+ligadas.</dd>
+<dt>balanceada</dt>
+<dd>Todas as folhas na mesma profundidade: toda busca percorre o mesmo número de páginas.</dd>
+<dt>bitmap index scan</dt>
+<dd>Primeiro passo do plano que coleta as posições encontradas no índice e as organiza por página da
+tabela, antes de ler os dados.</dd>
+<dt>index only scan</dt>
+<dd>Quando a consulta pede só colunas que estão no índice e o banco não precisa visitar a tabela.</dd>
+</dl>
+
+<h2>3. É o índice padrão</h2>
+
+<p>Quando você escreve <code>create index</code> sem dizer o método, o PostgreSQL usa B-tree. As duas
+linhas abaixo fazem exatamente a mesma coisa:</p>
+
+<pre class="file" data-file="indices.sql">create index vendas_dia_idx on vendas (dia);
+create index vendas_dia_idx on vendas using btree (dia);</pre>
+
+<p>Escrever <code>using btree</code> é opcional e serve para deixar a intenção explícita. O
+<code>using</code> só vira obrigatório quando você quer outro método: <code>hash</code>, que só atende
+igualdade; <code>gin</code>, para arrays, <code>jsonb</code> e busca em texto; <code>gist</code> e
+<code>brin</code>, para casos específicos de dados geométricos e tabelas gigantes ordenadas pelo tempo.
+Para número, texto, data e a maioria dos tipos comuns, B-tree é a resposta — e é o que a chave primária
+e a constraint <code>unique</code> usam por trás.</p>
+
+<p>Para ver o método por trás de um índice já criado, o catálogo <code>pg_indexes</code> é o
+lugar: a coluna <code>indexdef</code> guarda o comando que criou o índice, com o <code>USING</code>
+incluído.</p>
+
+<pre class="term">loja=# select indexname, indexdef from pg_indexes
+loja-# where tablename = 'vendas' order by 1;
+ indexname      |                                  indexdef
+----------------+------------------------------------------------------------------
+ vendas_dia_idx | CREATE INDEX vendas_dia_idx ON public.vendas USING btree (dia)
+ vendas_pkey    | CREATE UNIQUE INDEX vendas_pkey ON public.vendas USING btree (id)
+(2 rows)</pre>
+
+<p>Os dois índices da tabela de vendas usam o mesmo método: o que veio de graça com a chave primária
+e o que foi criado à mão na coluna <code>dia</code>. É a resposta para a pergunta “que tipo de índice
+é esse?” — e, quando alguém cria um <code>gin</code> ou um <code>hash</code>, é aqui que a diferença
+aparece.</p>
+
+<p>Ela atende os operadores de comparação que você já conhece: igualdade, maior, menor, entre, e a
+ordenação. A tabela abaixo resume o que esperar.</p>
+
+<h2>4. Igualdade e intervalo com o mesmo índice</h2>
+
+<p>Aqui está o pulo do gato. Um índice B-tree em <code>vendas (dia)</code> serve para três perguntas
+diferentes: “o que aconteceu no dia 5?”, “o que aconteceu entre os dias 1 e 10?” e “quais os últimos
+cinco dias?”. A estrutura é a mesma; muda só a forma de percorrer.</p>
+
+<div class="trypg" data-goal="existe:indice:vendas_dia_idx;;texto:Bitmap Index Scan">
+  <p class="try-task">O relatório de fevereiro varre mil vendas para achar as de dez dias. Crie o
+  índice em <code>vendas (dia)</code>, recalcule as estatísticas e veja o plano mudar.</p>
+<pre class="sql">create table vendas (id serial primary key, dia date, total numeric(10,2));
+insert into vendas (dia, total)
+select date '2026-01-01' + (g % 60), round((g % 40)::numeric + 1.00, 2)
+from generate_series(1, 1000) g;
+analyze vendas;
+
+explain select * from vendas
+where dia between '2026-02-01' and '2026-02-10';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1000
+ANALYZE
+QUERY PLAN
+-----------------------------------------------------------------------
+Seq Scan on vendas  (cost=0.00..21.00 rows=170 width=13)
+  Filter: ((dia &gt;= '2026-02-01'::date) AND (dia &lt;= '2026-02-10'::date))
+(2 rows)
+</pre>
+<pre class="solucao">create table vendas (id serial primary key, dia date, total numeric(10,2));
+insert into vendas (dia, total)
+select date '2026-01-01' + (g % 60), round((g % 40)::numeric + 1.00, 2)
+from generate_series(1, 1000) g;
+analyze vendas;
+
+create index vendas_dia_idx on vendas (dia);
+analyze vendas;
+
+explain select * from vendas
+where dia between '2026-02-01' and '2026-02-10';</pre>
+</div>
+
+<p>O plano que apareceu tem dois passos: <code>Bitmap Index Scan on vendas_dia_idx</code> e, acima
+dele, <code>Bitmap Heap Scan on vendas</code>. O primeiro percorre a árvore e anota as posições das
+linhas que casam; o segundo usa essas posições para ler a tabela. O nome “bitmap” é literal: o banco
+monta um mapa de páginas e as visita em ordem física, em vez de saltar de uma para outra conforme o
+índice manda.</p>
+
+<p>Por que não ir direto pelo índice, linha a linha? Porque o relatório devolve muitas linhas. Se a
+consulta devolvesse uma linha só, o plano provavelmente seria <code>Index Scan</code>, que vai ao
+índice e à tabela para cada linha encontrada. Quando a condição casa com uma fatia grande, o bitmap
+sai mais barato: lê cada página uma vez só. Os dois são planos legítimos, e o planejador escolhe pelo
+custo — não por preferência.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os quatro planos que aparecem nesta aula</caption>
+<thead><tr><th>Plano</th><th>O que faz</th><th>Quando aparece</th></tr></thead>
+<tbody>
+<tr><td><code>Seq Scan</code></td><td>lê a tabela inteira, linha por linha</td><td>sem índice útil, tabela pequena ou condição que casa com quase tudo</td></tr>
+<tr><td><code>Index Scan</code></td><td>desce o índice e busca cada linha na tabela</td><td>poucas linhas casando</td></tr>
+<tr><td><code>Bitmap Index Scan</code> + <code>Bitmap Heap Scan</code></td><td>anota as posições no índice e lê as páginas em ordem física</td><td>uma fatia média ou grande das linhas</td></tr>
+<tr><td><code>Index Only Scan</code></td><td>responde só com o índice, sem visitar a tabela</td><td>a consulta pede apenas colunas do índice</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vale guardar essa lista: nas próximas aulas, reconhecer o nome do nó é metade do diagnóstico. O
+outro tanto é saber que a escolha entre eles é do planejador, feita por custo estimado — e que o custo
+depende do tamanho da tabela e de quantas linhas a condição deve devolver.</p>
+
+<h2>5. A ordem já está pronta</h2>
+
+<p>No terminal, a busca por um único dia sai assim:</p>
+
+<pre class="term">loja=# explain select * from vendas where dia = '2026-02-05';
+                                     QUERY PLAN
+----------------------------------------------------------------------------------
+ Bitmap Heap Scan on vendas  (cost=4.28..10.49 rows=17 width=13)
+   Recheck Cond: (dia = '2026-02-05'::date)
+   -&gt;  Bitmap Index Scan on vendas_dia_idx  (cost=4.28..4.28 rows=17 width=0)
+         Index Cond: (dia = '2026-02-05'::date)
+(4 rows)</pre>
+
+<p>A linha <code>Index Cond</code> é o que a árvore resolveu; o <code>Recheck Cond</code> é a
+conferência que o banco faz na própria linha depois de buscá-la, porque o mapa de posições diz onde
+procurar, não garante o valor. Repare que a igualdade usou o mesmo índice da faixa: a estrutura não
+muda, só o caminho percorrido.</p>
+
+<p>Como a B-tree guarda os valores ordenados, um <code>order by</code> nessa coluna pode sair de graça:
+o banco só percorre o índice na ordem em que ele já está. E, se a consulta pedir apenas colunas que
+existem no índice, nem precisa visitar a tabela.</p>
+
+<div class="trypg" data-goal="existe:indice:vendas_dia_idx;;texto:Index Only Scan">
+  <p class="try-task">A lista dos cinco dias mais recentes é montada ordenando mil linhas. Crie o
+  índice em <code>vendas (dia)</code> e confira: o <code>Sort</code> desaparece e a tabela nem é
+  visitada.</p>
+<pre class="sql">create table vendas (id serial primary key, dia date, total numeric(10,2));
+insert into vendas (dia, total)
+select date '2026-01-01' + (g % 60), round((g % 40)::numeric + 1.00, 2)
+from generate_series(1, 1000) g;
+analyze vendas;
+
+explain select dia from vendas
+order by dia limit 5;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1000
+ANALYZE
+QUERY PLAN
+--------------------------------------------------------------------
+Limit  (cost=32.61..32.62 rows=5 width=4)
+  -&gt;  Sort  (cost=32.61..35.11 rows=1000 width=4)
+        Sort Key: dia
+        -&gt;  Seq Scan on vendas  (cost=0.00..16.00 rows=1000 width=4)
+(4 rows)
+</pre>
+<pre class="solucao">create table vendas (id serial primary key, dia date, total numeric(10,2));
+insert into vendas (dia, total)
+select date '2026-01-01' + (g % 60), round((g % 40)::numeric + 1.00, 2)
+from generate_series(1, 1000) g;
+analyze vendas;
+
+create index vendas_dia_idx on vendas (dia);
+analyze vendas;
+
+explain select dia from vendas
+order by dia limit 5;</pre>
+</div>
+
+<p>Antes, o plano tinha um <code>Sort</code> no topo: o banco leu as mil linhas, ordenou tudo e só
+então pegou cinco. Depois, o plano passou a ser <code>Index Only Scan using vendas_dia_idx</code> — sem
+<code>Sort</code>, sem visita à tabela. O “only” é isso: todas as colunas pedidas
+(<code>dia</code>, no caso) estão no índice, então a tabela fica de fora. Se a consulta pedisse
+<code>total</code> ou <code>*</code>, o plano voltaria a buscar as linhas.</p>
+
+<p>Há uma pegadinha que vale conhecer agora: o <code>Index Only Scan</code> só é realmente barato
+quando as páginas da tabela estão marcadas como “todas visíveis” — o que o <code>vacuum</code> faz.
+Numa tabela que acabou de receber muita linha, o banco pode preferir o outro caminho até a limpeza
+passar. Isso é normal e não indica erro no índice.</p>
+
+<h2>6. Texto, prefixo e colação</h2>
+
+<p>B-tree em texto compara os valores como um dicionário compara palavras: letra por letra. Por isso
+ela consegue responder “todos os nomes que começam com <code>Pão 500</code>”: desce até o primeiro que
+cabe nesse começo e caminha até sair dele. É o prefixo virando faixa.</p>
+
+<div class="trypg" data-goal="texto:Index Scan">
+  <p class="try-task">Esta busca usa <code>like '%500%'</code> — pedaço do meio — e o índice na coluna
+  <code>nome</code> não é aproveitado. Troque o padrão por um prefixo <code>'Pão 500%'</code> e veja o
+  <code>Index Scan</code> aparecer.</p>
+<pre class="sql">create table catalogo (id serial primary key, nome text, preco numeric(8,2));
+insert into catalogo (nome, preco)
+select 'Pão ' || g, round((g % 90)::numeric + 0.50, 2)
+from generate_series(1, 1000) g;
+analyze catalogo;
+create index catalogo_nome_idx on catalogo (nome);
+analyze catalogo;
+
+explain select * from catalogo where nome like '%500%';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1000
+ANALYZE
+CREATE INDEX
+ANALYZE
+QUERY PLAN
+--------------------------------------------------------
+Seq Scan on catalogo  (cost=0.00..19.50 rows=1 width=18)
+  Filter: (nome ~~ '%500%'::text)
+(2 rows)
+</pre>
+<pre class="solucao">create table catalogo (id serial primary key, nome text, preco numeric(8,2));
+insert into catalogo (nome, preco)
+select 'Pão ' || g, round((g % 90)::numeric + 0.50, 2)
+from generate_series(1, 1000) g;
+analyze catalogo;
+create index catalogo_nome_idx on catalogo (nome);
+analyze catalogo;
+
+explain select * from catalogo where nome like 'Pão 500%';</pre>
+</div>
+
+<p>Com <code>%500%</code>, o padrão não tem começo definido: qualquer nome pode casar, e o único caminho
+é testar todas as linhas. Com <code>'Pão 500%'</code>, o banco sabe que a resposta está numa faixa
+contínua do índice e entra por ela. A regra vale para qualquer busca de texto: <strong>o que vem antes
+do primeiro curinga é o que dá ponto de partida</strong>.</p>
+
+<p>Existe uma ressalva que só aparece em servidor de verdade. A ordem que a B-tree usa é a da
+<em>colação</em> do banco, não a ordem dos bytes. Num banco criado com locale
+<code>pt_BR.UTF-8</code>, “Água” e “Azeitona” se ordenam de um jeito que depende das regras do
+português, e o planejador não consegue transformar <code>like 'Pão%'</code> em faixa sem uma ajuda.
+A ajuda é criar o índice com <code>text_pattern_ops</code>:</p>
+
+<pre class="file" data-file="indice-texto.sql">create index catalogo_nome_idx on catalogo (nome text_pattern_ops);</pre>
+
+<p>Essa variante ordena byte a byte, que é exatamente o que o <code>like 'x%'</code> precisa. O motor
+do guia roda com colação C, a ordem dos bytes, então lá o índice normal já resolve — mas, quando você
+levar o mesmo código para um servidor em português, verifique se o plano continua usando o índice para
+busca por prefixo. Se não estiver usando, é essa a explicação.</p>
+
+<h2>7. O prefixo também manda em índice de várias colunas</h2>
+
+<p>Uma B-tree pode ser criada sobre mais de uma coluna, e a ordem em que elas são declaradas vira a
+ordem de comparação: primeiro a primeira, depois a segunda como desempate. Isso significa que um índice
+<code>(cliente_id, feito_em)</code> serve para procurar por <code>cliente_id</code>, para procurar por
+<code>cliente_id</code> e <code>feito_em</code>, mas não serve para procurar só por
+<code>feito_em</code> — o segundo campo só é útil depois que o primeiro foi fixado.</p>
+
+<p>É a mesma lógica da lista telefônica: ordenada por sobrenome e depois por nome, ela acha “Silva,
+Ana” e acha todos os “Silva”, mas não acha todos os “Ana”. A próxima aula trata desse índice composto
+em detalhe, com a regra do prefixo à esquerda e um plano que nem toca na tabela.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que uma B-tree atende</caption>
+<thead><tr><th>Condição</th><th>Atende?</th><th>Como</th></tr></thead>
+<tbody>
+<tr><td><code>where dia = '2026-02-05'</code></td><td>sim</td><td>desce a árvore até a chave</td></tr>
+<tr><td><code>where dia between '2026-02-01' and '2026-02-10'</code></td><td>sim</td><td>acha o início e caminha pelas folhas</td></tr>
+<tr><td><code>where dia &gt; '2026-02-20'</code></td><td>sim</td><td>mesma caminhada, sem limite superior</td></tr>
+<tr><td><code>where dia in ('2026-02-01','2026-02-09')</code></td><td>sim</td><td>duas descidas curtas, ou bitmap</td></tr>
+<tr><td><code>order by dia</code></td><td>sim</td><td>a ordem já é a do índice</td></tr>
+<tr><td><code>where nome like 'Pão 500%'</code></td><td>sim</td><td>prefixo vira faixa (com <code>text_pattern_ops</code> se a colação não for C)</td></tr>
+<tr><td><code>where nome like '%500%'</code></td><td>não</td><td>sem ponto de partida, sobra a varredura</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. O que a B-tree não faz</h2>
+
+<p>Três coisas escapam da B-tree, e é bom saber antes de culpar o índice. A primeira: busca por pedaço
+do meio do texto, como acabamos de ver. Para isso existem índices <code>gin</code> com trigramas, que
+são outro assunto. A segunda: comparar o resultado de uma função ou conta. Se a condição é
+<code>where lower(nome) = 'pão 500'</code> ou <code>where total * 1.1 &gt; 50</code>, o banco precisa
+calcular o valor em cada linha; o índice em <code>nome</code> ou <code>total</code> não ajuda. A saída
+é o índice de expressão, que guarda o resultado do cálculo.</p>
+
+<p>A terceira: a B-tree não substitui a escrita. Cada <code>insert</code> precisa colocar a entrada na
+posição certa da árvore, e cada <code>update</code> de coluna indexada precisa mover a entrada. É o
+preço que já foi medido na aula passada, e ele não muda de acordo com o tipo de índice: qualquer
+estrutura ordenada paga pedágio a cada gravação.</p>
+
+<p>Sobre o método de estudo: o motor do guia é um PostgreSQL de verdade compilado para o navegador,
+com tabelas de milhares de linhas. Os planos são planos reais do planejador, mas os custos são de um
+banco pequeno — não são números de produção. O que se transporta é o critério: igualdade e faixa caem
+na mesma árvore, ordem sai de graça, prefixo é faixa e meio-do-texto não é.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que ficou três vezes mais rápido</p>
+<p>O fechamento mensal da Ana somava as vendas por faixa de datas e levava alguns segundos. Havia
+índice em <code>id</code> e em <code>cliente_id</code>, mas nada em <code>dia</code> — a coluna do
+<code>where</code>. Criado o índice em <code>vendas (dia)</code>, o plano passou a usar
+<code>Bitmap Index Scan</code> e o relatório deixou de ler a tabela inteira. Nenhuma linha de SQL do
+relatório mudou.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A lista que parou de ordenar</p>
+<p>A tela de “últimos movimentos” pedia os cinco dias mais recentes e mostrava tudo em ordem. O
+<code>explain</code> revelava um <code>Sort</code> seguido de varredura: mil linhas lidas para
+devolver cinco. Com o índice em <code>dia</code> e a consulta pedindo só a coluna indexada, o plano
+virou <code>Index Only Scan</code> — a ordem veio pronta da árvore e a tabela nem foi visitada.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O prefixo que não funcionou no servidor</p>
+<p>O mesmo <code>like 'Pão 500%'</code> que usava índice na máquina de testes voltou a varrer no
+servidor de produção. A diferença estava na colação: o banco de produção foi criado em
+<code>pt_BR.UTF-8</code>, e a B-tree estava ordenada pelas regras do português. Recriar o índice com
+<code>text_pattern_ops</code> resolveu — e o teste passou a ser sempre “olhe o plano”, não “olhe o
+SQL”.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. Por que a B-tree é dita balanceada?</p>
+<label><input type="radio" name="q1"> porque todas as folhas ficam na mesma profundidade, então toda busca percorre o mesmo número de páginas</label>
+<label><input type="radio" name="q1"> porque divide as linhas igualmente entre duas tabelas</label>
+<label><input type="radio" name="q1"> porque só aceita valores positivos</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Um índice B-tree em <code>vendas (dia)</code> atende qual conjunto de consultas?</p>
+<label><input type="radio" name="q2"> só igualdade: <code>where dia = '2026-02-05'</code></label>
+<label><input type="radio" name="q2"> só ordenação: <code>order by dia</code></label>
+<label><input type="radio" name="q2"> igualdade, intervalo e ordenação pela coluna <code>dia</code></label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Por que <code>where nome like '%500%'</code> não usa o índice?</p>
+<label><input type="radio" name="q3"> porque o <code>like</code> nunca usa índice</label>
+<label><input type="radio" name="q3"> porque o padrão não tem começo definido, e não há ponto de partida na árvore</label>
+<label><input type="radio" name="q3"> porque o índice foi criado com <code>text_pattern_ops</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">create index vendas_dia_idx on vendas using <input data-answer="btree"> (dia);</div>
+<p class="ex-dica">Dica: é o método que atende igualdade, intervalo e ordem — e que o
+<code>create index</code> usa quando você não escreve nada.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>B-tree é uma árvore balanceada e ordenada: todas as folhas na mesma profundidade, entradas em ordem
+e ligadas em sequência. Ela é o índice padrão do PostgreSQL — <code>create index</code> sem
+<code>using</code> cria uma — e também o que está por trás da chave primária e do <code>unique</code>.
+O mesmo índice atende igualdade, intervalo e ordenação pela coluna, porque basta descer até o ponto
+certo e caminhar pelas folhas.</p>
+
+<p>No plano, isso aparece como <code>Index Scan</code> para poucas linhas, <code>Bitmap Index Scan</code>
+mais <code>Bitmap Heap Scan</code> quando a condição casa com uma fatia grande, e
+<code>Index Only Scan</code> quando a consulta pede só colunas do índice — caso em que o
+<code>Sort</code> também desaparece. Prefixo de texto vira faixa; pedaço do meio, não. Em servidor com
+colação em português, prefixo pode exigir <code>text_pattern_ops</code>. E a ordem das colunas de um
+índice composto é o assunto da próxima aula.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CHECK e UNIQUE | Guia PostgreSQL</title>
+<meta name="description" content="CHECK e UNIQUE na prática: a expressão que olha a linha, o que o check não consegue ver, unique simples e composto, o nulo que escapa e o índice único funcional.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>CHECK e <span class="hl">UNIQUE</span>: as duas regras do dia a dia</h1>
+<p class="intro">A Ana criou uma promoção na padaria: “bolo de fubá com 20% de desconto”. Na hora de
+cadastrar, digitou <code>20.00</code> no campo de desconto em reais e o banco aceitou — um desconto maior
+que o preço do bolo. Na mesma semana, descobriu que a cliente Ana estava cadastrada duas vezes, uma com
+<code>ana@loja.test</code> e outra com <code>ANA@loja.test</code>, e a coluna tinha
+<code>unique</code>. Nesta aula ela aprende as duas regras que resolvem esses dois casos:
+<code>check</code>, que confere uma expressão na própria linha, e <code>unique</code>, que proíbe
+repetição — com as frestas que cada uma tem.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Como escrever um <code>check</code> e por que a expressão pode citar várias colunas da linha.</li>
+  <li>O que acontece com o <code>check</code> quando o valor é <code>null</code>.</li>
+  <li>O que o <code>check</code> não enxerga: outras linhas, outras tabelas e o relógio.</li>
+  <li><code>unique</code> simples, o índice que vem junto e o erro com nome.</li>
+  <li><code>unique</code> composto e a diferença entre “o par não repete” e “a coluna não repete”.</li>
+  <li>Como um índice único funcional pega <code>ANA@loja.test</code> e <code>ana@loja.test</code>.</li>
+  <li>A receita do índice parcial único para “só um pedido aberto por cliente”.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o desconto maior que o bolo</h2>
+
+<p>A promoção era simples: o bolo de fubá, que custa 18.50, sairia com 5.00 de desconto. A Ana criou a
+tabela <code>promocoes</code> com três colunas — produto, preço original e desconto — e cadastrou. No dia
+seguinte, empolgada com o movimento, cadastrou outra promoção e digitou <code>20.00</code> no desconto.
+O banco aceitou sem reclamar. O cliente levou o bolo de graça e ainda sobrou troco no sistema.</p>
+
+<p>O problema não é o banco ser permissivo por natureza. Ele é permissivo por omissão: se ninguém declarou
+que o desconto não pode passar do preço, qualquer número cabe. É a mesma lição da aula de constraints,
+aplicada à regra que mais aparece no dia a dia: <strong>o que depende de duas colunas da mesma linha se
+resolve com <code>check</code></strong>.</p>
+
+<p>O segundo problema veio da coluna de e-mail, que tinha <code>unique</code>. A Ana jurou que a regra
+estava lá, e estava — mas o PostgreSQL compara texto exatamente como está escrito, letra por letra,
+maiúscula diferente de minúscula. <code>ANA@loja.test</code> não é igual a <code>ana@loja.test</code>
+para o banco, e por isso as duas linhas entraram. A regra existia e não cobria o caso real: dois
+cadastros da mesma pessoa.</p>
+
+<h2>2. CHECK: a regra que lê a linha</h2>
+
+<p>Um <code>check</code> é uma expressão que precisa ser verdadeira para a linha entrar. Escreve-se igual
+a um <code>where</code>, com comparações, <code>and</code>, <code>or</code>, <code>between</code>,
+<code>in</code> e as funções que você já conhece. A diferença é onde ela mora: no esquema da tabela, não
+na consulta.</p>
+
+<p>Há duas formas de declarar. A primeira é na própria coluna, quando a regra olha uma coluna só:
+<code>preco numeric(8,2) not null check (preco &gt; 0)</code>. A segunda é no fim da tabela, quando a
+regra olha mais de uma coluna: <code>constraint desconto_valido check (desconto &gt;= 0 and desconto
+&lt;= preco_original)</code>. A palavra <code>constraint</code> antes do nome é opcional, mas é o que
+faz a mensagem de erro falar a sua língua em vez de falar <code>promocoes_check</code>.</p>
+
+<dl class="anatomy">
+<dt>constraint desconto_valido</dt>
+<dd>o nome que você dá à regra. É ele, e não o nome da tabela, que aparece na mensagem de erro.</dd>
+<dt>check (</dt>
+<dd>abre a expressão: ela precisa dar verdadeiro para a linha entrar.</dd>
+<dt>desconto &gt;= 0</dt>
+<dd>uma comparação com valor fixo. <code>&gt;=</code> lê-se “maior ou igual”.</dd>
+<dt>and</dt>
+<dd>as duas condições têm de valer ao mesmo tempo. Se uma der falso, a linha inteira é recusada.</dd>
+<dt>desconto &lt;= preco_original</dt>
+<dd>a comparação entre duas colunas da mesma linha — exatamente o que o <code>check</code> consegue
+enxergar.</dd>
+<dt>)</dt>
+<dd>fecha a expressão. O ponto e vírgula fecha o <code>create table</code>.</dd>
+</dl>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select count(*) from promocoes=1;;texto:INSERT 0 1">
+  <p class="try-task">Crie a tabela de promoções com a regra “desconto não passa do preço” e tente
+  cadastrar o desconto de 20.00 no bolo de 18.50. Leia a recusa e depois cadastre um desconto que caiba.</p>
+<pre class="sql">create table promocoes (
+  id int generated always
+    as identity primary key,
+  produto text not null,
+  preco_original
+    numeric(8,2) not null,
+  desconto
+    numeric(8,2) not null,
+  constraint desconto_valido
+    check (desconto &gt;= 0
+      and desconto
+        &lt;= preco_original)
+);
+insert into promocoes
+  (produto, preco_original,
+   desconto)
+values ('Bolo de fubá',
+  18.50, 20.00);</pre>
+<pre class="out">
+CREATE TABLE
+ERROR:  new row for relation "promocoes" violates check constraint "desconto_valido"
+DETAIL:  Failing row contains (1, Bolo de fubá, 18.50, 20.00).
+</pre>
+<pre class="solucao">create table promocoes (
+  id int generated always
+    as identity primary key,
+  produto text not null,
+  preco_original
+    numeric(8,2) not null,
+  desconto
+    numeric(8,2) not null,
+  constraint desconto_valido
+    check (desconto &gt;= 0
+      and desconto
+        &lt;= preco_original)
+);
+insert into promocoes
+  (produto, preco_original,
+   desconto)
+values ('Bolo de fubá',
+  18.50, 5.00);</pre>
+</div>
+
+<p>A recusa é <code>new row for relation "promocoes" violates check constraint
+"desconto_valido"</code>, com o <code>DETAIL</code> mostrando a linha que falhou. Três informações úteis
+ali: a tabela, o nome que você deu à regra e os valores que estavam sendo gravados. Quem lê a mensagem
+inteira resolve o problema sem abrir o código.</p>
+
+<p>O <code>check</code> roda em todo <code>insert</code> e em todo <code>update</code> que mexa nas colunas
+citadas. Isso tem uma consequência prática que surpreende: uma regra criada hoje vale também para o
+<code>update</code> que só muda outra coluna, se a linha resultante violar a expressão. E há o caso do
+<code>update</code> em massa: se uma linha da tabela não cumprir a regra, o comando inteiro falha e
+nenhuma linha muda.</p>
+
+<h2>3. O CHECK e o nulo: a fresta</h2>
+
+<p>Aqui está a parte que quase ninguém conta. A expressão de um <code>check</code> é avaliada como
+verdadeira, falsa ou nula. O banco recusa quando o resultado é <em>falso</em>. Quando é <em>nulo</em> —
+porque um dos valores comparados é <code>null</code> — a linha passa. Ou seja:
+<code>check (desconto &lt;= preco_original)</code> aceita uma linha com <code>desconto</code> nulo, mesmo
+que o nulo seja “maior” que qualquer número na cabeça de quem escreveu a regra.</p>
+
+<p>Isso não é bug: é a lógica de três valores do SQL, a mesma que faz <code>where desconto &gt; 5</code>
+não trazer as linhas nulas. Na prática, a fresta tem duas consequências. A primeira é que uma coluna que
+precisa de valor deve ser <code>not null</code> além de ter <code>check</code>; as duas regras se
+complementam. A segunda é que, quando o nulo é legítimo (um desconto que pode não existir), o
+<code>check</code> precisa tratar o caso explicitamente:
+<code>check (desconto is null or desconto &lt;= preco_original)</code>.</p>
+
+<p>Vale saber também que a ordem das regras não importa para o resultado, mas importa para a mensagem: o
+banco para na primeira que falhar, e qual delas vem primeiro é detalhe interno. Se você quiser uma
+mensagem previsível, dê nome a cada regra e teste as duas com calma no seu banco de desenvolvimento.</p>
+
+<h2>4. O que o CHECK não enxerga</h2>
+
+<p>O <code>check</code> olha a linha que está sendo gravada e nada mais. Ele não roda uma consulta, não vê
+as outras linhas e não conversa com outra tabela. Isso exclui três desejos muito comuns. O primeiro:
+“não pode haver dois pedidos em aberto para o mesmo cliente” — é uma comparação com as outras linhas. O
+segundo: “o produto precisa existir” — é outra tabela, e para isso existe chave estrangeira. O terceiro:
+“a data não pode ser no futuro” — depende do relógio, e regra que muda de resposta sem o dado mudar é
+fonte de confusão.</p>
+
+<p>Para o primeiro caso existe uma ferramenta elegante: o índice único parcial. Ele é um
+<code>unique</code> que vale só para as linhas que passam num filtro. Na padaria, o pedido em aberto é
+justamente o que precisa ser único por cliente:</p>
+
+<p><code>create unique index um_aberto on pedidos (cliente_id) where status = 'aberto';</code></p>
+
+<p>Com esse índice, o cliente 3 pode ter dez pedidos entregues e um aberto; um segundo pedido aberto é
+recusado com <code>duplicate key value violates unique constraint "um_aberto"</code>. É a mesma mecânica
+do <code>unique</code>, com um <code>where</code> que decide quais linhas entram na conta. O assunto de
+índice parcial tem aula própria no Nível 2; guarde a receita, porque ela resolve muita regra de negócio
+que parece impossível de declarar.</p>
+
+<h2>5. UNIQUE: o valor que não repete</h2>
+
+<p><code>unique</code> não é uma checagem feita linha a linha: é um índice. No momento da gravação, o
+banco procura o valor no índice e, se já existir, recusa. Por isso a regra é rápida mesmo em tabela de
+milhões de linhas — e por isso a mensagem de erro fala em <em>duplicate key</em>, chave duplicada.</p>
+
+<p>Você pode declarar na coluna (<code>email text unique</code>) ou no fim da tabela, com nome
+(<code>constraint email_unico unique (email)</code>). Sem nome, o PostgreSQL batiza o índice de
+<code>tabela_coluna_key</code>: a coluna <code>email</code> de <code>clientes</code> vira
+<code>clientes_email_key</code>. É esse nome que aparece no erro e no <code>\d</code>.</p>
+
+<div class="trypg" data-goal='erro:duplicate key value violates unique constraint "clientes_email_ci"'>
+  <p class="try-task">A Ana já existe com <code>ana@loja.test</code>. Tente cadastrar
+  <code>ANA@loja.test</code> e veja que o <code>unique</code> da coluna deixa passar. Depois crie um
+  índice único sobre o e-mail em minúsculas, para o banco recusar.</p>
+<pre class="sql">insert into clientes (nome, email)
+values ('Ana', 'ANA@loja.test');</pre>
+<pre class="out">
+INSERT 0 1
+</pre>
+<pre class="solucao">create unique index
+  clientes_email_ci
+  on clientes (lower(email));
+insert into clientes (nome, email)
+values ('Ana', 'ANA@loja.test');</pre>
+</div>
+
+<p>A meta desta caixa é diferente das outras: ela pede que a saída <em>tenha</em> o erro. É de propósito.
+O problema da Ana não era o banco deixar passar; era o banco deixar passar duas vezes a mesma pessoa. A
+missão é fazer a recusa acontecer, e a recusa prova que a regra existe e cobre maiúsculas.</p>
+
+<p>O índice funcional guarda o resultado de <code>lower(email)</code>, não o texto original. Por isso a
+mensagem detalha <code>Key (lower(email))=(ana@loja.test) already exists</code>: o banco comparou as
+versões minúsculas. O mesmo truque resolve espaços sobrando — <code>lower(trim(email))</code> — e resolve
+acento quando você aplica <code>unaccent</code>, que é uma extensão e não vem carregada no painel
+deste guia.</p>
+
+<p>Duas notas sobre a fresta do nulo. Como a aula de constraints adiantou, <code>null</code> escapa do
+<code>unique</code>: vários clientes sem e-mail convivem. E há um detalhe de versão que vale conhecer
+pelo nome: o PostgreSQL moderno aceita <code>unique nulls not distinct (email)</code>, que inverte a regra
+e passa a tratar dois nulos como repetição. O painel do guia não executa essa forma; num servidor de
+verdade ela existe desde a versão 15.</p>
+
+<pre class="term">-- duas sessões no mesmo servidor, ao mesmo tempo
+sessao 1: begin;
+sessao 1: insert into clientes (nome, email) values ('Dora', 'dora@loja.test');
+sessao 2: begin;
+sessao 2: insert into clientes (nome, email) values ('Dora', 'dora@loja.test');
+sessao 2: -- fica esperando: a chave ainda esta presa pela sessao 1
+sessao 1: commit;
+sessao 2: ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+sessao 2: rollback;</pre>
+
+<p>A transcrição acima é de um servidor real, com duas sessões. Ela mostra por que a validação no código
+não substitui o índice: entre “consultar se existe” e “gravar”, a outra sessão cabe inteira. O
+<code>unique</code> não deixa essa janela, porque a checagem acontece dentro da gravação.</p>
+
+<h2>6. UNIQUE composto: o par que não repete</h2>
+
+<p>Quando a regra é “esta combinação não repete”, o <code>unique</code> recebe uma lista de colunas:
+<code>unique (dia, turno)</code>. A diferença para dois <code>unique</code> separados é enorme. Com
+<code>unique (dia)</code> e <code>unique (turno)</code>, a Ana só poderia ter uma pessoa por dia e uma
+por turno em toda a história da padaria. Com <code>unique (dia, turno)</code>, cada dia aceita os três
+turnos, e cada turno pode se repetir em dias diferentes.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select count(*) from escala=3;;texto:INSERT 0 1">
+  <p class="try-task">Monte a escala com o par dia e turno único, cadastre dois turnos no mesmo dia e
+  tente repetir o turno da manhã com outra pessoa. Leia a recusa e depois cadastre o turno da noite.</p>
+<pre class="sql">create table escala (
+  dia date not null,
+  turno text not null,
+  pessoa text not null,
+  unique (dia, turno)
+);
+insert into escala values
+  ('2026-12-01', 'manhã',
+   'Ana'),
+  ('2026-12-01', 'tarde',
+   'Bia');
+insert into escala values
+  ('2026-12-01', 'manhã',
+   'Caio');</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+ERROR:  duplicate key value violates unique constraint "escala_dia_turno_key"
+DETAIL:  Key (dia, turno)=(2026-12-01, manhã) already exists.
+</pre>
+<pre class="solucao">create table escala (
+  dia date not null,
+  turno text not null,
+  pessoa text not null,
+  unique (dia, turno)
+);
+insert into escala values
+  ('2026-12-01', 'manhã',
+   'Ana'),
+  ('2026-12-01', 'tarde',
+   'Bia');
+insert into escala values
+  ('2026-12-01', 'noite',
+   'Caio');</pre>
+</div>
+
+<p>O erro é <code>duplicate key value violates unique constraint "escala_dia_turno_key"</code>, com
+<code>DETAIL: Key (dia, turno)=(2026-12-01, manhã) already exists.</code> Repare que o detalhe mostra o par
+inteiro, na ordem em que as colunas foram declaradas. É a leitura mais direta de qual combinação já
+existe.</p>
+
+<p>A ordem das colunas muda o índice, e isso tem efeito prático. Um índice em <code>(dia, turno)</code>
+serve bem para procurar por dia e para procurar por dia mais turno, mas não para procurar só por turno —
+é a regra do índice composto, que o Nível 2 detalha. Para a unicidade, a ordem não muda o que é aceito:
+o par é o par. Muda o desempenho e o nome que o banco escolhe.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O e-mail com espaço no fim</p>
+<p>A importação trouxe <code>'bia@loja.test '</code>, com um espaço perdido no fim. Para o
+<code>unique</code>, é outro valor: a linha entra e a base fica com dois cadastros quase iguais. A
+correção é um índice único sobre <code>lower(trim(email))</code>, que normaliza antes de comparar. Se a
+tabela já tiver duplicatas, o índice não é criado — a mensagem é a mesma de duplicata, e o caminho é
+listar os repetidos com <code>group by</code> e <code>having count(*) &gt; 1</code> antes de tentar de
+novo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A regra nova em uma tabela de dez anos</p>
+<p>A Ana quis proibir desconto negativo em uma tabela com 300 mil promoções antigas. Criar a constraint
+de uma vez falha se houver linha inválida, e o <code>alter table</code> trava a tabela enquanto confere.
+O caminho seguro é <code>alter table ... add constraint ... not valid</code>, que vale para as gravações
+novas e não confere o passado; depois de limpar os dados antigos, <code>validate constraint</code> marca
+a regra como válida. É o mesmo mecanismo que a aula de migrações vai usar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O unique que atrapalhou a correção</p>
+<p>Ela precisava trocar dois e-mails de lugar: o da Bia viraria o do Caio e vice-versa. O primeiro
+<code>update</code> falhou com duplicata, porque o valor de destino ainda existia na outra linha. Duas
+saídas: trocar em três passos (para um valor temporário), ou declarar a constraint como
+<code>deferrable initially deferred</code>, que adia a checagem até o fim da transação — desde que a
+constraint seja <code>unique</code> ou chave estrangeira, e não <code>check</code>.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar</h2>
+
+<p>A primeira compara as duas regras nas dimensões que decidem o uso; a segunda é o guia de bolso dos
+erros, com a tradução do que fazer em cada um.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>CHECK contra UNIQUE, lado a lado</caption>
+<thead><tr><th></th><th><code>check</code></th><th><code>unique</code></th></tr></thead>
+<tbody>
+<tr><td>O que olha</td><td>a linha que está sendo gravada</td><td>o conjunto de linhas já gravadas</td></tr>
+<tr><td>Pode citar outras colunas</td><td>sim, da mesma linha</td><td>sim, formando uma combinação</td></tr>
+<tr><td>Pode citar outra tabela</td><td>não</td><td>não (para isso, chave estrangeira)</td></tr>
+<tr><td>Como é implementado</td><td>expressão avaliada na escrita</td><td>índice B-tree mantido na escrita</td></tr>
+<tr><td>Com valor nulo</td><td>passa (resultado nulo não é falso)</td><td>passa (nulo não é igual a nulo)</td></tr>
+<tr><td>Aceita adiar para o fim da transação</td><td>não</td><td>sim, com <code>deferrable</code></td></tr>
+<tr><td>Erro típico</td><td><code>violates check constraint</code></td><td><code>duplicate key value</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erro na tela e o que fazer</caption>
+<thead><tr><th>Mensagem</th><th>Tradução</th><th>Primeiro passo</th></tr></thead>
+<tbody>
+<tr><td><code>violates check constraint "desconto_valido"</code></td><td>a expressão deu falso</td><td>olhar o <code>DETAIL</code> e conferir a regra</td></tr>
+<tr><td><code>duplicate key value violates unique constraint</code></td><td>o valor já existe</td><td>procurar a linha com <code>where</code> e decidir: atualizar ou recusar</td></tr>
+<tr><td><code>null value in column ... violates not-null</code></td><td>faltou valor</td><td>preencher ou dar <code>default</code> à coluna</td></tr>
+<tr><td><code>check constraint ... is violated by some row</code></td><td>dado antigo não passa na regra nova</td><td>listar as linhas inválidas e corrigir antes de validar</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma última observação sobre nomes. Quando você não batiza a constraint, o PostgreSQL inventa
+<code>tabela_coluna_check</code> ou <code>tabela_coluna_key</code>. Funciona, mas a mensagem de erro fica
+genérica. Em tabela que vai durar, nomear é barato: uma linha a mais no <code>create table</code> e anos
+de mensagens legíveis.</p>
+
+<pre class="term">$ pg_dump -s loja | grep -A 2 promocoes
+ALTER TABLE ONLY public.promocoes
+    ADD CONSTRAINT desconto_valido
+    CHECK (((desconto &gt;= (0)::numeric) AND (desconto &lt;= preco_original)));</pre>
+
+<p>Esse trecho é a transcrição de um <code>pg_dump --schema-only</code> de um servidor real, que o painel
+do guia não executa. Ele mostra a consequência mais importante de declarar a regra no banco: a regra viaja
+com o esquema. Quem restaurar o backup em outra máquina recebe a constraint junto, sem precisar saber que
+ela existia.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer cadastrar cupons de desconto. As regras que ela consegue escrever em português: o código não
+se repete, o percentual vai de 1 a 50 e o cupom tem uma validade. Traduzindo: <code>codigo text unique</code>
+resolve a repetição; <code>check (percentual between 1 and 50)</code> resolve o intervalo;
+<code>validade date not null</code> resolve a obrigação. Três frases, três regras, cada uma no seu lugar —
+e nenhuma delas precisou de aplicação.</p>
+
+<p>Vale reparar no que ficou de fora: “o cupom só vale até a validade” não é <code>check</code>, porque
+depende do relógio. O banco guarda a data; quem compara com hoje é a consulta que valida o cupom no
+momento da compra. Confundir essas duas coisas é o erro mais comum de quem está começando: nem toda regra
+de negócio é uma constraint, e forçar todas no banco cria regras que mudam de resposta sozinhas.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a tabela de cupons</p>
+<div class="ex-code">create table cupons (
+  codigo text not null <input data-answer="unique">,
+  percentual int not null check (percentual between 1 and 50),
+  validade date not null
+);</div>
+<p class="ex-dica">Dica: é a palavra que cria o índice de unicidade na coluna, sem precisar de
+<code>check</code> nem de <code>primary key</code>. Ela também pode vir no fim, com
+<code>unique (codigo)</code>.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p><code>check</code> é a regra que lê a linha: uma expressão booleana que precisa dar verdadeiro, escrita
+na coluna quando olha um valor só e no fim da tabela quando olha dois. Ela roda em
+<code>insert</code> e em <code>update</code>, recusa com <code>violates check constraint</code> e tem uma
+fresta importante: quando a expressão resulta nula, a linha passa — por isso
+<code>not null</code> e <code>check</code> andam juntos.</p>
+
+<p><code>unique</code> é a regra que olha o conjunto, implementada como índice. Simples, proíbe o valor
+repetido; composto, proíbe a combinação repetida. O nulo escapa, e o texto é comparado exatamente como
+está escrito — maiúsculas e espaços contam. Para cobrir esses casos, o caminho é o índice único funcional
+ou parcial, que é onde as duas regras desta aula se encontram com o assunto de índices.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Por que o <code>check (desconto &lt;= preco)</code>
+aceita uma linha com <code>desconto</code> nulo?</p>
+<label><input type="radio" name="q1"> porque o nulo é convertido em zero antes da comparação</label>
+<label><input type="radio" name="q1"> porque a comparação com nulo resulta nula, e o banco só recusa
+quando o resultado é falso</label>
+<label><input type="radio" name="q1"> porque o <code>check</code> não roda em colunas opcionais</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>unique (dia, turno)</code> garante?</p>
+<label><input type="radio" name="q2"> que o dia não se repete e que o turno não se repete,
+separadamente</label>
+<label><input type="radio" name="q2"> que existe pelo menos um turno por dia</label>
+<label><input type="radio" name="q2"> que a combinação dia mais turno não se repete</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Como impedir dois pedidos abertos para o mesmo
+cliente?</p>
+<label><input type="radio" name="q3"> com um índice único parcial: <code>create unique index ... where
+status = 'aberto'</code></label>
+<label><input type="radio" name="q3"> com <code>check (status &lt;&gt; 'aberto')</code> na tabela de
+pedidos</label>
+<label><input type="radio" name="q3"> com <code>unique (cliente_id, status)</code>, que resolve qualquer
+caso</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>check</code> guarda uma expressão que precisa ser verdadeira na linha nova. Pode citar várias
+colunas da mesma linha, roda em toda escrita e falha com o nome que você deu a ela. Não enxerga outras
+linhas, outras tabelas nem o relógio, e deixa passar quando a expressão resulta nula.</p>
+
+<p><code>unique</code> é um índice: compara o valor novo com os que já existem e recusa a repetição. Serve
+para uma coluna ou para uma combinação, e o nome do índice aparece no erro. O nulo não participa da
+comparação, e o texto é comparado ao pé da letra — por isso <code>lower(email)</code> em um índice único é
+a receita para e-mail sem maiúscula. Na próxima aula, a Ana vai a fundo na regra que liga tabelas, a chave
+estrangeira: o que acontece com os filhos quando o pai é apagado, e quanto custa conferir tudo isso.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

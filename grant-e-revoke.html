@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GRANT e REVOKE | Guia PostgreSQL</title>
+<meta name="description" content="Como dar e tirar permissões por objeto no PostgreSQL: o schema antes da tabela, revoke, default privileges e o teste com um usuário só de leitura.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>GRANT e <span class="hl">REVOKE</span></h1>
+<p class="intro">A Ana criou a role <code>leitor</code> na aula passada, deu a senha para o contador e
+respirou aliviada. No dia seguinte ele ligou: &quot;a tabela de produtos não existe&quot;. A tabela
+existia. O que faltava era outro pedaço de permissão, em outro lugar — no <em>schema</em>, aquela pasta
+que ninguém lembra que existe. Nesta aula você aprende a dar e tirar permissões por objeto, a enxergar a
+porta antes da porta e a provar, com um teste de verdade, que o usuário só de leitura lê e não escreve.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que um <code>grant</code> concede, em que objeto e para quem.</li>
+  <li>Por que o schema precisa de permissão antes da tabela.</li>
+  <li>Como <code>revoke</code> desfaz sem apagar nada.</li>
+  <li><code>alter default privileges</code>: o que ainda não foi criado.</li>
+  <li>O teste com <code>set role</code> provando leitura sim, escrita não.</li>
+  <li>O perigo de conceder para <code>public</code> e o <code>with grant option</code>.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o contador só precisa ler</h2>
+
+<p>O contador da padaria precisa de uma coisa: consultar. Ele vai abrir o banco, rodar umas consultas,
+exportar uns números e fechar. Não vai inserir produto, não vai corrigir pedido, não vai apagar nada. O
+pedido, traduzido para o banco, é curto: <em>leitura sim, escrita não</em>.</p>
+
+<p>A Ana tem duas formas de atender. A primeira é dar a senha do <code>postgres</code> — resolve em
+segundos e cria um problema permanente: qualquer erro dele agora é um erro com poder de administrador. A
+segunda é criar a role <code>leitor</code> e dizer exatamente o que ela pode fazer. É mais trabalho hoje
+e infinitamente menos trabalho no dia em que algo der errado.</p>
+
+<p>Permissão é a diferença entre &quot;confiar na pessoa&quot; e &quot;confiar no sistema&quot;. Você não
+precisa lembrar quem é cuidadoso: o banco verifica cada comando, toda vez, e recusa o que não foi
+concedido. E o melhor: a recusa vem com uma mensagem clara, que você vai ver três vezes nesta aula.</p>
+
+<h2>2. Privilégio é uma chave para uma porta</h2>
+
+<p>O PostgreSQL não tem um botão de &quot;acesso&quot;. Tem privilégios: cada um abre uma porta específica
+num objeto específico, para uma role específica. Ler e escrever são portas diferentes; apagar é outra;
+criar tabela num schema é outra ainda. Quem tem a chave de uma não tem a das outras.</p>
+
+<dl class="anatomy">
+<dt>privilégio</dt>
+<dd>O que se pode fazer: <code>select</code>, <code>insert</code>, <code>update</code>,
+<code>delete</code>, <code>truncate</code>, <code>usage</code>, <code>create</code>,
+<code>connect</code>, <code>execute</code>.</dd>
+<dt>objeto</dt>
+<dd>Onde o privilégio vale: uma tabela, um schema, uma sequência, uma função, um banco. Conceder
+&quot;select&quot; sem dizer em quê não significa nada.</dd>
+<dt>grant</dt>
+<dd>O comando que entrega a chave: privilégio + objeto + quem recebe.</dd>
+<dt>revoke</dt>
+<dd>O comando que toma a chave de volta. Não apaga o objeto, não apaga a role, não apaga dados.</dd>
+<dt>with grant option</dt>
+<dd>Permite que quem recebeu repasse o privilégio adiante. Quase sempre é poder demais.</dd>
+<dt>public</dt>
+<dd>Pseudo-role que significa &quot;todo mundo&quot;, inclusive quem ainda não existe. Conceder para
+<code>public</code> é abrir a porta para a rua.</dd>
+</dl>
+
+<p>Dois atores ficam fora dessa lista. O <strong>dono</strong> do objeto pode tudo nele, sempre — quem criou
+a tabela não precisa de <code>grant</code> para usá-la. E o <strong>superusuário</strong> ignora todas as
+verificações, como já vimos em <a href="roles-e-privilegios.html">roles</a>. Todo o resto obedece ao que
+foi concedido, sem exceção.</p>
+
+<h2>3. A anatomia de um GRANT</h2>
+
+<p>A forma geral é sempre a mesma, e a leitura em voz alta ajuda: <em>conceda SELECT na tabela produtos
+para a role leitor</em>.</p>
+
+<pre class="term">loja=# grant select on produtos to leitor;
+GRANT
+loja=# revoke select on produtos from leitor;
+REVOKE</pre>
+
+<p>Três peças, sempre na mesma ordem: o privilégio, o objeto (com a palavra <code>on</code>) e o
+destinatário (com <code>to</code>, ou <code>from</code> no <code>revoke</code>). Vários privilégios de uma
+vez vão separados por vírgula; várias roles de uma vez, também. E existe uma variação por coluna, para
+quando a role pode ver o preço mas não o telefone do cliente:</p>
+
+<pre class="term">loja=# grant select (nome, preco) on produtos to leitor;
+GRANT
+loja=# \dp produtos
+                          Access privileges
+ Schema |  Name    | Type  |       Access privileges
+--------+----------+-------+-------------------------------
+ public | produtos | table | postgres=arwdDxtm/postgres
+                          : leitor=r/postgres
+(1 row)</pre>
+
+<p>O <code>\dp</code> é o jeito rápido de ver as permissões de um objeto no psql; ele não existe no motor
+deste guia, então a saída acima é a transcrição de um servidor real. A coluna da direita é o
+<strong>ACL</strong>, e vale aprender a ler: <code>leitor=r/postgres</code> quer dizer &quot;a role
+<code>leitor</code> tem <code>r</code> (read, leitura), concedido por <code>postgres</code>&quot;. As letras
+são abreviações: <code>r</code> select, <code>a</code> insert, <code>w</code> update, <code>d</code>
+delete, <code>D</code> truncate, <code>x</code> references, <code>t</code> trigger. O dono aparece com
+todas.</p>
+
+<h2>4. O schema é a porta antes da porta</h2>
+
+<p>Agora o telefonema do contador. Ele recebeu <code>grant select on teste to leitor</code> e, ao rodar a
+consulta, ouviu que a tabela não existe. A tabela existe. O que falta é permissão no
+<strong>schema</strong> — a pasta onde as tabelas moram.</p>
+
+<p>Pense num arquivo de escritório: a gaveta está no armário, e a sala está trancada. Dar a chave da
+gaveta não serve de nada se a sala está fechada. No PostgreSQL, o schema <code>public</code> é a sala, e
+<code>usage</code> é a chave dela. Sem <code>usage</code>, o banco nem deixa você ver que a tabela existe
+— e responde &quot;não existe&quot; para não entregar o nome de objetos que você não pode usar. É uma
+mentira educada, e confunde muita gente.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:| pao;;valor:select has_schema_privilege('leitor','public','usage')::int=1">
+  <p class="try-task">A role <code>leitor</code> recebeu <code>select</code> na tabela, mas a consulta diz
+  que a tabela não existe. Falta <code>usage</code> no schema <code>public</code>: acrescente
+  <code>grant usage on schema public to leitor;</code> antes do <code>set role</code>.</p>
+<pre class="sql">create table teste (
+  id int,
+  nome text
+);
+
+insert into teste values
+  (1, 'pao'),
+  (2, 'bolo'),
+  (3, 'torta');
+
+drop role if exists leitor;
+
+create role leitor login
+  password 'segredo';
+
+grant select on teste to leitor;
+
+set role leitor;
+
+select * from teste;
+
+reset role;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+DROP
+CREATE TABLE
+GRANT
+SET
+ERROR:  relation "teste" does not exist
+LINE 1: select * from teste
+                      ^
+RESET
+</pre>
+<pre class="solucao">create table teste (
+  id int,
+  nome text
+);
+
+insert into teste values
+  (1, 'pao'),
+  (2, 'bolo'),
+  (3, 'torta');
+
+drop role if exists leitor;
+
+create role leitor login
+  password 'segredo';
+
+grant usage on schema public
+  to leitor;
+
+grant select on teste to leitor;
+
+set role leitor;
+
+select * from teste;
+
+reset role;</pre>
+</div>
+
+<p>Repare na mensagem que o inicial devolve: <code>relation &quot;teste&quot; does not exist</code>. Não é
+erro de digitação nem tabela apagada — é falta de <code>usage</code>. Em algumas versões e configurações a
+mensagem é outra, mais honesta: <code>permission denied for schema public</code>. As duas apontam para o
+mesmo lugar.</p>
+
+<p>E não suponha que <code>usage</code> já vem dado. Depende da versão e de quem criou o banco: durante
+muitos anos o schema <code>public</code> foi concedido a todo mundo por padrão, e as versões recentes
+mudaram isso. Numa role nova, o jeito seguro é conferir com
+<code>has_schema_privilege('leitor','public','usage')</code> em vez de acreditar na memória. A caixa
+confere exatamente isso.</p>
+
+<h2>5. REVOKE: a mesma linha ao contrário</h2>
+
+<p>Tirar permissão é mais fácil que dar, porque não exige descobrir o que falta — exige saber o que
+sobra. O <code>revoke</code> usa a mesma sintaxe do <code>grant</code>, trocando <code>to</code> por
+<code>from</code>. E ele tem uma qualidade que engana: <strong>não apaga nada</strong>. A tabela continua
+com suas linhas, a role continua existindo, e o efeito aparece só na próxima tentativa de uso.</p>
+
+<p>A caixa abaixo começa com o exagero clássico — <code>grant select, insert, update, delete</code> — e
+mostra o estrago: a role de leitura consegue inserir. A solução tira as três chaves de escrita e deixa só
+a leitura. Observe o que muda no fim.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="erro:permission denied for table teste;;valor:select count(*) from teste=3">
+  <p class="try-task">A role <code>leitor</code> recebeu permissão de escrita junto com a de leitura, e o
+  <code>insert</code> como <code>leitor</code> passa. Tire as chaves de escrita com
+  <code>revoke insert, update, delete on teste from leitor;</code> e veja o banco recusar.</p>
+<pre class="sql">create table teste (
+  id int,
+  nome text
+);
+
+insert into teste values
+  (1, 'pao'),
+  (2, 'bolo'),
+  (3, 'torta');
+
+drop role if exists leitor;
+
+create role leitor login
+  password 'segredo';
+
+grant usage on schema public
+  to leitor;
+
+grant select, insert, update,
+  delete on teste to leitor;
+
+set role leitor;
+
+insert into teste values
+  (4, 'sonho');
+
+reset role;
+
+select count(*) as linhas
+from teste;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+DROP
+CREATE TABLE
+GRANT
+GRANT
+SET
+INSERT 0 1
+RESET
+linhas
+------
+     4
+(1 row)
+</pre>
+<pre class="solucao">create table teste (
+  id int,
+  nome text
+);
+
+insert into teste values
+  (1, 'pao'),
+  (2, 'bolo'),
+  (3, 'torta');
+
+drop role if exists leitor;
+
+create role leitor login
+  password 'segredo';
+
+grant usage on schema public
+  to leitor;
+
+grant select, insert, update,
+  delete on teste to leitor;
+
+revoke insert, update, delete
+  on teste from leitor;
+
+set role leitor;
+
+insert into teste values
+  (4, 'sonho');
+
+reset role;
+
+select count(*) as linhas
+from teste;</pre>
+</div>
+
+<p>Duas leituras da mesma caixa. No inicial, o <code>insert</code> funciona e a contagem termina em 4; na
+solução, o banco responde <code>permission denied for table teste</code> e a contagem continua 3. A tabela
+não mudou de nome, o código não mudou de linha: mudou uma permissão. É esse o tipo de prova que vale a
+pena fazer depois de qualquer concessão.</p>
+
+<p>Existe também o <code>revoke ... from public</code>, que fecha a porta para todo mundo de uma vez. Ele
+aparece nos manuais de segurança como primeiro passo para &quot;começar do zero&quot;: tira tudo de
+<code>public</code> e concede de novo, nominalmente, a quem precisa. É trabalhoso, e é o que separa um
+banco em que as permissões são conhecidas de um banco em que ninguém sabe quem pode o quê.</p>
+
+<h2>6. Default privileges: o que ainda não existe</h2>
+
+<p>Uma armadilha espera a Ana uma semana depois. Ela concede leitura nas quatro tabelas que existem hoje,
+tudo funciona, e na semana seguinte cria a tabela <code>novos_pedidos</code>. O contador tenta consultar e
+recebe <code>permission denied</code> de novo. Sim: <code>grant</code> vale para os objetos que existem no
+momento em que você roda o comando. Objeto criado depois nasce sem permissão nenhuma.</p>
+
+<p>A solução é dizer ao banco: &quot;daqui para frente, tudo que <em>eu</em> criar neste schema já nasce
+com esta permissão&quot;. É o <code>alter default privileges</code>, e ele só olha para o futuro — não
+mexe no que já existe.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select has_table_privilege('leitor','novo','select')::int=1">
+  <p class="try-task">A role <code>leitor</code> tem <code>select</code> na tabela <code>teste</code>, mas
+  a tabela <code>novo</code>, criada depois, nasceu sem permissão. Acrescente
+  <code>alter default privileges in schema public grant select on tables to leitor;</code>
+  <strong>antes</strong> de criar <code>novo</code>.</p>
+<pre class="sql">create table teste (
+  id int,
+  nome text
+);
+
+drop role if exists leitor;
+
+create role leitor login
+  password 'segredo';
+
+grant usage on schema public
+  to leitor;
+
+grant select on teste to leitor;
+
+create table novo (
+  id int
+);
+
+set role leitor;
+
+select * from novo;
+
+reset role;</pre>
+<pre class="out">
+CREATE TABLE
+DROP
+CREATE TABLE
+GRANT
+GRANT
+CREATE TABLE
+SET
+ERROR:  permission denied for table novo
+RESET
+</pre>
+<pre class="solucao">create table teste (
+  id int,
+  nome text
+);
+
+drop role if exists leitor;
+
+create role leitor login
+  password 'segredo';
+
+grant usage on schema public
+  to leitor;
+
+alter default privileges
+  in schema public
+  grant select on tables to leitor;
+
+create table novo (
+  id int
+);
+
+set role leitor;
+
+select * from novo;
+
+reset role;</pre>
+</div>
+
+<p>Duas sutilezas que fazem o comando parecer quebrado. A primeira: <code>default privileges</code> é do
+<em>dono</em>. O comando vale para os objetos que <strong>aquela role</strong> criar depois — se a Ana roda
+o <code>alter</code> e outra pessoa cria a tabela, a regra não se aplica. A segunda: a ordem importa. Se a
+tabela já existe, o <code>alter default privileges</code> não olha para trás; é preciso um
+<code>grant</code> normal nela.</p>
+
+<p>Para conferir, o banco guarda essas regras em <code>pg_default_acl</code>, e cada tabela nova recebe a
+permissão no momento da criação. Na caixa acima a conferência é direta:
+<code>has_table_privilege('leitor','novo','select')</code> responde 1 depois da solução e 0 antes.</p>
+
+<h2>7. O teste com usuário só de leitura</h2>
+
+<p>Conceder é metade do trabalho. A outra metade é <strong>provar</strong>. E provar não é olhar a lista de
+permissões: é entrar como a role e tentar fazer o que ela deve poder e o que ela não deve poder. O
+<code>set role</code> faz isso sem senha e sem sair da sessão — ele veste o chapéu da outra role, com
+todas as consequências.</p>
+
+<pre class="term">$ psql -h loja.test -U leitor -d loja
+Password for user leitor:
+psql (19.0)
+loja=&gt; select count(*) from produtos;
+ count
+-------
+    48
+(1 row)
+
+loja=&gt; insert into produtos (nome, preco)
+loja-&gt;   values ('pao de mel', 7.5);
+ERROR:  permission denied for table produtos
+loja=&gt; \dp produtos
+                     Access privileges
+ Schema |  Name    | Type  | Access privileges
+--------+----------+-------+-------------------
+ public | produtos | table | postgres=arwdDxtm/postgres
+                         : leitor=r/postgres
+(1 row)</pre>
+
+<p>Essa é a transcrição de uma sessão real, conectando de fora com a role <code>leitor</code>; o painel do
+guia não abre conexões de rede, então aqui o mesmo teste se faz com <code>set role leitor;</code>. O que
+importa é o roteiro, que serve para qualquer role:</p>
+
+<p>Primeiro, leia o que ela <em>deve</em> ler. Segundo, tente escrever o que ela <em>não deve</em>
+escrever e confirme a recusa. Terceiro, tente criar uma tabela no schema (para saber se tem
+<code>create</code>). Quarto, tente apagar uma linha. Cinco minutos de teste economizam semanas de
+&quot;ninguém sabe por que o relatório parou&quot;.</p>
+
+<p>Uma ferramenta que ajuda a conferir sem tentativa e erro:
+<code>has_table_privilege('leitor','produtos','select')</code> responde <code>t</code> ou
+<code>f</code> para qualquer combinação de role, tabela e privilégio. Com <code>::int</code> na frente
+você tem 1 e 0, que é como as caixas desta aula conferem o resultado. É a mesma checagem que o banco faz
+antes de executar cada comando — só que feita por você, antes do problema.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O grant que funcionou no psql e falhou na aplicação</p>
+<p>A Ana concedeu tudo no terminal, testou como <code>postgres</code> e aprovou. A aplicação, conectada com
+<code>app_site</code>, não enxergava as tabelas. Duas causas se somaram: faltava <code>usage</code> no
+schema, e o <code>search_path</code> da aplicação não incluía <code>public</code>. O conserto foi
+<code>grant usage on schema public to app_site;</code> e qualificar os nomes no código. Testar com a role
+certa, no ambiente certo, teria pegado as duas de uma vez.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A tabela nova que ninguém conseguia ler</p>
+<p>Três meses de calmaria, e de repente o painel do contador quebrou. A causa: alguém criou a tabela
+<code>vendas_do_mes</code> na quinta-feira, e ela nasceu sem as permissões que as outras tinham. O time
+gastou uma tarde procurando bug no código. A correção definitiva não foi o <code>grant</code> na tabela
+nova: foi o <code>alter default privileges</code>, que fez todas as próximas nascerem prontas.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O grant all que deu delete sem querer</p>
+<p>Com pressa, ela rodou <code>grant all on all tables in schema public to leitor;</code>. Funcionou: o
+relatório rodou. Meses depois, uma consulta do contador com <code>where</code> errado apagou 400 linhas de
+<code>itens_pedido</code> — e o banco não teve como recusar, porque tudo estava autorizado. Hoje ela usa
+<code>grant select on all tables in schema public</code> e concede escrita só quando alguém pede por
+escrito.</p>
+</div>
+
+<h2>9. Referência rápida</h2>
+
+<p>Os privilégios que existem dependem do tipo de objeto. A tabela abaixo é a que você vai usar no dia a
+dia; guarde as colunas <em>tabela</em>, <em>schema</em> e <em>sequência</em>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Privilégios por tipo de objeto</caption>
+<thead><tr><th>Objeto</th><th>Privilégios</th><th>Para quê</th></tr></thead>
+<tbody>
+<tr><td>tabela</td><td><code>select</code>, <code>insert</code>, <code>update</code>, <code>delete</code>, <code>truncate</code>, <code>references</code></td><td>ler, escrever, apagar; <code>truncate</code> esvazia e não pede <code>delete</code></td></tr>
+<tr><td>schema</td><td><code>usage</code>, <code>create</code></td><td><code>usage</code> deixa ver e usar os objetos; <code>create</code> deixa criar novos</td></tr>
+<tr><td>sequência</td><td><code>usage</code>, <code>select</code>, <code>update</code></td><td><code>insert</code> num <code>serial</code> precisa de <code>usage</code> na sequência</td></tr>
+<tr><td>função</td><td><code>execute</code></td><td>chamar a função; vem concedido a <code>public</code> por padrão</td></tr>
+<tr><td>banco</td><td><code>connect</code>, <code>create</code>, <code>temporary</code></td><td>entrar no banco, criar schemas, usar tabela temporária</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A segunda tabela é dos comandos, com o efeito de cada um. Note que <code>revoke</code> e
+<code>grant</code> são espelhos: tudo que um concede, o outro tira.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os comandos de permissão</caption>
+<thead><tr><th>Comando</th><th>Efeito</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td><code>grant … on … to role</code></td><td>concede no objeto, agora</td><td>não vale para objetos futuros</td></tr>
+<tr><td><code>revoke … on … from role</code></td><td>tira a permissão</td><td>não apaga dados nem objetos</td></tr>
+<tr><td><code>grant … to role with grant option</code></td><td>concede e deixa repassar</td><td>a role pode conceder a quem quiser</td></tr>
+<tr><td><code>alter default privileges …</code></td><td>vale para objetos criados depois</td><td>só para objetos criados pelo dono que rodou o comando</td></tr>
+<tr><td><code>set role nome</code></td><td>veste a role para testar</td><td>o poder cai para o da role, não sobe</td></tr>
+<tr><td><code>has_table_privilege(…)</code></td><td>confere sem tentar</td><td>é a mesma checagem que o banco faz</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">grant select on produtos
+to leitor
+<input data-answer="with grant option|WITH GRANT OPTION">;</div>
+<p class="ex-dica">Dica: você quer que o <code>leitor</code> possa repassar essa leitura para outra role,
+sem precisar de você. São três palavras, e elas vêm depois do nome de quem recebe.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. A role recebeu <code>select</code> na tabela, mas a
+consulta diz que a tabela não existe. O que falta?</p>
+<label><input type="radio" name="q1"> <code>insert</code> na mesma tabela</label>
+<label><input type="radio" name="q1"> <code>usage</code> no schema onde a tabela está</label>
+<label><input type="radio" name="q1"> reiniciar a sessão da role</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>alter default privileges</code> faz?</p>
+<label><input type="radio" name="q2"> concede a permissão em todas as tabelas que já existem</label>
+<label><input type="radio" name="q2"> apaga as permissões antigas e começa do zero</label>
+<label><input type="radio" name="q2"> faz os objetos criados depois nascerem já com aquela permissão</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>grant all on … to public</code> é
+perigoso?</p>
+<label><input type="radio" name="q3"> porque <code>public</code> significa todo mundo, inclusive quem ainda não existe</label>
+<label><input type="radio" name="q3"> porque só o superusuário pode usar <code>public</code></label>
+<label><input type="radio" name="q3"> porque <code>all</code> apaga as permissões anteriores</label>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>Permissão no PostgreSQL é sempre a mesma frase: <em>privilégio, objeto, destinatário</em>. O
+<code>grant</code> entrega com <code>to</code>, o <code>revoke</code> toma com <code>from</code>, e o que
+não foi concedido é recusado com uma mensagem que já sabemos ler. O schema vem antes da tabela; o
+<code>default privileges</code> cuida do que ainda não existe; e o <code>set role</code> prova o resultado
+sem pedir a senha de ninguém.</p>
+
+<p>O hábito que fecha o assunto: <strong>conceda, teste, documente</strong>. Conceder sem testar deixa a
+role com buracos ou com poder demais; testar sem documentar faz a próxima pessoa começar do zero. Uma
+linha no arquivo de migração — <code>grant select on produtos to leitor;</code> — vale mais que uma
+conversa de corredor. E se a permissão for temporária, deixe agendado o <code>revoke</code>: permissão
+esquecida é a forma mais comum de vazamento silencioso.</p>
+
+<h2>Resumo</h2>
+
+<p><code>grant</code> concede um privilégio (<code>select</code>, <code>insert</code>,
+<code>usage</code>…) num objeto (tabela, schema, sequência…) para uma role; <code>revoke</code> desfaz a
+mesma coisa e não apaga nada. Antes da tabela existe o schema, e sem <code>usage</code> nessa pasta o
+banco responde que a tabela &quot;não existe&quot;. <code>alter default privileges</code> faz os objetos
+criados depois nascerem com a permissão, e não alcança os que já existiam. O teste com
+<code>set role</code> (ou com <code>has_table_privilege</code>) é a única prova que vale: a role de
+leitura lê e recebe <code>permission denied for table</code> quando tenta escrever. E <code>public</code>
+é todo mundo — conceder para ele é abrir a porta para a rua.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

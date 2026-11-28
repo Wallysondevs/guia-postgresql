@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Not null violado | Guia PostgreSQL</title>
+<meta name="description" content="Not null violado no PostgreSQL: ler a mensagem e o DETAIL da linha recusada, o que a regra protege, o DEFAULT e como corrigir o INSERT ou o UPDATE.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Not null <span class="hl">violado</span></h1>
+<p class="intro">A Ana cadastrou um produto novo e o banco recusou: <em>null value in column "nome" of relation
+"produtos" violates not-null constraint</em>. O comando estava certo, o preço estava certo, a categoria estava certa — faltava o
+nome. O <code>NOT NULL</code> é a regra mais simples do esquema e a mais cobrada no dia a dia: ela diz que
+aquela coluna não aceita o vazio. Nesta aula a Ana vê a mensagem inteira, entende o que a regra protege,
+descobre por que omitir uma coluna não é a mesma coisa que preenchê-la e aprende quando o
+<code>DEFAULT</code> resolve o problema.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Ler <code>null value in column … violates not-null constraint</code> e o <code>DETAIL</code> da
+  linha recusada.</li>
+  <li>Por que esse erro não traz <code>LINE</code> nem caret.</li>
+  <li>A diferença entre <code>NULL</code> explícito, coluna omitida e <code>DEFAULT</code>.</li>
+  <li>O que acontece quando o <code>INSERT</code> está dentro de uma transação.</li>
+  <li>Como consertar o <code>INSERT</code> e o <code>UPDATE</code>, e quando mudar o esquema.</li>
+  <li>O que o <code>NOT NULL</code> não substitui (o <code>CHECK</code> e o <code>DEFAULT</code>).</li>
+</ul>
+</div>
+
+<h2>1. A cena: o produto sem nome</h2>
+
+<p>O formulário de cadastro da padaria tem cinco campos: nome, categoria, preço, estoque e uma foto
+opcional. Na quinta-feira, a Ana colou os dados de uma planilha e deixou o nome em branco em uma linha. O
+site mostrou “erro ao salvar” e o log do servidor tinha a frase que dá título a esta aula. O produto não
+entrou — e a Ana ficou aliviada, porque um produto sem nome na vitrine é pior do que um erro na tela.</p>
+
+<p>É exatamente para isso que o <code>NOT NULL</code> existe. Ele é uma promessa feita no esquema: “esta
+coluna sempre terá valor”. O banco não guarda “nada” ali, nunca. Quando alguém tenta, ele recusa a linha
+inteira e avisa. A regra é verificada no momento da escrita, linha por linha, antes de o dado chegar ao
+disco.</p>
+
+<p>A palavra <code>NULL</code> assusta quem vem de outras linguagens, onde o vazio costuma ser
+<code>""</code> ou <code>0</code>. No SQL, <code>NULL</code> é a ausência de valor — diferente de zero,
+diferente de texto vazio. É por isso que uma coluna de texto aceita <code>''</code> (texto vazio) e recusa
+<code>NULL</code> (nada). Essa distinção volta em toda parte do guia, inclusive nas consultas com
+<code>IS NULL</code>.</p>
+
+<h2>2. O contrato da coluna</h2>
+
+<p>Quatro palavras aparecem sempre juntas quando o assunto é integridade de coluna, e vale separá-las agora.
+Elas não são sinônimos, e confundi-las é a causa de metade dos problemas de carga.</p>
+
+<dl class="anatomy">
+<dt><code>NOT NULL</code></dt>
+<dd>A regra de que a coluna não aceita ausência de valor. Aparece como <code>NO</code> na coluna
+<em>Nullable</em> do <code>\d</code>. Vale para <code>INSERT</code> e para <code>UPDATE</code>.</dd>
+<dt><code>NULL</code></dt>
+<dd>A ausência de valor, escrita sem aspas. Não é zero, não é texto vazio e não é igual a nada — nem a si
+mesmo. Numa coluna sem <code>NOT NULL</code>, é um valor perfeitamente válido.</dd>
+<dt><code>DEFAULT</code></dt>
+<dd>O valor que o banco coloca quando a coluna é <em>omitida</em> na escrita. Só entra em ação se você não
+citar a coluna; se você escrever <code>NULL</code> nela, o default não é usado.</dd>
+<dt>linha recusada</dt>
+<dd>No <code>DETAIL</code>, o conteúdo exato da linha que o banco não aceitou, na ordem das colunas. É o
+retrato do que você tentou gravar.</dd>
+<dt><code>CHECK</code></dt>
+<dd>Outra regra, de conteúdo: <code>preco &gt; 0</code>, por exemplo. <code>NOT NULL</code> cuida da
+presença; <code>CHECK</code> cuida do valor. Uma não substitui a outra.</dd>
+</dl>
+
+<p>No banco da padaria, todas as colunas de negócio são <code>NOT NULL</code>: <code>produtos.nome</code>,
+<code>categoria</code>, <code>preco</code>, <code>estoque</code>, e o mesmo vale para <code>pedidos</code> e
+<code>itens_pedido</code>. As únicas que aceitam <code>NULL</code> são <code>clientes.email</code> e
+<code>clientes.cidade</code> — porque nem todo cliente tem e-mail, e isso é uma decisão de negócio, não um
+esquecimento.</p>
+
+<h2>3. A mensagem, linha por linha</h2>
+
+<p>A mensagem do <code>NOT NULL</code> tem duas linhas e nenhuma setinha. Isso já diz algo: o problema não
+está na escrita do comando, está no valor que você mandou. O banco não tem como apontar um caractere
+culpado, porque o culpado é a ausência.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select count(*) from produtos=5">
+  <p class="try-task">O <code>INSERT</code> manda <code>null</code> no nome. Rode, leia a mensagem e o
+  <code>DETAIL</code>, e cadastre o pão de queijo com um nome de verdade.</p>
+<pre class="sql">insert into produtos
+  (nome, categoria, preco)
+values (null, 'padaria', 4.50);</pre>
+<pre class="out">
+ERROR:  null value in column "nome" of relation "produtos" violates not-null constraint
+DETAIL:  Failing row contains (5, null, padaria, 4.50, 0).
+</pre>
+<pre class="solucao">insert into produtos
+  (nome, categoria, preco)
+values ('Pão de queijo', 'padaria', 4.50);</pre>
+</div>
+
+<p>A primeira linha diz o essencial: <code>null value in column "nome" of relation "produtos"</code> — a
+coluna, a tabela e o motivo. A segunda, o <code>DETAIL</code>, mostra a linha que o banco tentou gravar:
+<code>Failing row contains (5, null, padaria, 4.50, 0)</code>. Repare na ordem: <code>id</code>,
+<code>nome</code>, <code>categoria</code>, <code>preco</code>, <code>estoque</code>. O <code>5</code> é o id
+que o <code>serial</code> já tinha reservado, e o <code>0</code> é o default do estoque, que funcionou.</p>
+
+<p>Essa linha é o melhor retrato que você vai ter do problema: mostra que o resto estava certo e que só uma
+coluna ficou vazia. Em uma carga de mil linhas, é o que permite descobrir qual registro quebrou sem abrir o
+arquivo. E, como o erro é por linha, o <code>INSERT</code> inteiro é cancelado — não entra metade.</p>
+
+<p>Um detalhe que confunde: o id reservado é perdido. O <code>serial</code> pede o próximo número antes de a
+linha ser validada, então o número 5 foi consumido por um <code>INSERT</code> que não gravou nada. O próximo
+produto que entrar vai receber 6. Buraco na numeração não é corrupção: é o preço de reservar antes de
+validar, e é normal.</p>
+
+<h2>4. Omitir não é preencher</h2>
+
+<p>Quem vem de planilha pensa em “célula vazia”. No <code>INSERT</code>, existem duas coisas diferentes: não
+citar a coluna e citar a coluna com <code>NULL</code>. A primeira deixa o <code>DEFAULT</code> agir (se
+existir); a segunda escreve ausência de propósito. Sem default, as duas terminam no mesmo lugar quando a
+coluna é <code>NOT NULL</code>.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select nome from produtos order by id desc limit 1=Pão de queijo">
+  <p class="try-task">Este <code>INSERT</code> simplesmente não cita a coluna <code>nome</code>. Rode, veja
+  o que o banco faz e conserte incluindo a coluna que falta.</p>
+<pre class="sql">insert into produtos
+  (categoria, preco)
+values ('padaria', 4.50);</pre>
+<pre class="out">
+ERROR:  null value in column "nome" of relation "produtos" violates not-null constraint
+DETAIL:  Failing row contains (5, null, padaria, 4.50, 0).
+</pre>
+<pre class="solucao">insert into produtos
+  (nome, categoria, preco)
+values ('Pão de queijo', 'padaria', 4.50);</pre>
+</div>
+
+<p>A mensagem é a mesma, e o <code>DETAIL</code> mostra a linha com <code>null</code> no lugar do nome. Isso
+é o banco sendo explícito: “a coluna que você não citou não tem default, então virou
+<code>NULL</code>, e <code>NULL</code> aqui não pode”. Note que <code>estoque</code> não deu erro porque tem
+<code>DEFAULT 0</code> — a mesma omissão, resultados diferentes, porque o esquema é diferente.</p>
+
+<p>A leitura prática é: quando o <code>INSERT</code> falha por <code>NOT NULL</code>, olhe a lista de colunas
+antes de olhar os valores. Pode ser que a coluna esteja faltando na lista, e não vazia nos valores. São dois
+consertos diferentes: acrescentar a coluna (e um valor) ou criar um default para ela.</p>
+
+<h2>5. O <code>DEFAULT</code>: quando omitir é permitido</h2>
+
+<p>Se a regra é “esta coluna sempre tem valor”, o <code>DEFAULT</code> é o que permite omiti-la sem violar a
+regra: quando o valor não vem, o banco usa o padrão. É assim que <code>estoque</code> entra com
+<code>0</code> e <code>status</code> entra com <code>'aberto'</code>. Criar um default é uma decisão de
+esquema, e ela muda o que o aplicativo precisa mandar.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select categoria from produtos where nome = 'Pão de queijo'=padaria">
+  <p class="try-task">Crie um default para <code>categoria</code> e só então rode o <code>INSERT</code> que
+  omite essa coluna. O pão de queijo tem de entrar como <code>padaria</code>.</p>
+<pre class="sql">insert into produtos (nome, preco)
+values ('Pão de queijo', 4.50);</pre>
+<pre class="out">
+ERROR:  null value in column "categoria" of relation "produtos" violates not-null constraint
+DETAIL:  Failing row contains (5, Pão de queijo, null, 4.50, 0).
+</pre>
+<pre class="solucao">alter table produtos
+  alter column categoria
+  set default 'padaria';
+
+insert into produtos (nome, preco)
+values ('Pão de queijo', 4.50);</pre>
+</div>
+
+<p>O <code>ALTER TABLE</code> muda o esquema para as próximas escritas; as linhas que já existem não são
+tocadas. Depois dele, o <code>INSERT</code> que omite <code>categoria</code> funciona, e o valor gravado é
+<code>'padaria'</code>. Repare que o default não é um “valor mágico” escondido: ele fica visível no
+<code>\d produtos</code>, na coluna <em>Default</em>, e qualquer pessoa do time pode ler.</p>
+
+<p>Vale pensar no default como uma linha a mais do contrato da coluna, e não como um “valor inicial do
+programa”. Ele mora no banco, aparece no <code>\d</code> e vale para qualquer cliente: o site, o script de
+carga, o notebook da Ana e o relatório que alguém rodar daqui a seis meses. Se o formulário passasse a mandar
+<code>'padaria'</code> por conta própria, a regra existiria em dois lugares e um deles ficaria desatualizado —
+o clássico “funciona no site e não funciona na carga”.</p>
+
+<p>Um cuidado: <code>DEFAULT</code> não salva quem escreve <code>NULL</code> de propósito. O default só age
+quando a coluna é omitida. Se o aplicativo manda <code>null</code> explícito, o banco respeita a intenção e
+recusa. Para os dois casos ao mesmo tempo existiria outro caminho — trocar o default e não mandar a coluna —
+e é por isso que “o campo veio vazio do formulário” precisa virar “não mandei a coluna”, não
+“mandei null”.</p>
+
+<h2>6. Em transação, o estrago é maior</h2>
+
+<p>Fora de transação, o erro cancela o comando e a sessão segue viva. Dentro de uma transação, o erro cancela
+a transação inteira: o PostgreSQL marca a sessão como abortada e recusa qualquer comando seguinte até você
+dar <code>ROLLBACK</code>. Quem não conhece o comportamento acha que o banco “travou”, porque até um
+<code>SELECT</code> simples passa a falhar.</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=*# insert into produtos (nome, categoria, preco) values (null, 'padaria', 4.50);
+ERROR:  null value in column "nome" of relation "produtos" violates not-null constraint
+DETAIL:  Failing row contains (5, null, padaria, 4.50, 0).
+loja=!# select count(*) from produtos;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+loja=!# rollback;
+ROLLBACK
+loja=#</pre>
+
+<p>Os prompts contam a história: <code>=#</code> é sessão normal, <code>=*#</code> é transação aberta,
+<code>=!#</code> é transação abortada. Quando o <code>!</code> aparece, não adianta tentar consertar com mais
+SQL: o único caminho é <code>ROLLBACK</code> (ou <code>COMMIT</code>, que também desfaz) e começar de novo. É
+por isso que transação longa com carga grande é uma faca de dois gumes.</p>
+
+<p>Em script, o comportamento depende de uma opção. Sem ela, o <code>psql</code> continua depois do erro e
+pode gravar metade da carga; com <code>ON_ERROR_STOP</code>, ele para no primeiro erro e sai com código
+diferente de zero — que é o que um agendador de tarefas precisa para saber que algo falhou:</p>
+
+<pre class="term">ana@notebook:~$ psql -d loja -v ON_ERROR_STOP=1 -f carga.sql
+INSERT 0 1
+psql:carga.sql:2: ERROR:  null value in column "nome" of relation "produtos" violates not-null constraint
+DETAIL:  Failing row contains (6, null, padaria, 4.50, 0).
+ana@notebook:~$ echo $?
+1</pre>
+
+<p>O prefixo <code>psql:carga.sql:2:</code> diz o arquivo e a linha; o <code>echo $?</code> confirma o código
+de saída. Se as duas linhas estivessem dentro de <code>BEGIN … COMMIT</code>, o erro abortaria a transação e
+nada seria gravado — nem a primeira linha, que tinha dado <code>INSERT 0 1</code>.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O campo opcional que o formulário manda como null</p>
+<p>O cadastro de cliente tem cidade opcional. O aplicativo, quando o campo vem vazio, manda
+<code>null</code> — e isso funciona, porque <code>cidade</code> aceita <code>NULL</code>. No dia em que a
+Ana decidiu que cidade passa a ser obrigatória, o erro começou a aparecer em todo cadastro antigo. O conserto
+foi em duas etapas: preencher o que faltava e só então aplicar o <code>NOT NULL</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A carga que parou na linha 837</p>
+<p>Um arquivo com duas mil linhas, uma delas com o nome vazio. Sem <code>ON_ERROR_STOP</code>, o
+<code>psql</code> grava 837 linhas, falha na 838 e continua — deixando a carga pela metade. Com a opção
+ligada, ele para na primeira falha e você conserta o arquivo antes de rodar de novo. Para carga, quase sempre
+é o que se quer.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O UPDATE que apagou o nome</p>
+<p>Um script de “limpeza” fez <code>update produtos set nome = null where id = 1</code> para testar. O banco
+recusou na hora, com <code>Failing row contains (1, null, padaria, 0.90, 200)</code>. Sem a regra, a vitrine
+teria um produto sem nome até alguém notar. Regra no banco é o que segura o erro mesmo quando o script é
+descartável.</p>
+</div>
+
+<p>Os três cenários mostram o mesmo padrão: a regra não impede o trabalho, ela impede o dado ruim. O
+incômodo que ela causa é o momento em que você descobre o problema — e é sempre melhor descobrir no
+<code>INSERT</code> do que na vitrine.</p>
+
+<h2>8. Como consertar</h2>
+
+<p>Existem três consertos possíveis, e a escolha depende da intenção. Dar um valor de verdade é o conserto
+normal: o nome existe, você só não mandou. Criar um <code>DEFAULT</code> faz sentido quando a ausência tem um
+significado claro e repetitivo, como estoque zero. E afrouxar a regra (permitir <code>NULL</code>) só faz
+sentido se a coluna realmente puder ser desconhecida — o que, para nome de produto, não é o caso.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os consertos possíveis e quando cada um é o certo</caption>
+<thead><tr><th>Situação</th><th>Conserto</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td>o valor existe, só não foi enviado</td><td>incluir a coluna e o valor no
+<code>INSERT</code></td><td>conferir a ordem das colunas e dos valores</td></tr>
+<tr><td>a ausência tem um padrão</td><td><code>DEFAULT</code> na coluna</td><td>só vale quando a coluna é
+omitida, não quando recebe <code>null</code></td></tr>
+<tr><td>a coluna pode ser desconhecida</td><td>remover o <code>NOT NULL</code></td><td>pensar duas vezes:
+depois, todo <code>SELECT</code> precisa lidar com <code>NULL</code></td></tr>
+<tr><td>a coluna passou a ser obrigatória</td><td>preencher as linhas nulas e depois aplicar
+<code>SET NOT NULL</code></td><td>o <code>ALTER</code> falha se ainda houver nulo</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O último caso merece a mensagem exata, porque ela é a prova de que o banco confere antes de mudar:
+<code>column "cidade" of relation "clientes" contains null values</code>. Ele não aplica a regra e deixa o
+problema para depois; recusa a alteração e mostra o motivo. A ordem é sempre essa: limpar os dados, depois
+apertar a regra.</p>
+
+<h2>9. O mapa rápido e o exercício</h2>
+
+<p>Três mensagens vizinhas costumam ser confundidas, e vale ter a diferença na ponta da língua.
+<code>not-null constraint</code> é sobre presença de valor; <code>check constraint</code> é sobre conteúdo; e
+<code>invalid input syntax</code> é sobre tipo. As três aparecem no mesmo lugar do log e pedem consertos
+diferentes.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde olhar na mensagem de NOT NULL</caption>
+<thead><tr><th>Pedaço</th><th>O que revela</th><th>Como usar</th></tr></thead>
+<tbody>
+<tr><td><code>column "x"</code></td><td>a coluna que ficou vazia</td><td>procurar <code>x</code> na lista de
+colunas do <code>INSERT</code></td></tr>
+<tr><td><code>of relation "t"</code></td><td>a tabela</td><td>conferir o esquema dela com
+<code>\d t</code></td></tr>
+<tr><td><code>Failing row contains</code></td><td>a linha inteira, na ordem das colunas</td><td>achar qual
+posição ficou <code>null</code></td></tr>
+<tr><td>a ausência de <code>LINE</code></td><td>o problema é o valor, não o texto</td><td>não procure caret:
+conserte o dado</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício é o conserto mais comum: o <code>INSERT</code> esqueceu uma coluna obrigatória. Complete com o
+nome da coluna que o banco vai cobrar.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o INSERT</p>
+<div class="ex-code">insert into produtos
+  (<input data-answer="nome">, categoria, preco)
+values ('Pão de queijo', 'padaria', 4.50);</div>
+<p class="ex-dica">Dica: é a coluna que aparece no começo da mensagem, entre aspas, logo depois de
+<code>column</code>.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p><code>NOT NULL</code> é a promessa de que a coluna sempre terá valor. Quando a promessa é quebrada, a
+mensagem diz a coluna, a tabela e — no <code>DETAIL</code> — a linha inteira que o banco tentou gravar. Não há
+<code>LINE</code> nem caret, e isso é uma pista: o problema está no dado, não na escrita.</p>
+
+<p>Omitir uma coluna e escrever <code>NULL</code> nela são coisas diferentes: a primeira usa o
+<code>DEFAULT</code>, se existir; a segunda é ausência declarada. Sem default, as duas terminam no mesmo
+erro. E o id reservado pela tentativa falha não volta — buraco na numeração é normal.</p>
+
+<p>Dentro de uma transação, o erro aborta tudo e o prompt ganha <code>!</code> até o <code>ROLLBACK</code>.
+Em script, <code>-v ON_ERROR_STOP=1</code> faz o <code>psql</code> parar na primeira falha e sair com código
+1. E antes de apertar uma coluna com <code>SET NOT NULL</code>, limpe os nulos — o banco recusa a alteração
+enquanto houver algum.</p>
+
+<p>Na próxima aula, o valor tem o tipo certo, está presente, e ainda assim é recusado: a coluna é
+<code>UNIQUE</code> e alguém já usou aquele valor.</p>
+
+<h2>Resumo</h2>
+
+<p><code>NOT NULL</code> impede a ausência de valor. O erro vem como <code>null value in column "x" of
+relation "t" violates not-null constraint</code>, com um <code>DETAIL</code> mostrando a linha recusada na
+ordem das colunas. Esse erro não traz <code>LINE</code> nem caret, porque depende do valor e não da sintaxe.</p>
+
+<p><code>NULL</code> é ausência de valor, diferente de <code>0</code> e de <code>''</code>. Uma coluna sem
+<code>NOT NULL</code> aceita <code>NULL</code>; com a regra, recusa. O <code>DEFAULT</code> só age quando a
+coluna é omitida — escrever <code>NULL</code> explicitamente ignora o default.</p>
+
+<p>Dentro de transação, o erro aborta a transação e todo comando seguinte falha até o <code>ROLLBACK</code>;
+os prompts <code>=*#</code> e <code>=!#</code> mostram o estado. Em carga, <code>ON_ERROR_STOP</code> evita
+gravar metade. Para tornar uma coluna obrigatória, preencha antes: <code>SET NOT NULL</code> falha com
+<code>contains null values</code> enquanto houver nulo.</p>
+
+<p>O conserto padrão é dar o valor; o conserto de esquema é criar o default; e afrouxar a regra é a última
+opção, só quando a ausência é legítima. Na dúvida, conserte o dado — a regra está ali justamente porque
+alguém já viu o estrago de um nome vazio na vitrine.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>DETAIL</code> de um erro de
+<code>NOT NULL</code> mostra?</p>
+<label><input type="radio" name="q1"> a linha do arquivo onde o comando começou</label>
+<label><input type="radio" name="q1"> a linha inteira que o banco tentou gravar, na ordem das
+colunas</label>
+<label><input type="radio" name="q1"> o nome do índice que sustenta a regra</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. A coluna tem <code>DEFAULT</code> e você escreve
+<code>NULL</code> nela. O que acontece?</p>
+<label><input type="radio" name="q2"> o default substitui o null</label>
+<label><input type="radio" name="q2"> o banco escolhe o menor valor possível</label>
+<label><input type="radio" name="q2"> o null é gravado (ou recusado, se houver
+<code>NOT NULL</code>)</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Depois de um erro dentro de uma transação, todo comando
+segue falhando. O que fazer?</p>
+<label><input type="radio" name="q3"> <code>ROLLBACK</code> para sair da transação abortada</label>
+<label><input type="radio" name="q3"> repetir o mesmo comando até funcionar</label>
+<label><input type="radio" name="q3"> desconectar e ligar de novo no banco</label>
+</div>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

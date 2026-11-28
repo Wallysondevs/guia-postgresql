@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RIGHT e FULL | Guia PostgreSQL</title>
+<meta name="description" content="O RIGHT JOIN como espelho do LEFT, o FULL JOIN que preserva os dois lados, os dois NULLs diferentes e por que quase ninguém escreve right no dia a dia.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O <span class="hl">RIGHT JOIN</span> e o <span class="hl">FULL JOIN</span></h1>
+<p class="intro">A Ana passou a vender em dois lugares: no balcão da padaria e no aplicativo de entrega. Os
+cardápios deveriam ser iguais, mas não são — tem item que só existe na loja e item que só existe no
+aplicativo. Ela montou a comparação com <code>join</code> e recebeu uma única linha, justamente o item que
+estava nos dois. Nesta aula ela vira o <code>left join</code> do avesso com o <code>right join</code> e
+aprende o <code>full join</code>, o único que não deixa nenhum dos lados de fora — e entende por que quase
+ninguém escreve <code>right</code> no dia a dia.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>right join</code> preserva — e por que ele é o <code>left</code> com as tabelas trocadas.</li>
+  <li>O que o <code>full join</code> faz quando nenhum dos dois lados tem par.</li>
+  <li>Ler os dois <code>NULL</code> diferentes do full: falta à esquerda ou falta à direita.</li>
+  <li>Rotular a origem de cada linha com <code>case ... end</code>.</li>
+  <li>Por que o time da Ana proíbe <code>right join</code> no código de produção.</li>
+  <li>Os tropeços que transformam um full em inner sem avisar.</li>
+</ul>
+</div>
+
+<h2>1. A cena: os dois cardápios que não batem</h2>
+
+<p>Uma padaria pequena tem um problema de logística invisível: o cardápio do balcão e o cardápio do
+aplicativo são atualizados por pessoas diferentes, em horários diferentes. Na terça-feira a Ana abriu as duas
+listas lado a lado e viu o resultado de semanas de desencontro. O pão francês estava nos dois. O café coado
+só no balcão, porque o aplicativo não vende bebida quente. O bolo de fubá só no balcão, porque a embalagem
+não aguentava o transporte. E o suco de laranja só no aplicativo, porque na loja ele era feito na hora e não
+sobrava para vender.</p>
+
+<p>Três linhas de um lado, duas do outro, quatro itens diferentes no total. A consulta que ela escreveu,
+porém, devolveu <em>uma</em> linha: o pão francês. O <code>join</code> que ela conhece da aula anterior não
+estava errado — ele responde exatamente “o que está nos dois lados”. O problema é que a pergunta da Ana não
+era essa. Ela queria “o que existe em cada lado e onde está a diferença”, e para essa pergunta existem dois
+verbos que ainda faltavam no vocabulário dela: <code>right join</code> e <code>full join</code>.</p>
+
+<p>Vale reparar no que a consulta escondeu. As duas linhas que sumiram não são lixo: são o assunto. O café
+coado e o bolo de fubá contam que o aplicativo não vende tudo o que a loja vende; o suco de laranja conta o
+contrário. Um relatório que só mostra a interseção é ótimo para responder “quanto vendi dos dois” e péssimo
+para responder “o que está faltando”. Quem monta painel de catálogo aprende isso na primeira semana: a
+diferença mora justamente nas linhas que o inner join joga fora.</p>
+
+<h2>2. O RIGHT é o LEFT de cabeça para baixo</h2>
+
+<p>O <code>right join</code> preserva a tabela da <em>direita</em>: tudo o que está escrito depois da palavra
+<code>join</code> aparece no resultado, mesmo sem par do outro lado, e o lado que falta vem preenchido com
+<code>NULL</code>. É o mesmo contrato do <code>left join</code>, com o espelho virado. Isso significa que
+estes dois comandos produzem o mesmo resultado, linha por linha, coluna por coluna:</p>
+
+<pre class="term">loja=# select c.nome, count(p.id) as pedidos
+loja-# from pedidos p
+loja-# right join clientes c
+loja-#   on c.id = p.cliente_id
+loja-# group by c.nome
+loja-# order by c.nome;
+ nome | pedidos
+------+---------
+ Ana  |       2
+ Bia  |       1
+ Caio |       1
+(3 rows)</pre>
+
+<p>Se você trocar as duas tabelas de lugar e escrever <code>from clientes c left join pedidos p</code>, o
+banco devolve exatamente as três mesmas linhas. Não é coincidência: é a definição. O <code>right</code> existe
+porque a ordem das tabelas no <code>from</code> às vezes é imposta por outra coisa — a tabela grande que você
+quer que o planejador leia primeiro, a consulta que já estava escrita assim, o relatório que o colega
+montou — e reescrever tudo para caber um <code>left</code> é trabalho sem prêmio. O banco aceita as duas
+formas, e as duas querem dizer a mesma coisa.</p>
+
+<dl class="anatomy">
+<dt>right join</dt>
+<dd>Preserva a tabela escrita à direita do <code>join</code> e completa a esquerda com <code>NULL</code>
+quando não há par. Mesmo resultado do <code>left</code> com as tabelas trocadas.</dd>
+<dt>full join</dt>
+<dd>Preserva os dois lados. Toda linha de qualquer uma das tabelas aparece; o que não teve par vem com
+<code>NULL</code> do lado que faltou.</dd>
+<dt>outer</dt>
+<dd>Palavra opcional que só reforça “preserva os dois lados”: <code>left outer join</code> é o mesmo que
+<code>left join</code>, e <code>full outer join</code> é o mesmo que <code>full join</code>.</dd>
+<dt>origem da linha</dt>
+<dd>O teste que revela de que lado a linha veio: <code>l.nome is null</code> diz “só existe à direita”,
+<code>e.nome is null</code> diz “só existe à esquerda”.</dd>
+<dt>case ... end</dt>
+<dd>Expressão condicional do SQL. Devolve o primeiro <code>then</code> cuja condição for verdadeira e serve
+para transformar os dois <code>NULL</code> do full em texto legível.</dd>
+</dl>
+
+<h2>3. O primeiro RIGHT: a Dora entra no relatório</h2>
+
+<p>A caixa começa com a consulta da aula passada, ainda com <code>join</code> simples e com a Dora cadastrada
+sem nenhum pedido. A saída tem quatro linhas e nenhuma Dora: o inner join só mostra quem comprou. O conserto
+é uma palavra, mas a escolha dela importa. Escrevendo <code>right join clientes c</code>, a tabela preservada
+passa a ser a dos clientes — e a Dora aparece com as colunas do pedido em branco.</p>
+
+<div class="trypg" data-goal="texto:Dora">
+  <p class="try-task">A Dora está cadastrada e não tem pedido, então não aparece. Troque o
+  <code>join</code> por <code>right join</code> sem mudar a ordem das tabelas, para que a lista preserve
+  todos os clientes.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', 'Santos');
+
+select c.nome, p.status
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+order by c.nome;</pre>
+<pre class="out">
+INSERT 0 1
+nome | status
+-----+---------
+Ana  | entregue
+Ana  | pago
+Bia  | entregue
+Caio | aberto
+(4 rows)
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', 'Santos');
+
+select c.nome, p.status
+from pedidos p
+right join clientes c
+  on c.id = p.cliente_id
+order by c.nome;</pre>
+</div>
+
+<p>A saída agora tem cinco linhas, e a última é a Dora com a coluna de status em branco. Repare que a
+consulta ficou esquisita de ler: o <code>from</code> começa por <code>pedidos</code>, mas quem manda no
+resultado é <code>clientes</code>. É por isso que o <code>right</code> tem fama de confuso. Ele funciona
+exatamente como promete, e mesmo assim obriga quem lê a fazer uma ginástica mental: “a tabela preservada é a
+da direita, então...”.</p>
+
+<p>Nesta consulta, o <code>left</code> equivalente é literalmente a mesma pergunta escrita na ordem natural:
+<code>from clientes c left join pedidos p on p.cliente_id = c.id</code>. As duas versões devolvem as mesmas
+cinco linhas. Guarde essa equivalência, porque ela é a chave da seção 7: o <code>right</code> não acrescenta
+poder nenhum ao SQL, só acrescenta uma maneira de escrever a mesma coisa.</p>
+
+<h2>4. O FULL: nenhum dos dois lados fica de fora</h2>
+
+<p>Quando a pergunta é “compare duas listas e me mostre tudo o que existe em cada uma”, nem <code>left</code>
+nem <code>right</code> bastam: cada um protege um lado e sacrifica o outro. O <code>full join</code> protege
+os dois. Toda linha da tabela da esquerda aparece, toda linha da direita aparece, e as que têm par aparecem
+uma vez só, com as colunas dos dois lados preenchidas.</p>
+
+<p>Na caixa abaixo, a Ana criou duas tabelas pequenas para representar os cardápios — uma com os três itens do
+balcão, outra com os dois itens do aplicativo — e pediu para comparar. A consulta começa com
+<code>join</code>, então o resultado é uma linha só: o pão francês, o único item presente nos dois. Trocar por
+<code>full join</code> traz as quatro linhas que ela queria ver desde o começo.</p>
+
+<div class="trypg" data-goal="texto:Suco de laranja;;texto:Bolo de fubá">
+  <p class="try-task">A comparação traz só o item que está nos dois cardápios. Troque por
+  <code>full join</code> para ver também o que só a loja vende e o que só a entrega vende.</p>
+<pre class="sql">create table cardapio_loja
+  (nome text);
+create table cardapio_entrega
+  (nome text);
+
+insert into cardapio_loja
+values ('Pão francês'),
+  ('Café coado'),
+  ('Bolo de fubá');
+
+insert into cardapio_entrega
+values ('Pão francês'),
+  ('Suco de laranja');
+
+select l.nome as loja,
+  e.nome as entrega
+from cardapio_loja l
+join cardapio_entrega e
+  on e.nome = l.nome
+order by 1, 2;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+INSERT 0 3
+INSERT 0 2
+loja        | entrega
+------------+------------
+Pão francês | Pão francês
+(1 row)
+</pre>
+<pre class="solucao">create table cardapio_loja
+  (nome text);
+create table cardapio_entrega
+  (nome text);
+
+insert into cardapio_loja
+values ('Pão francês'),
+  ('Café coado'),
+  ('Bolo de fubá');
+
+insert into cardapio_entrega
+values ('Pão francês'),
+  ('Suco de laranja');
+
+select l.nome as loja,
+  e.nome as entrega
+from cardapio_loja l
+full join cardapio_entrega e
+  on e.nome = l.nome
+order by 1, 2;</pre>
+</div>
+
+<p>A saída tem quatro linhas. O pão francês aparece com os dois nomes preenchidos. O bolo de fubá e o café
+coado aparecem com a coluna <code>entrega</code> vazia. O suco de laranja aparece com a coluna
+<code>loja</code> vazia — e é essa linha que a consulta antiga nunca mostrava. É a mesma ideia do left join
+aplicada duas vezes ao mesmo tempo.</p>
+
+<p>Uma armadilha de leitura: aqui os dois lados são listas de nomes, então o item que falta “aparece” no nome
+do outro lado e parece que nada se perdeu. Em tabelas de verdade, com id e colunas diferentes em cada lado, a
+linha sem par fica com <em>todas</em> as colunas daquele lado em branco, e é fácil olhar a saída e não
+entender que aquela linha representa um item exclusivo da direita. Por isso a próxima seção é sobre interpretar
+o <code>NULL</code>, e a seguinte é sobre rotular cada linha.</p>
+
+<h2>5. Dois NULLs, dois significados</h2>
+
+<p>Num <code>full join</code>, uma célula vazia pode querer dizer duas coisas opostas. Se a coluna vazia é da
+tabela da esquerda, a linha só existe à direita. Se a coluna vazia é da direita, a linha só existe à esquerda.
+Sem essa distinção, o relatório vira um monte de traços e ninguém sabe de que lado está o problema. O teste é
+sempre o mesmo que você aprendeu no left join, aplicado a cada lado: <code>is null</code>, nunca
+<code>= null</code>.</p>
+
+<p>Um detalhe que tranquiliza: quando as duas tabelas são ligadas por uma chave estrangeira bem formada, o
+full join costuma devolver exatamente as mesmas linhas do inner. Não há órfão de nenhum lado, então não há
+<code>NULL</code> a preencher. Ver isso acontecer ajuda a confiar no comando — e é o teste rápido para saber
+se os dados estão íntegros:</p>
+
+<pre class="term">loja=# select c.nome, p.id
+loja-# from clientes c
+loja-# full join pedidos p
+loja-#   on p.cliente_id = c.id
+loja-# order by 1, 2;
+ nome | id
+------+----
+ Ana  |  1
+ Ana  |  2
+ Bia  |  3
+ Caio |  4
+(4 rows)</pre>
+
+<p>Quatro linhas, quatro pedidos, nenhum buraco: todo pedido tem cliente e todo cliente da base já comprou
+alguma vez. Se a saída tivesse cinco linhas, com um nome sem id, haveria cliente sem pedido; se tivesse uma
+linha com id e nome vazio, haveria pedido apontando para cliente inexistente — o tipo de sujeira que aparece
+quando alguém apaga cadastro direto no banco sem olhar as referências.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada tipo de join preserva</caption>
+<thead><tr><th>Comando</th><th>Linhas que sempre aparecem</th><th>O que fica de fora</th></tr></thead>
+<tbody>
+<tr><td><code>join</code></td><td>as que têm par dos dois lados</td><td>tudo o que não tem par</td></tr>
+<tr><td><code>left join</code></td><td>todas as da esquerda</td><td>as da direita sem par</td></tr>
+<tr><td><code>right join</code></td><td>todas as da direita</td><td>as da esquerda sem par</td></tr>
+<tr><td><code>full join</code></td><td>todas as das duas tabelas</td><td>nada</td></tr>
+<tr><td><code>cross join</code></td><td>todas as combinações</td><td>nada, e ainda multiplica</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A tabela acima é o mapa mental da família inteira. Quando você estiver em dúvida sobre qual usar, faça a
+pergunta ao contrário: “o que eu aceito perder?”. Se a resposta for “nada”, o comando é
+<code>full join</code>. Se for “os pedidos sem cliente não me interessam”, o comando é <code>left</code> com
+clientes à esquerda. E se a resposta for “não quero perder nada, e ainda quero saber de que lado está cada
+coisa”, aí é o full com o rótulo da próxima seção.</p>
+
+<h2>6. Rotular de onde veio cada linha</h2>
+
+<p>A saída do full join responde a pergunta, mas não a conta: quem lê precisa deduzir a origem olhando os
+buracos. O jeito adulto de resolver isso é criar uma coluna que diga, em português, de onde a linha veio. É
+uma expressão <code>case</code> com três casos — só à esquerda, só à direita, ou nos dois — e a ordem dos
+testes importa: se você testar “nos dois” primeiro, os outros dois nunca acontecem.</p>
+
+<div class="trypg" data-goal="texto:só entrega;;texto:só loja">
+  <p class="try-task">O relatório precisa dizer de que lado cada item está. Troque por
+  <code>full join</code> e mantenha o <code>case</code>: a coluna <code>origem</code> deve mostrar
+  <code>nos dois</code>, <code>só loja</code> ou <code>só entrega</code>.</p>
+<pre class="sql">create table cardapio_loja
+  (nome text);
+create table cardapio_entrega
+  (nome text);
+
+insert into cardapio_loja
+values ('Pão francês'),
+  ('Café coado'),
+  ('Bolo de fubá');
+
+insert into cardapio_entrega
+values ('Pão francês'),
+  ('Suco de laranja');
+
+select coalesce(l.nome, e.nome)
+    as item,
+  case
+    when l.nome is null
+      then 'só entrega'
+    when e.nome is null
+      then 'só loja'
+    else 'nos dois'
+  end as origem
+from cardapio_loja l
+join cardapio_entrega e
+  on e.nome = l.nome
+order by 2, 1;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+INSERT 0 3
+INSERT 0 2
+item        | origem
+------------+---------
+Pão francês | nos dois
+(1 row)
+</pre>
+<pre class="solucao">create table cardapio_loja
+  (nome text);
+create table cardapio_entrega
+  (nome text);
+
+insert into cardapio_loja
+values ('Pão francês'),
+  ('Café coado'),
+  ('Bolo de fubá');
+
+insert into cardapio_entrega
+values ('Pão francês'),
+  ('Suco de laranja');
+
+select coalesce(l.nome, e.nome)
+    as item,
+  case
+    when l.nome is null
+      then 'só entrega'
+    when e.nome is null
+      then 'só loja'
+    else 'nos dois'
+  end as origem
+from cardapio_loja l
+full join cardapio_entrega e
+  on e.nome = l.nome
+order by 2, 1;</pre>
+</div>
+
+<p>A saída fica legível de cima a baixo: o pão francês é <code>nos dois</code>, o suco de laranja é
+<code>só entrega</code>, e o bolo de fubá e o café coado são <code>só loja</code>. A Ana consegue entregar
+esse relatório para o rapaz do aplicativo sem escrever uma linha de explicação — que é o teste de um bom
+relatório.</p>
+
+<p>Duas observações sobre a construção. A primeira é o <code>coalesce(l.nome, e.nome)</code>: como só um dos
+lados tem valor em cada linha, ele devolve o nome que existir, e a coluna <code>item</code> nunca fica vazia.
+A segunda é a ordem dos <code>when</code>: o primeiro teste verdadeiro vence, então testar a ausência do lado
+esquerdo antes de qualquer outra coisa garante que as linhas exclusivas da direita não sejam capturadas pelo
+<code>else</code>. Se você inverter a ordem e testar <code>else</code> primeiro — o que não é possível, mas
+equivale a testar a igualdade antes — o rótulo sai sempre <code>nos dois</code>.</p>
+
+<h2>7. Por que quase ninguém usa RIGHT</h2>
+
+<p>O <code>right join</code> é uma ferramenta legítima e ao mesmo tempo quase ausente do código real. As
+razões são de leitura, não de capacidade. A primeira é que o cérebro lê da esquerda para a direita: quando
+alguém vê <code>from pedidos p join clientes c</code>, espera que o resultado seja guiado por pedidos. Com
+<code>right</code>, o resultado passa a ser guiado por clientes, e o leitor precisa parar, voltar e reler. Em
+revisão de código, esse tipo de parada é onde nascem os bugs.</p>
+
+<p>A segunda razão é que o <code>right</code> é sempre substituível por um <code>left</code> com as tabelas
+trocadas, sem perda nenhuma, e a troca é mecânica: mova a tabela preservada para a esquerda, mova a outra para
+a direita, e ajuste as condições do <code>on</code>. A terceira é social: guias de estilo e revisores pedem
+<code>left</code> sempre, então uma consulta com <code>right</code> chama atenção e vira discussão. Nada
+disso quer dizer que o comando seja ruim — quer dizer que o custo de escrever o incomum é maior que o
+benefício de manter a ordem original das tabelas.</p>
+
+<p>Existe uma exceção honesta: quando a consulta nasce de outra consulta. Se o <code>from</code> já foi
+montado com uma tabela enorme à esquerda e um catálogo pequeno à direita, virar o join de cabeça para baixo
+pode obrigar a reescrever os apelidos e o <code>where</code> inteiro. Nesse caso, o <code>right</code> é o
+comando que expressa a intenção com uma palavra. É exatamente o tipo de decisão que se toma uma vez e se
+documenta em um comentário, para o próximo leitor não achar que foi descuido.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Escolhendo o join pela pergunta da Ana</caption>
+<thead><tr><th>A pergunta</th><th>O join</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td>“Quais itens estão nos dois cardápios?”</td><td><code>join</code></td><td>só interessa o que tem par</td></tr>
+<tr><td>“Todos os clientes, com ou sem pedido”</td><td><code>left join</code></td><td>preserva a tabela dos clientes</td></tr>
+<tr><td>“Todos os pedidos, mesmo os sem cliente”</td><td><code>right join</code></td><td>preserva a tabela dos pedidos</td></tr>
+<tr><td>“Compare as duas listas, item por item”</td><td><code>full join</code></td><td>preserva os dois lados</td></tr>
+<tr><td>“Quero o que só existe na direita”</td><td><code>right join</code> + <code>is null</code></td><td>preserva a direita e filtra o buraco da esquerda</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. Os quatro tropeços do FULL JOIN</h2>
+
+<p>O primeiro tropeço é o <code>where</code> que desfaz o full. A regra é a mesma do left: filtrar no
+<code>where</code> uma coluna do lado que pode faltar elimina justamente as linhas sem par. Se você escreve
+<code>where e.preco &gt; 0</code> depois de um <code>full join</code>, as linhas que só existem na loja têm
+<code>e.preco</code> nulo, a comparação dá desconhecido e a linha desaparece. O resultado é um inner join
+disfarçado, e o pior é que ele parece certo até alguém perguntar por que sumiu o bolo de fubá.</p>
+
+<p>O segundo é esquecer que o full join exige tabelas <em>compatíveis</em> para se comparar. Duas listas de
+nomes se juntam por nome, mas duas tabelas de verdade se juntam por chave, e a chave às vezes é composta (id da
+loja mais id do produto). Junte por uma coluna só e o casamento fica frouxo: o mesmo produto de duas lojas
+diferentes vira uma linha só, e a comparação passa a mentir sem dar erro.</p>
+
+<p>O terceiro é ordenar sem pensar nos nulos. No Postgres, <code>NULL</code> é considerado maior que qualquer
+valor na ordenação padrão, então as linhas exclusivas se acumulam no fim da lista. Se o relatório é para ser
+lido por alguém, quase sempre vale ordenar pela coluna de origem — a que você criou com <code>case</code> — e
+não pela coluna que tem buracos. Ordenar pelo item também ajuda, desde que o <code>coalesce</code> esteja
+aplicado.</p>
+
+<p>O quarto é o custo. Um full join não pode ser resolvido olhando as linhas uma a uma de forma barata: o
+banco precisa das duas tabelas inteiras em memória ou em disco para combinar os dois lados. Em bases pequenas
+isso não se nota. Em tabelas de milhões de linhas, um full join por engano derruba a consulta. O hábito
+saudável é perguntar antes: eu realmente preciso dos dois lados, ou um left com o filtro certo responde?</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O catálogo que sumiu do aplicativo</p>
+<p>O rapaz do aplicativo reclamou que dois itens não apareciam na loja virtual. O relatório foi montado com
+<code>join</code> e mostrou apenas o pão francês; a conclusão apressada foi “o cadastro está vazio”. Com
+<code>full join</code>, as quatro linhas apareceram e o diagnóstico virou óbvio: o bolo de fubá e o café
+coado existiam no balcão e nunca tinham sido enviados para o aplicativo. O problema não era de estoque, era
+de cadastro.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A lista de e-mails que saiu torta</p>
+<p>Uma promoção foi disparada para a lista montada com <code>right join</code> entre pedidos e clientes. A
+intenção era “todos os clientes”, e o resultado até trazia todos — mas o publisher recebeu também linhas com
+nome vazio, porque um pedido antigo apontava para um cadastro apagado. O conserto foi trocar para
+<code>left join</code> com clientes à esquerda e colocar <code>where c.email is not null</code>, que é uma
+condição sobre o cliente, não sobre o pedido.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A conferência mensal de dois sistemas</p>
+<p>Uma vez por mês a Ana compara o cadastro de produtos do sistema antigo com o do novo. A consulta é um
+<code>full join</code> por código de barras com a coluna de origem escrita com <code>case</code>: o que existe
+só no antigo, o que existe só no novo, o que existe nos dois com preço diferente. É o caso em que o full não é
+luxo — é a única forma de responder “onde as duas bases discordam” numa consulta só.</p>
+</div>
+
+<h2>10. Três perguntas para fixar</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Você escreveu <code>from pedidos p right join clientes c</code>.
+Qual tabela tem todas as linhas preservadas?</p>
+<label><input type="radio" name="q1"> a de pedidos, porque aparece primeiro</label>
+<label><input type="radio" name="q1"> a de clientes, porque está à direita do join</label>
+<label><input type="radio" name="q1"> as duas, porque todo right preserva os dois lados</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Numa saída de <code>full join</code>, a coluna da esquerda
+veio vazia. O que isso quer dizer?</p>
+<label><input type="radio" name="q2"> que o dado foi apagado</label>
+<label><input type="radio" name="q2"> que a consulta tem erro de sintaxe</label>
+<label><input type="radio" name="q2"> que aquela linha só existe na tabela da direita</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual é o par equivalente de
+<code>a right join b</code>?</p>
+<label><input type="radio" name="q3"> <code>b left join a</code>, com as tabelas trocadas</label>
+<label><input type="radio" name="q3"> <code>a left join b</code>, sem trocar nada</label>
+<label><input type="radio" name="q3"> <code>a full join b</code>, porque right é um full pequeno</label>
+</div>
+
+<div class="exercise">
+<h2>Exercício: o espelho sem escrever left</h2>
+<p>A consulta abaixo precisa preservar os clientes, inclusive a Dora, mas sem usar a palavra
+<code>left</code>. Complete com o comando que faz esse papel:</p>
+<div class="ex-code">insert into clientes (nome, email, cidade)
+values ('Dora', 'dora@loja.test', 'Santos');
+
+select c.nome, p.total
+from pedidos p
+<input data-answer="right join"> clientes c
+  on c.id = p.cliente_id
+order by c.nome;</div>
+<p class="ex-dica">Dica: quem manda no resultado é a tabela da direita do comando. Se você trocar as duas
+tabelas de lugar e escrever <code>from clientes c left join pedidos p</code>, o resultado é o mesmo — e é
+assim que a maioria das equipes prefere deixar o código.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O <code>right join</code> é o espelho do <code>left</code>: preserva a tabela escrita à direita do
+<code>join</code> e completa a esquerda com <code>NULL</code>. O <code>full join</code> preserva os dois lados
+de uma vez, e é o único comando que responde “compare estas duas listas” sem perder linha. <code>outer</code>
+é uma palavra opcional que só reforça a ideia, então <code>full outer join</code> e <code>full join</code> são
+a mesma coisa.</p>
+
+<p>Num full join, o <code>NULL</code> tem dois donos: se falta à esquerda, a linha é exclusiva da direita; se
+falta à direita, é exclusiva da esquerda. O teste é <code>is null</code>, nunca <code>= null</code>, e o
+relatório fica pronto quando você troca o buraco por um rótulo com <code>case ... end</code> — testando
+primeiro a ausência do lado esquerdo, senão o <code>else</code> engole tudo.</p>
+
+<p>O <code>right</code> quase não aparece no código de produção porque é sempre substituível por um
+<code>left</code> com as tabelas trocadas, e porque a ordem de leitura do <code>from</code> engana quem
+revisa. Já o <code>full</code> tem lugar garantido na comparação entre sistemas, na conferência de catálogo e
+na caça a órfãos.</p>
+
+<p>Fique com dois hábitos desta aula: pergunte “o que eu aceito perder?” antes de escolher o join, e teste a
+integridade com um full join entre a tabela pai e a filha — se aparecer qualquer linha com um dos lados vazio,
+existe referência quebrada em algum lugar. Na próxima aula o assunto muda de lado: em vez de juntar tabelas,
+você vai multiplicá-las de propósito com o <code>cross join</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

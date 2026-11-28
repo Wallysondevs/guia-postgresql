@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tipos de dados | Guia PostgreSQL</title>
+<meta name="description" content="Tipos de dados no PostgreSQL: text e varchar, integer e bigint, numeric contra real, boolean, date e timestamptz, uuid e jsonb — o que cada um guarda de verdade.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Tipos de <span class="hl">dados</span></h1>
+<p class="intro">O caixa da padaria fechou com um centavo de diferença, e a Ana passou a tarde procurando o
+erro. Não era erro de conta: era o tipo da coluna. O preço estava guardado num tipo que não representa
+centavos exatamente, e a soma de três produtos dava <code>8.299999999999999</code> em vez de
+<code>8.30</code>. Nesta aula a Ana conhece as famílias de tipos do PostgreSQL, vê com os próprios olhos a
+diferença entre eles e aprende a escolher cada um com um motivo — porque tipo, em banco de dados, não é
+detalhe de programador: é decisão de esquema, e ela fica para sempre.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>As famílias de tipos: texto, inteiros, números com vírgula, datas, booleanos, identificadores e JSON.</li>
+  <li>Quando usar <code>text</code> e quando <code>varchar(n)</code> atrapalha.</li>
+  <li>Por que dinheiro pede <code>numeric</code> e nunca <code>real</code>.</li>
+  <li>O que <code>date</code>, <code>timestamp</code> e <code>timestamptz</code> guardam de diferente.</li>
+  <li>Como <code>uuid</code> e <code>jsonb</code> resolvem problemas que texto não resolve.</li>
+  <li>O que acontece quando o valor não cabe no tipo — e o que o banco faz com isso.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o centavo que sumiu</h2>
+
+<p>Toda tabela do banco da padaria declara um tipo em cada coluna: <code>text</code> para o nome,
+<code>numeric(8,2)</code> para o preço, <code>integer</code> para o estoque, <code>timestamptz</code> para a
+data do pedido. Essas palavras não são enfeite. Elas dizem ao PostgreSQL como guardar o valor, quanto espaço
+usar e — o mais importante para quem está começando — <em>o que é proibido</em> naquela coluna.</p>
+
+<p>O problema do centavo nasce de uma diferença matemática. Alguns tipos guardam números “de verdade”, com
+todas as casas decimais que couberem; outros guardam uma aproximação binária, do mesmo jeito que uma régua
+com marcas a cada milímetro não consegue medir um terço de milímetro. O tipo <code>real</code> (e o
+<code>double precision</code>) é do segundo grupo. O tipo <code>numeric</code> é do primeiro. Guardar dinheiro
+em <code>real</code> é como anotar o preço com lápis grosso: quase sempre dá certo, e um dia não dá.</p>
+
+<p>A escolha é difícil de mudar depois. Trocar o tipo de uma coluna com milhões de linhas exige reescrever a
+tabela, e trocar de <code>real</code> para <code>numeric</code> não recupera os centavos que já se perderam —
+eles nunca estiveram lá. Por isso a regra deste guia: pense no tipo quando a tabela nasce, não quando o caixa
+fecha errado.</p>
+
+<h2>2. As famílias de tipos</h2>
+
+<p>O PostgreSQL tem dezenas de tipos, mas cinco famílias resolvem quase todo esquema de aplicação. Texto para
+nomes e descrições; inteiros para contagens e identificadores; números com vírgula para dinheiro e medidas;
+datas e horas para quando as coisas aconteceram; e booleanos para sim e não. Fora delas, três tipos especiais
+aparecem cada vez mais: <code>uuid</code> para identificadores únicos, <code>jsonb</code> para dados
+semiestruturados e <code>bytea</code> para bytes crus.</p>
+
+<dl class="anatomy">
+<dt>text</dt>
+<dd>Texto de tamanho livre. É o tipo padrão para nome, e-mail, descrição e endereço no PostgreSQL.</dd>
+<dt>varchar(n)</dt>
+<dd>Texto com limite de <code>n</code> caracteres. Não economiza espaço; só recusa o que passa do limite.</dd>
+<dt>integer</dt>
+<dd>Inteiro de 32 bits, até cerca de 2,1 bilhões. Suficiente para estoque, não para id de sistema grande.</dd>
+<dt>numeric(p,s)</dt>
+<dd>Número decimal exato, com <code>p</code> dígitos no total e <code>s</code> depois da vírgula.</dd>
+<dt>real / double precision</dt>
+<dd>Ponto flutuante: rápido e aproximado. Serve para medida física, não para dinheiro.</dd>
+<dt>timestamptz</dt>
+<dd>Data e hora com fuso: guarda o instante e mostra no fuso da sessão.</dd>
+<dt>jsonb</dt>
+<dd>JSON guardado de forma binária, com operadores para consultar campo por campo.</dd>
+</dl>
+
+<p>Repare na linha do <code>varchar(n)</code>: ele <em>não</em> economiza espaço. Um <code>varchar(3)</code> e
+um <code>text</code> ocupam o mesmo tanto para a mesma string — a diferença é só a checagem de tamanho. Isso
+contraria o instinto de quem vem de outras linguagens, onde “caber em menos bytes” é ganho. Aqui, o limite é
+uma regra de negócio disfarçada de tipo, e regra de negócio costuma mudar.</p>
+
+<h2>3. Dinheiro pede numeric</h2>
+
+<p>O teste é curto e vale a aula inteira. A caixa abaixo cria uma tabela de vendas com o valor em
+<code>double precision</code>, grava dez centavos e vinte centavos e soma. O resultado não é trinta centavos:
+é um número com dezessete casas decimais, do jeito que o computador consegue representar aquele valor.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select sum(valor) from vendas=0.30">
+  <p class="try-task">O tipo está errado para dinheiro. Troque <code>double precision</code> por
+  <code>numeric(8,2)</code> e rode de novo: a soma tem de dar exatamente <code>0.30</code>.</p>
+<pre class="sql">create table vendas (
+  id serial primary key,
+  valor double precision
+);
+
+insert into vendas (valor)
+values (0.1), (0.2);
+
+select sum(valor) as total
+from vendas;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+              total
+-------------------
+0.30000000000000004
+(1 row)
+</pre>
+<pre class="solucao">create table vendas (
+  id serial primary key,
+  valor numeric(8,2)
+);
+
+insert into vendas (valor)
+values (0.1), (0.2);
+
+select sum(valor) as total
+from vendas;</pre>
+</div>
+
+<p>Na primeira versão, a soma sai <code>0.30000000000000004</code>. Na segunda, sai <code>0.30</code> — e note
+que o arredondamento nem entra na conversa: <code>numeric</code> guarda <code>0.10</code> como dez centésimos
+exatos, não como a melhor aproximação binária possível. A diferença aparece no caixa, no relatório e na
+conferência de fechamento, sempre com o mesmo sintoma: um centavo de folga que ninguém consegue explicar.</p>
+
+<p>A leitura de <code>numeric(8,2)</code> é simples: oito dígitos no total, dois deles depois da vírgula. Isso
+permite até <code>999999.99</code> — seis dígitos antes da vírgula e dois depois. Se o valor passar disso, o
+banco recusa com <code>numeric field overflow</code>, em vez de arredondar por conta própria. Para dinheiro em
+real, o mesmo esquema costuma usar <code>numeric(12,2)</code>; para dólar com mais casas, <code>numeric(14,4)</code>.</p>
+
+<p>Quando você <em>quer</em> ponto flutuante? Em medida física que já é aproximada: temperatura de um forno,
+coordenada geográfica, tempo de execução. Ali o erro de representação é menor que o erro da própria medição, e
+a velocidade de cálculo vale a pena. Dinheiro é o oposto: o valor é exato por natureza, e o erro é
+inaceitável — mesmo que seja de um centavo.</p>
+
+<p>Depois da correção, o <code>psql</code> de verdade mostra o tipo com a precisão declarada, e é essa a
+informação que você procura quando desconfia de uma conta errada:</p>
+
+<pre class="term">loja=# \d vendas
+                                   Table "public.vendas"
+ Column |     Type     | Collation | Nullable |              Default
+--------+--------------+-----------+----------+-----------------------------------
+ id     | integer      |           | not null | nextval('vendas_id_seq'::regclass)
+ valor  | numeric(8,2) |           | not null |
+Indexes:
+    "vendas_pkey" PRIMARY KEY, btree (id)</pre>
+
+<p>Transcrição de um <code>psql</code> real. Repare em duas coisas. A coluna <code>Type</code> traz
+<code>numeric(8,2)</code> — se estivesse <code>real</code>, a palavra ali seria outra, e você saberia em dois
+segundos por que a soma não fecha. E a coluna <code>Default</code> mostra <code>nextval(...)</code>, que é como
+o <code>serial</code> aparece: um valor padrão que puxa o próximo número de um contador.</p>
+
+<h2>4. Inteiros, e o dia em que o contador estoura</h2>
+
+<p>Para contagens, <code>integer</code> é o padrão confortável: vai de −2.147.483.648 a 2.147.483.647. Isso é
+muito para estoque de padaria e pouco para id de sistema que cresce rápido. Quando o número passa do limite, o
+banco não arredonda nem vira texto: ele para o comando com <code>ERROR: integer out of range</code>.</p>
+
+<p>Para identificadores, a recomendação moderna é <code>bigint</code> — inteiro de 64 bits, com margem
+absurdamente grande — ou <code>uuid</code>, que não depende de contador nenhum. Em banco de aplicação com
+muitos acessos, o contador também tem um custo escondido: ele serializa as inserções. Um <code>uuid</code>
+gerado no cliente evita essa fila, ao preço de um identificador comprido e ilegível.</p>
+
+<p>E há o <code>smallint</code>, que vai até 32.767. Ele existe e funciona, mas em disco economiza dois bytes
+por linha — quase nada, em troca de um limite que aparece quando você menos espera. O mesmo raciocínio do
+<code>varchar(n)</code>: só vale a pena quando existe uma razão de negócio, não por economia imaginária.</p>
+
+<p>Uma sessão de <code>psql</code> de verdade, com os dois erros de tipo mais comuns de quem está começando.
+O primeiro é o estouro do inteiro; o segundo é o texto que não é número:</p>
+
+<pre class="term">loja=# select 2147483647 + 1;
+ERROR:  integer out of range
+loja=# select 'abc'::integer;
+ERROR:  invalid input syntax for type integer: "abc"</pre>
+
+<p>Nenhum dos dois “corrige” o valor. O banco prefere parar a conta a devolver um número errado — e essa
+postura é a mesma em todo o resto: recusar é melhor que adivinhar. A tabela abaixo reúne os erros de tipo que
+aparecem no dia a dia, com a tradução de cada um.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os erros de tipo, traduzidos</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>value too long for type character varying(n)</code></td><td>o texto passou do limite da
+coluna</td><td>usar <code>text</code> ou validar antes</td></tr>
+<tr><td><code>integer out of range</code></td><td>o número passou de 2,1 bilhões</td><td>trocar a coluna para
+<code>bigint</code></td></tr>
+<tr><td><code>numeric field overflow</code></td><td>o valor não cabe no <code>numeric(p,s)</code></td><td>aumentar a
+precisão declarada</td></tr>
+<tr><td><code>invalid input syntax for type integer</code></td><td>o texto tem letra onde devia ter
+número</td><td>limpar o dado ou usar <code>text</code></td></tr>
+<tr><td><code>operator does not exist: text -&gt;&gt; unknown</code></td><td>o operador é de
+<code>jsonb</code>, e a coluna é <code>text</code></td><td>trocar o tipo da coluna</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>5. Texto: por que o varchar atrapalha</h2>
+
+<p>O <code>varchar(n)</code> parece organizado: “o nome tem no máximo 40 caracteres, então declaro 40”. Só que
+o limite não protege dado nenhum — ele <em>rejeita</em> dado. No dia em que chega um nome com 41, o cadastro
+não entra, e o problema aparece na frente do cliente, no balcão, com a fila esperando.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:INSERT 0 1;;valor:select count(*) from cadastro=1">
+  <p class="try-task">O nome não cabe em três caracteres e o banco recusa. Troque <code>varchar(3)</code> por
+  <code>text</code> e rode: o cadastro tem de entrar.</p>
+<pre class="sql">create table cadastro (
+  nome varchar(3)
+);
+
+insert into cadastro (nome)
+values ('Mariana');
+
+select * from cadastro;</pre>
+<pre class="out">
+CREATE TABLE
+ERROR:  value too long for type character varying(3)
+nome
+----
+(0 rows)
+</pre>
+<pre class="solucao">create table cadastro (
+  nome text
+);
+
+insert into cadastro (nome)
+values ('Mariana');
+
+select * from cadastro;</pre>
+</div>
+
+<p>A mensagem <code>value too long for type character varying(3)</code> é literal: o valor é mais longo do que
+o tipo aceita. Se você precisa mesmo de um limite, ele é melhor como <code>check (length(nome) &lt;= 40)</code>
+— porque ali o erro é seu, com nome e mensagem que você escolheu, e porque mudar um <code>check</code> é mais
+fácil de explicar do que mudar o tipo de uma coluna.</p>
+
+<p>Uma pegadinha de leitura: converter texto em <code>varchar(n)</code> com <code>::</code> <em>corta</em> sem
+avisar. <code>select 'abc'::varchar(2)</code> devolve <code>ab</code>, sem erro. Já a inserção numa coluna
+<code>varchar(2)</code> recusa. São comportamentos diferentes para a mesma ideia de limite, e é por isso que
+tanta gente se confunde — o corte silencioso ainda é pior que o erro.</p>
+
+<h2>6. Datas: o fuso não é detalhe</h2>
+
+<p>Existem três tipos de data e hora que você vai usar, e a diferença entre eles decide se o relatório fecha
+ou não. <code>date</code> guarda só o dia. <code>timestamp</code> guarda dia e hora, <em>sem</em> fuso: é o
+que está escrito no relógio da parede, sem dizer de qual parede. <code>timestamptz</code> guarda o instante —
+o momento absoluto — e mostra no fuso da sessão.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os tipos que você vai usar, com o uso certo de cada um</caption>
+<thead><tr><th>Tipo</th><th>Guarda</th><th>Use para</th></tr></thead>
+<tbody>
+<tr><td><code>text</code></td><td>texto de tamanho livre</td><td>nome, e-mail, descrição, endereço</td></tr>
+<tr><td><code>varchar(n)</code></td><td>texto com limite rígido</td><td>só quando o limite é regra de negócio
+mesmo</td></tr>
+<tr><td><code>integer</code> / <code>bigint</code></td><td>inteiro de 32 / 64 bits</td><td>contagem, estoque; id
+de sistema grande</td></tr>
+<tr><td><code>numeric(p,s)</code></td><td>decimal exato</td><td>dinheiro, preço, imposto, saldo</td></tr>
+<tr><td><code>real</code> / <code>double precision</code></td><td>ponto flutuante aproximado</td><td>medida
+física, coordenada, tempo de execução</td></tr>
+<tr><td><code>date</code></td><td>dia</td><td>data de nascimento, validade, feriado</td></tr>
+<tr><td><code>timestamptz</code></td><td>instante com fuso</td><td>quando algo aconteceu de verdade</td></tr>
+<tr><td><code>boolean</code></td><td>verdadeiro, falso ou nulo</td><td>ligado/desligado, ativo/inativo,
+pago/não</td></tr>
+<tr><td><code>uuid</code></td><td>identificador de 128 bits</td><td>id gerado fora do banco, sem contador</td></tr>
+<tr><td><code>jsonb</code></td><td>JSON consultável</td><td>configuração, preferência, dado de formato
+variável</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O caso clássico de confusão: a Ana mora em São Paulo e o servidor está em UTC. Um pedido feito às 21h de
+20 de novembro, horário de Brasília, é o mesmo instante que 00h de 21 de novembro em UTC. Se a coluna for
+<code>timestamp</code> sem fuso, o banco guarda “21h” e não sabe de onde; dois servidores em fusos diferentes
+gravam coisas diferentes para o mesmo momento, e o relatório do dia 20 perde uma venda. Com
+<code>timestamptz</code>, o instante é um só; o que muda é só a forma de mostrar.</p>
+
+<p>Regra prática: para “quando aconteceu”, use <code>timestamptz</code>. Para “que dia é esse no calendário” —
+validade de produto, data de nascimento, feriado — use <code>date</code>. O <code>timestamp</code> sem fuso
+fica para quando você quer o relógio da parede de propósito, como o horário de abertura da loja, que é sempre
+9h em São Paulo, não importa onde esteja o servidor.</p>
+
+<h2>7. Boolean, uuid e jsonb na prática</h2>
+
+<p>O <code>boolean</code> aceita três valores: <code>true</code>, <code>false</code> e nulo. Guardar
+<code>'sim'</code> ou <code>'não'</code> em texto funciona até alguém gravar <code>'Sim'</code>,
+<code>'S'</code> ou <code>'1'</code> e o relatório passar a ignorar metade das linhas. Um tipo booleano
+recusa essas variações na entrada e devolve sempre o mesmo formato — no <code>psql</code>, aparece como
+<code>t</code> e <code>f</code>.</p>
+
+<p>O <code>uuid</code> é um identificador de 128 bits, escrito com hífens. O PostgreSQL gera um com
+<code>gen_random_uuid()</code>. Ele serve quando o id precisa existir antes de chegar ao banco — num
+aplicativo que cria o registro offline, por exemplo — ou quando você quer ids que não revelem a ordem nem a
+quantidade de registros. O preço é o tamanho: dezesseis bytes contra quatro de um <code>integer</code>, e um
+índice maior por consequência.</p>
+
+<p>O <code>jsonb</code> guarda um documento JSON e permite consultar campo por campo com
+<code>-&gt;</code> (devolve JSON) e <code>-&gt;&gt;</code> (devolve texto). A caixa abaixo mostra o que
+acontece quando a coluna é <code>text</code>: a seta não existe para texto, e o banco para o comando.</p>
+
+<div class="trypg" data-goal="texto:francês;;existe:coluna:clientes.prefs">
+  <p class="try-task">A coluna nasceu como <code>text</code>, e o operador <code>-&gt;&gt;</code> não existe
+  para texto. Troque o tipo para <code>jsonb</code> e rode de novo: a consulta tem de devolver
+  <code>francês</code>.</p>
+<pre class="sql">alter table clientes
+  add column prefs text;
+
+update clientes
+set prefs = '{"pao": "francês"}'
+where id = 1;
+
+select prefs -&gt;&gt; 'pao' as pao
+from clientes
+where id = 1;</pre>
+<pre class="out">
+ALTER
+UPDATE 1
+ERROR:  operator does not exist: text -&gt;&gt; unknown
+DETAIL:  No operator of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 1: select prefs -&gt;&gt; 'pao' as pao
+                     ^
+</pre>
+<pre class="solucao">alter table clientes
+  add column prefs jsonb;
+
+update clientes
+set prefs = '{"pao": "francês"}'
+where id = 1;
+
+select prefs -&gt;&gt; 'pao' as pao
+from clientes
+where id = 1;</pre>
+</div>
+
+<p>Com <code>text</code>, o erro é <code>operator does not exist: text -&gt;&gt; unknown</code> — uma das
+mensagens mais úteis do PostgreSQL, porque ela diz exatamente qual operador e qual tipo não combinam. Com
+<code>jsonb</code>, a consulta devolve <code>francês</code>. Aproveite o <code>DETAIL</code> e o
+<code>HINT</code> que aparecem embaixo do erro: o banco está sugerindo, com todas as letras, que talvez falte
+uma conversão explícita de tipo.</p>
+
+<p>Vale notar o que muda na gravação. Numa coluna <code>text</code>, o banco aceita qualquer coisa: a string
+entra como veio, sem conferir se é JSON. Numa coluna <code>jsonb</code>, o texto é interpretado na entrada —
+se não for JSON válido, o <code>insert</code> é recusado. É a mesma ideia da chave primária: o tipo passa a
+ser uma checagem, e dado inválido não entra.</p>
+
+<p>O <code>jsonb</code> não substitui colunas. Use para o que varia de formato entre registros — preferências,
+metadados, resposta crua de um serviço externo. Para o que todo registro tem, coluna própria: é mais rápido de
+consultar, mais fácil de indexar e muito mais fácil de validar.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O estoque que virou negativo</p>
+<p>Uma coluna <code>integer</code> aceita −5 sem reclamar. O tipo não tem opinião sobre o significado; quem tem
+é o <code>check (estoque &gt;= 0)</code>. Tipo e restrição trabalham juntos: o tipo diz <em>que forma</em> o
+dado tem, a restrição diz <em>quais valores</em> fazem sentido.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A data que voltou um dia</p>
+<p>Um pedido feito às 22h de 20 de novembro aparecia no relatório do dia 21. A coluna era
+<code>timestamptz</code>, o servidor estava em UTC e o relatório agrupava por <code>::date</code> sem converter
+o fuso. O dado estava certo; a conta é que precisava de
+<code>feito_em at time zone 'America/Sao_Paulo'</code> antes de virar dia.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O cep que perdeu o zero</p>
+<p>O CEP foi guardado como <code>integer</code> e o <code>01310-100</code> virou <code>1310100</code>. CEP não é
+número: é código, com zero à esquerda e hífen no meio. O conserto foi trocar para <code>text</code> e refazer a
+carga. A pergunta “isto é número ou é código?” resolve metade das escolhas de tipo.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>Antes de escrever, traduza a frase. “Um preço de até um milhão, com centavos” é a precisão: oito dígitos no
+total, dois depois da vírgula. “Que não aceite negativo” é um <code>check</code>. “Que nunca falte” é
+<code>not null</code>. Cada pedaço da frase falada vira um pedaço de SQL, e o exercício abaixo é o tipo — a
+parte que fica para sempre.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o tipo do preço</p>
+<div class="ex-code">create table produto_novo (
+  id serial primary key,
+  preco <input data-answer="numeric(8,2)"> not null
+    check (preco &gt; 0)
+);</div>
+<p class="ex-dica">Dica: são dois números entre parênteses — total de dígitos e casas decimais. Com
+<code>real</code> a conta do caixa volta a dar centavo de diferença.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Tipo é a primeira decisão de esquema e a mais difícil de desfazer. Nome, e-mail e descrição pedem
+<code>text</code>; <code>varchar(n)</code> só quando o limite é regra de negócio. Dinheiro pede
+<code>numeric(p,s)</code>, nunca <code>real</code>. Contagem pede <code>integer</code>; id de sistema grande
+pede <code>bigint</code> ou <code>uuid</code>. Quando algo aconteceu, <code>timestamptz</code>; que dia é,
+<code>date</code>. Sim e não, <code>boolean</code>. Formato variável, <code>jsonb</code>.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual tipo guarda <code>0.30</code> exatamente?</p>
+<label><input type="radio" name="q1"> <code>real</code></label>
+<label><input type="radio" name="q1"> <code>numeric(8,2)</code></label>
+<label><input type="radio" name="q1"> <code>double precision</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Para que serve o <code>varchar(40)</code>?</p>
+<label><input type="radio" name="q2"> recusar valores com mais de 40 caracteres, sem economizar espaço</label>
+<label><input type="radio" name="q2"> guardar até 40 caracteres ocupando menos disco que <code>text</code></label>
+<label><input type="radio" name="q2"> ordenar o texto alfabeticamente</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">3. Qual tipo guarda o instante, independente do fuso da
+sessão?</p>
+<label><input type="radio" name="q3"> <code>date</code></label>
+<label><input type="radio" name="q3"> <code>timestamp</code></label>
+<label><input type="radio" name="q3"> <code>timestamptz</code></label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>As cinco famílias que resolvem quase tudo são texto, inteiro, decimal, data/hora e booleano — com
+<code>uuid</code> e <code>jsonb</code> para casos específicos. <code>text</code> é o tipo de texto normal;
+<code>varchar(n)</code> só acrescenta um limite que recusa dado e não economiza espaço. <code>numeric</code>
+guarda decimal exato (dinheiro) e <code>real</code>/<code>double precision</code> guardam aproximação (medida
+física).</p>
+
+<p><code>integer</code> estoura em 2,1 bilhões com <code>integer out of range</code>; <code>bigint</code> dá
+margem. <code>timestamptz</code> guarda o instante e mostra no fuso da sessão; <code>date</code> guarda só o
+dia; <code>timestamp</code> guarda o relógio da parede sem dizer de onde. <code>jsonb</code> deixa consultar
+campo por campo com <code>-&gt;&gt;</code>, coisa que <code>text</code> não faz.</p>
+
+<p>Na próxima aula o assunto é o valor que não existe: <code>NULL</code>, os três valores da lógica, por que
+<code>= null</code> nunca é verdade e como <code>coalesce</code> salva o relatório.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

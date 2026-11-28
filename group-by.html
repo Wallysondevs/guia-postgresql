@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GROUP BY | Guia PostgreSQL</title>
+<meta name="description" content="Agrupar linhas no PostgreSQL: contar e somar por status, por categoria ou por mês, a regra do que pode aparecer no select e o erro clássico do group by.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">GROUP BY</span></h1>
+<p class="intro">Até agora a Ana resumiu o banco inteiro em um número: quatro pedidos, oitenta e três reais,
+ticket médio de vinte. A sócia quer mais: quanto cada status movimentou, quanto cada categoria tem em
+estoque, quantos pedidos por mês. Resumir <em>por grupo</em> é o trabalho do <code>GROUP BY</code> — e ele
+tem uma regra que, se você não souber, transforma toda consulta num erro de sintaxe.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é agrupar: transformar muitas linhas em uma linha por grupo.</li>
+  <li>A regra do <code>select</code>: só entra coluna agrupada ou agregação.</li>
+  <li>Por que <code>select status, count(*)</code> sem <code>group by</code> é recusado.</li>
+  <li>Agrupar por várias colunas — e o que acontece quando você põe uma a mais.</li>
+  <li>Agrupar por expressão: por mês, por dia, por faixa de preço.</li>
+  <li>A ordem lógica em que o PostgreSQL lê a consulta.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o resumo que a sócia pediu</h2>
+
+<p>O resumo anterior tinha uma linha e cinco colunas: total de pedidos, faturamento, ticket médio, maior e
+menor. A sócia olhou e perguntou o óbvio: “e quanto disso é pedido entregue, quanto está pago e quanto está em
+aberto?”. É a mesma conta, só que quebrada em três pedaços — um por status.</p>
+
+<p>No caderno, a Ana faria pilhas: separa as fichas por status, conta cada pilha, soma cada pilha. No SQL, o
+gesto é o <code>GROUP BY</code>: ele diz em quantas pilhas dividir as linhas. O resto da consulta — as funções
+de agregação — trabalha dentro de cada pilha em vez de trabalhar na tabela inteira.</p>
+
+<p>A diferença importante é o que muda no resultado. Sem agrupamento, você recebe <em>uma</em> linha. Com
+agrupamento, você recebe <em>uma linha por grupo</em> — três status viram três linhas; duas categorias viram
+duas linhas. E o número de linhas do resultado passa a depender dos dados, não da consulta. É isso que faz do
+agrupamento a ferramenta de relatório por excelência.</p>
+
+<h2>2. Agrupar é separar em pilhas</h2>
+
+<p>Antes de escrever, vale imaginar a operação. O banco percorre as linhas, olha o valor da coluna que você
+mandou agrupar e coloca a linha na pilha correspondente. Depois, para cada pilha, calcula as agregações que
+aparecem no <code>select</code>. No fim, devolve uma linha por pilha, com o valor da coluna e o resultado das
+contas.</p>
+
+<p>Com a tabela de pedidos dá para acompanhar a mão. São quatro linhas. Agrupando por status, o banco olha a
+primeira, vê “entregue” e abre uma pilha; olha a segunda, vê “pago” e abre outra; a terceira também é
+“entregue” e cai na pilha que já existe; a quarta é “aberto” e abre a terceira pilha. No fim, três pilhas —
+uma com duas fichas, duas com uma ficha. A contagem de cada pilha é o que aparece na tela.</p>
+
+<p>Nesse passeio já sai uma consequência prática: o número de linhas do resultado é o número de pilhas
+diferentes, não o número de registros. Quatro pedidos deram três linhas; se a Ana tivesse vinte pedidos em três
+status, o resultado continuaria com três linhas. É por isso que o agrupamento é o que transforma tabela em
+relatório, e também por isso que ele esconde problema: um resultado curto demais pode significar que uma
+coluna a mais juntou o que devia estar separado.</p>
+
+<p>Daí sai a regra que mais confunde: no <code>select</code>, você só pode escrever duas coisas — a coluna (ou
+colunas) que está no <code>group by</code> e as funções de agregação. Não existe “a linha inteira” para
+mostrar, porque a pilha tem várias linhas. Se você pedir <code>nome</code> numa consulta agrupada por
+<code>categoria</code>, o banco não tem como escolher qual dos nomes mostrar — e por isso recusa a
+consulta.</p>
+
+<pre class="term">loja=# select status, count(*) from pedidos;
+ERROR:  column "pedidos.status" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select status, count(*) from pedidos
+               ^</pre>
+
+<p>Traduzindo: “a coluna status precisa aparecer no <code>group by</code> ou estar dentro de uma função de
+agregação”. A mensagem é literal e aponta o dedo para a coluna exata. É um dos poucos erros em SQL que dizem
+o conserto na própria frase: acrescente <code>group by status</code> — ou tire a coluna do
+<code>select</code>.</p>
+
+<h2>3. A forma da consulta</h2>
+
+<p>Toda consulta agrupada tem três pedaços visíveis e um invisível. Os visíveis são o <code>select</code>
+(colunas agrupadas e agregações), o <code>from</code> (a tabela) e o <code>group by</code> (a lista de
+colunas). O invisível é a ordem em que o banco executa: primeiro o <code>from</code>, depois o
+<code>where</code>, depois o <code>group by</code>, depois as agregações, depois o <code>select</code> e por
+fim o <code>order by</code>.</p>
+
+<p>Parece detalhe de prova, mas explica dois comportamentos que assustam. Primeiro: o <code>where</code>
+acontece <em>antes</em> do agrupamento, então ele filtra linhas e não grupos — filtrar grupo é assunto do
+<code>having</code>, na próxima aula. Segundo: o <code>order by</code> acontece depois do
+<code>select</code>, e é por isso que ele aceita apelido e número de coluna, enquanto o
+<code>group by</code> aceita número mas fica mais legível com nome.</p>
+
+<dl class="anatomy">
+<dt>select status, count(*) as pedidos</dt>
+<dd>A lista de saída: uma coluna agrupada e uma agregação. Nada mais pode entrar aqui sem agregação.</dd>
+<dt>from pedidos</dt>
+<dd>A tabela de onde as linhas saem. O <code>group by</code> age sobre o resultado do <code>from</code> e do
+<code>where</code>.</dd>
+<dt>group by status</dt>
+<dd>A coluna (ou lista de colunas) que define as pilhas. Cada combinação diferente de valores vira um
+grupo.</dd>
+<dt>order by 2 desc</dt>
+<dd>A ordem do resultado. O número se refere à segunda coluna do <code>select</code> — aqui, a
+contagem.</dd>
+<dt>agregação</dt>
+<dd>Função como <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code> e
+<code>max</code>. Ela é calculada dentro de cada grupo.</dd>
+<dt>grupo</dt>
+<dd>O conjunto de linhas que têm o mesmo valor nas colunas do <code>group by</code>. Se não há linha com
+aquele valor, o grupo não existe.</dd>
+</dl>
+
+<h2>4. Passo 1 — quantos pedidos por status</h2>
+
+<p>A primeira consulta agrupada da Ana é a que conta pedidos por status. Ela já escreveu o
+<code>select</code> com a coluna e a contagem, mas esqueceu o <code>group by</code> — e o banco recusa. Rode
+do jeito que está, leia a mensagem e depois acrescente a linha que falta.</p>
+
+<div class="trypg" data-goal="texto:(3 rows);;texto:entregue">
+  <p class="try-task">Rode e leia o erro. Depois acrescente <code>group by status</code> (antes do
+  <code>order by</code>) e rode de novo: o resultado tem de ter três linhas, uma por status.</p>
+<pre class="sql">select status,
+       count(*) as pedidos
+from pedidos
+order by 2 desc;</pre>
+<pre class="out">
+ERROR:  column "pedidos.status" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select status,
+               ^
+</pre>
+  <pre class="solucao">select status,
+       count(*) as pedidos
+from pedidos
+group by status
+order by 2 desc;</pre>
+</div>
+
+<p>Três linhas: entregue com 2, pago com 1, aberto com 1. Repare que o <code>order by 2 desc</code> usa o
+número da coluna — 1 é <code>status</code>, 2 é <code>count(*)</code>. Ordenar pela contagem decrescente é o
+que faz a linha mais relevante aparecer primeiro, e é o padrão de todo relatório que se preza.</p>
+
+<p>Se você quisesse o total geral junto, teria de rodar outra consulta ou usar um recurso de “totalizador”
+que vem mais adiante no guia. Por enquanto, guarde a diferença: agrupada, a consulta responde “quanto por
+status”; sem agrupamento, ela responde “quanto no total”. As duas são úteis; misturar as duas numa consulta
+só é o que o banco recusa.</p>
+
+<p>Há uma pegadinha esperando quem agrupa: a coluna do grupo não é obrigatória no <code>select</code>. Se
+você escrever só a agregação, o banco obedece — e devolve três linhas de contagem sem dizer de que status
+cada uma é. Como as pilhas existem mas o rótulo ficou de fora, o resultado tem números soltos:</p>
+
+<pre class="term">loja=# select count(*) from pedidos
+loja-# group by status;
+ count
+-------
+     1
+     2
+     1
+(3 rows)</pre>
+
+<p>Duas coisas para notar. A primeira é que o <code>loja-#</code> continua pendurado enquanto a consulta não
+termina: o psql só executa quando encontra o ponto e vírgula. A segunda é que a ordem dessas três linhas não
+tem garantia nenhuma — a mesma consulta pode devolver <code>2, 1, 1</code> e devolveu <code>1, 2, 1</code>
+aqui. Sem <code>order by</code>, o banco escolhe; com <code>order by 1 desc</code>, sai sempre
+<code>2, 1, 1</code>. Se o número importa, ordene; se o rótulo importa, ponha a coluna no
+<code>select</code>.</p>
+
+<h2>5. Passo 2 — a coluna a mais no group by</h2>
+
+<p>Aqui o erro não dá mensagem: dá número errado. Se você agrupar por <code>categoria</code> e por
+<code>nome</code>, cada produto vira um grupo próprio — e a contagem por categoria sai toda em 1. A consulta
+roda, o resultado é uma lista de quatro linhas, e nada avisa que o agrupamento tem uma coluna a mais.</p>
+
+<div class="trypg" data-goal="texto:15.90;;texto:(2 rows)">
+  <p class="try-task">Rode: aparecem quatro linhas, uma por produto, quando deveriam ser duas — uma por
+  categoria. Tire <code>nome</code> do <code>group by</code> e rode de novo.</p>
+<pre class="sql">select categoria,
+       count(*) as produtos,
+       sum(preco) as total
+from produtos
+group by categoria, nome
+order by 1;</pre>
+<pre class="out">
+categoria | produtos | total
+----------+----------+------
+bebidas   |        1 |  9.90
+bebidas   |        1 |  6.00
+padaria   |        1 | 18.50
+padaria   |        1 |  0.90
+(4 rows)
+</pre>
+  <pre class="solucao">select categoria,
+       count(*) as produtos,
+       sum(preco) as total
+from produtos
+group by categoria
+order by 1;</pre>
+</div>
+
+<p>Com o agrupamento certo, duas linhas: bebidas com 2 produtos e 15.90 de preço somado, padaria com 2 e
+19.40. Note que a <code>sum</code> também muda quando o agrupamento muda — ela soma dentro de cada pilha, e
+pilhas menores dão somas menores. É por isso que um <code>group by</code> com coluna a mais estraga duas
+colunas de uma vez: a contagem e a soma.</p>
+
+<p>A coluna a mais costuma entrar por descuido, quando alguém quer “mostrar o nome também”. Se você precisa do
+nome do produto no relatório, o caminho não é agrupar por ele: é listar os produtos (sem agregação) ou usar
+uma agregação que devolva o nome, como <code>min(nome)</code> — que é feio, mas honesto quanto ao que está
+fazendo.</p>
+
+<h2>6. Passo 3 — agrupar por expressão</h2>
+
+<p>Nem todo agrupamento é por coluna crua. “Quantos pedidos por mês” não tem coluna de mês no banco: tem
+<code>feito_em</code>, com data e hora. Se você agrupar pela coluna inteira, cada pedido cai num grupo
+diferente, porque cada um tem um horário único — e o resultado tem quatro linhas de 1. O agrupamento tem de
+ser pela <em>expressão</em> que representa o mês.</p>
+
+<div class="trypg" data-goal="texto:2026-11;;texto:(1 row)">
+  <p class="try-task">Rode: quatro linhas, uma por horário. Troque a coluna do <code>select</code> e do
+  <code>group by</code> pela expressão <code>to_char(feito_em, 'YYYY-MM')</code> e rode de novo — todos os
+  pedidos são de novembro, então o resultado é uma linha só.</p>
+<pre class="sql">select feito_em,
+       count(*) as pedidos
+from pedidos
+group by 1
+order by 1;</pre>
+<pre class="out">
+feito_em               | pedidos
+-----------------------+--------
+2026-11-20 09:15:00-03 |       1
+2026-11-22 15:40:00-03 |       1
+2026-11-23 08:05:00-03 |       1
+2026-11-25 11:30:00-03 |       1
+(4 rows)
+</pre>
+  <pre class="solucao">select to_char(feito_em,
+       'YYYY-MM') as mes,
+       count(*) as pedidos
+from pedidos
+group by 1
+order by 1;</pre>
+</div>
+
+<p>O <code>group by 1</code> quer dizer “agrupe pela primeira coluna do <code>select</code>” — que agora é a
+expressão do mês. É a forma curta de escrever a mesma coisa sem repetir o texto, e ela é aceita pelo
+PostgreSQL justamente porque a numeração se refere à lista de saída. O custo é que, se alguém reordenar o
+<code>select</code> amanhã, o <code>group by</code> passa a agrupar por outra coisa sem avisar.</p>
+
+<p>A mesma ideia vale para qualquer recorte: por dia (<code>date_trunc('day', feito_em)</code>), por faixa de
+preço (<code>case when preco &lt; 10 then 'barato' else 'caro' end</code>), por primeira letra
+(<code>left(nome, 1)</code>). O que define o grupo é o valor da expressão, não a coluna de origem — e é isso
+que permite transformar uma tabela de datas em um relatório mensal.</p>
+
+<p>Uma observação sobre valores vazios, porque ela morde na hora do relatório: <code>NULL</code> forma um
+grupo próprio. Na comparação de grupos, dois <code>NULL</code> contam como iguais — diferente do que acontece
+com o sinal de igual, onde <code>null = null</code> não é verdadeiro. Na prática, se algum pedido tivesse o
+status vazio, ele apareceria como uma linha à parte, com a célula em branco, e não se misturaria com os
+outros. Vale conferir esses grupos na hora de somar: uma linha sem rótulo costuma ser um cadastro
+incompleto.</p>
+
+<p>E há um caso em que agrupar é o caminho errado: quando você só quer saber <em>quais</em> valores
+diferentes existem, sem contagem nem soma. Aí <code>select distinct status from pedidos</code> responde em
+uma linha e sem agrupamento. O <code>group by</code> faz o mesmo trabalho e mais um pouco; use
+<code>distinct</code> quando a pergunta for só “quais”, e <code>group by</code> quando houver conta
+envolvida.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório com quatro linhas onde deveria haver duas</p>
+<p>O painel de categorias mostrava “bebidas” duas vezes e “padaria” duas vezes, cada uma com 1 produto. O
+<code>group by</code> tinha <code>categoria, nome</code>, porque alguém queria mostrar o nome do produto na
+lista. O conserto foi tirar o nome do agrupamento e separar em duas consultas: uma de totais por categoria,
+outra de produtos daquela categoria.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Agrupar por data e hora não é agrupar por dia</p>
+<p>Um relatório de “vendas por dia” tinha uma linha por pedido, cada uma com data, hora, minuto e segundo. O
+agrupamento era pela coluna <code>feito_em</code> inteira, e como cada pedido tem horário único, cada grupo
+tinha um pedido. O conserto foi agrupar por <code>date_trunc('day', feito_em)</code> — a mesma data e hora
+zerada, o que faz os pedidos do mesmo dia caírem na mesma pilha.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O <code>group by 1</code> que passou a agrupar pela coluna errada</p>
+<p>Uma consulta usava <code>group by 1</code> e funcionava. Meses depois, alguém reordenou o
+<code>select</code> para deixar o valor na frente, e a consulta passou a agrupar por outra coluna — sem erro,
+com números diferentes. O conserto foi escrever o nome da coluna em vez do número. Custa mais linhas e economiza
+uma investigação.</p>
+</div>
+
+<h2>8. As tabelas de referência</h2>
+
+<p>A primeira mostra a ordem em que o PostgreSQL lê a consulta — decorar essa ordem resolve metade dos “por
+que não funciona?”. A segunda lista os tropeços do agrupamento com a causa e o conserto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>A ordem lógica de uma consulta</caption>
+<thead><tr><th>Etapa</th><th>Cláusula</th><th>O que acontece</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>from</code></td><td>escolhe as tabelas e monta as linhas</td></tr>
+<tr><td>2</td><td><code>where</code></td><td>descarta linhas antes de agrupar</td></tr>
+<tr><td>3</td><td><code>group by</code></td><td>separa as linhas que sobraram em pilhas</td></tr>
+<tr><td>4</td><td>agregações</td><td>calcula <code>count</code>, <code>sum</code>, <code>avg</code> dentro de cada
+pilha</td></tr>
+<tr><td>5</td><td><code>select</code></td><td>monta a linha de saída de cada grupo</td></tr>
+<tr><td>6</td><td><code>order by</code></td><td>ordena o resultado já resumido</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Tropeços do agrupamento</caption>
+<thead><tr><th>O que acontece</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>column … must appear in the GROUP BY clause</code></td><td>coluna solta no <code>select</code> sem
+agrupamento</td><td>acrescentar ao <code>group by</code> ou envolver numa agregação</td></tr>
+<tr><td>uma linha por registro em vez de uma por grupo</td><td>coluna a mais no <code>group by</code></td><td>tirar
+a coluna que individualiza a linha</td></tr>
+<tr><td>contagens todas em 1</td><td>agrupou por data e hora, ou por chave primária</td><td>agrupar pela
+expressão (dia, mês, faixa)</td></tr>
+<tr><td>resultado muda de significado depois de uma edição</td><td><code>group by</code> por número
+(<code>1</code>, <code>2</code>)</td><td>escrever o nome da coluna</td></tr>
+<tr><td>total geral junto com os grupos</td><td>não é possível na mesma consulta agrupada</td><td>consultas
+separadas, ou o recurso de totalizador</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A sócia quer saber quantos clientes fizeram pedido — não quantos pedidos, mas quantos clientes distintos.
+Antes de escrever, traduza: “por cliente” é o agrupamento, <code>group by c.nome</code>; “quantos pedidos” é
+<code>count(*)</code>; e a junção com <code>clientes</code> é necessária só para mostrar o nome em vez do
+número. O resultado deve ter uma linha por cliente que comprou.</p>
+
+<p>Com os dados do banco, a Ana aparece duas vezes na tabela de pedidos e as outras duas clientes uma vez
+cada. Agrupando por nome, o resultado tem três linhas: Ana com 2, Caio com 1, Bia com 1.</p>
+
+<p>Repare no que <em>não</em> aparece: nenhum grupo vazio, nenhuma cliente sem pedido. O <code>join</code>
+monta as linhas apenas onde há pedido apontando para a cliente, e o agrupamento só existe sobre linhas que
+chegaram até ele. Uma cliente que nunca comprou não tem como virar grupo — para achá-la seria preciso o
+caminho inverso, o <code>left join</code> com <code>is null</code> que você viu na aula do anti-join.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o agrupamento</p>
+<div class="ex-code">select c.nome,
+       count(*) as pedidos
+from pedidos p
+join clientes c on c.id = p.cliente_id
+group by <input data-answer="c.nome">
+order by 2 desc;</div>
+<p class="ex-dica">Dica: é a mesma coluna que aparece no <code>select</code> — a que define as pilhas. Também
+vale escrever <code>1</code>, mas o nome é mais seguro.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Agrupar é separar as linhas em pilhas e resumir cada pilha. O <code>group by</code> define as pilhas; as
+agregações calculam dentro delas; o resultado tem uma linha por grupo. A regra do <code>select</code> é
+consequência disso: só entra o que está agrupado ou o que é agregação.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Por que <code>select status, count(*) from pedidos</code> é
+recusado?</p>
+<label><input type="radio" name="q1"> porque <code>status</code> não existe na tabela</label>
+<label><input type="radio" name="q1"> porque <code>status</code> está solta no <code>select</code> sem
+<code>group by</code> e sem agregação</label>
+<label><input type="radio" name="q1"> porque <code>count(*)</code> não pode ficar ao lado de uma coluna</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O resultado veio com quatro linhas, uma por produto, em vez
+de uma por categoria. O que houve?</p>
+<label><input type="radio" name="q2"> falta um <code>distinct</code> no <code>select</code></label>
+<label><input type="radio" name="q2"> o <code>where</code> está filtrando demais</label>
+<label><input type="radio" name="q2"> o <code>group by</code> tem uma coluna a mais, que individualiza cada
+linha</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual cláusula roda antes do <code>group by</code>?</p>
+<label><input type="radio" name="q3"> o <code>where</code>, que descarta linhas antes de agrupar</label>
+<label><input type="radio" name="q3"> o <code>order by</code>, que ordena antes de agrupar</label>
+<label><input type="radio" name="q3"> o <code>select</code>, que monta as colunas primeiro</label>
+</div>
+
+<p>Na próxima aula a Ana aprende a filtrar <em>depois</em> de agrupar — separar os grupos que interessam, como
+“os clientes que gastaram mais de vinte reais” — e descobre por que esse filtro não pode ir no
+<code>where</code>.</p>
+
+<h2>Resumo</h2>
+
+<p><code>group by</code> separa as linhas em pilhas pelo valor de uma ou mais colunas, e as agregações
+calculam dentro de cada pilha. O resultado tem uma linha por grupo, e não uma linha por registro — é isso que
+transforma uma tabela em relatório. Agrupar por uma coluna a mais individualiza as linhas e estraga contagem e
+soma de uma vez, sem nenhum erro na tela.</p>
+
+<p>A regra do <code>select</code> vem daí: só entra coluna que está no <code>group by</code> ou agregação. A
+mensagem <code>column … must appear in the GROUP BY clause or be used in an aggregate function</code> diz
+exatamente qual coluna está sobrando — ler a mensagem economiza o chute.</p>
+
+<p>E dá para agrupar por expressão, não só por coluna: <code>to_char(feito_em, 'YYYY-MM')</code> agrupa por
+mês, <code>date_trunc('day', feito_em)</code> por dia, um <code>case</code> por faixa. A ordem lógica —
+<code>from</code>, <code>where</code>, <code>group by</code>, agregações, <code>select</code>,
+<code>order by</code> — explica por que o <code>where</code> filtra linhas e nunca grupos. Filtrar grupos é
+assunto da próxima aula.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

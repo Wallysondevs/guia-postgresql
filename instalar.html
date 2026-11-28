@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Instalar o PostgreSQL | Guia PostgreSQL</title>
+<meta name="description" content="Instalar o PostgreSQL no Linux, Windows e macOS: o serviço, a senha do postgres, o pg_hba.conf, criar o usuário e o banco da Ana e conferir versão e porta 5432.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Instalar o <span class="hl">PostgreSQL</span></h1>
+<p class="intro">A Ana baixou o PostgreSQL, clicou em instalar, esperou e… nada abriu. Nenhuma janela, nenhum
+ícone na área de trabalho. Ela achou que tinha falhado. Não tinha: o que ela instalou é um
+<strong>serviço</strong>, um programa que roda em segundo plano. Nesta aula ela instala o banco no Linux, no
+Windows ou no macOS, entende o que é o serviço, define a senha do superusuário, cria o usuário e o banco dela e
+confere, com três comandos, que está tudo de pé — escutando a porta 5432.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que exatamente o instalador põe na máquina.</li>
+  <li>Instalar no Linux (apt, dnf, pacman), no Windows e no macOS.</li>
+  <li>O que é o serviço, como subir e como conferir que subiu.</li>
+  <li>A senha do <code>postgres</code> e o papel do <code>pg_hba.conf</code>.</li>
+  <li>Criar o usuário <code>ana</code> e o banco <code>loja</code>.</li>
+  <li>Conferir versão, porta e banco — e ler os cinco erros de instalação mais comuns.</li>
+</ul>
+</div>
+
+<h2>1. A cena: “instalei e nada abriu”</h2>
+
+<p>O PostgreSQL não é um aplicativo de janela. Não existe um ícone para clicar duas vezes e ver o banco. O que
+o instalador coloca na máquina é um programa servidor, que fica rodando em segundo plano, mais um monte de
+ferramentas de linha de comando — entre elas o <code>psql</code>, que você já conheceu na aula anterior do
+guia.</p>
+
+<p>Por isso a instalação “não abrir nada” é o comportamento correto. O que precisa acontecer é outra coisa: o
+serviço tem de estar <em>ativo</em> e escutando uma porta. Se estiver, qualquer cliente consegue conversar. Se
+não estiver, nenhum cliente conversa, e a mensagem de erro fala em conexão recusada.</p>
+
+<p>Esta aula separa as duas metades: instalar (o programa chegar ao disco) e subir (o programa estar
+rodando). Quem confunde as duas perde tarde tentando “reinstalar” um banco que só estava parado.</p>
+
+<h2>2. O que exatamente se instala</h2>
+
+<p>Um pacote de PostgreSQL traz seis coisas que vale conhecer pelo nome. Saber o que é cada uma economiza
+metade do tempo de suporte.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As seis peças de uma instalação</caption>
+<thead><tr><th>Peça</th><th>O que é</th><th>Onde você vê</th></tr></thead>
+<tbody>
+<tr><td>servidor</td><td>O programa que guarda os dados e escuta a porta</td><td>No serviço do sistema, não na
+tela</td></tr>
+<tr><td>cliente <code>psql</code></td><td>O programa de texto que conversa com o servidor</td><td>No terminal:
+<code>psql</code></td></tr>
+<tr><td>serviço</td><td>O jeito do sistema operacional manter o servidor ligado</td><td><code>systemctl
+status</code>, Serviços do Windows</td></tr>
+<tr><td>diretório de dados</td><td>A pasta onde os arquivos do banco moram</td><td><code>show
+data_directory</code></td></tr>
+<tr><td>porta 5432</td><td>O número pelo qual o servidor atende</td><td><code>show port</code></td></tr>
+<tr><td>superusuário <code>postgres</code></td><td>A conta administrativa criada na instalação</td><td>Login com
+<code>-U postgres</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que “porta” e “superusuário” já vêm configurados. O instalador cria um usuário de sistema chamado
+<code>postgres</code>, um usuário de banco com o mesmo nome e um banco também chamado <code>postgres</code>.
+Essa tripla é a porta de entrada: com ela você cria o resto.</p>
+
+<p>Duas coisas que <em>não</em> vêm no pacote: extensões de terceiros (PostGIS, pg_cron) e o hábito de
+gerenciar tudo como <code>postgres</code>. As extensões que acompanham o projeto vêm no pacote
+<code>contrib</code> e são habilitadas com <code>create extension</code>. E o superusuário existe para tarefas
+administrativas — criar usuário, criar banco, ajustar configuração —, não para o trabalho do dia a dia.</p>
+
+<p>Também não vem nada de “nuvem”. Se você já usou um banco gerenciado, vai reparar que aqui a máquina é sua:
+backup, atualização e monitoramento são tarefas suas também. O guia cobre cada uma delas mais adiante, com a
+transcrição de servidor real onde o painel não alcança.</p>
+
+<dl class="anatomy">
+<dt>serviço</dt>
+<dd>A forma do sistema operacional manter o servidor rodando e subir no boot.</dd>
+<dt>porta 5432</dt>
+<dd>O número pelo qual o servidor atende. O cliente precisa saber qual é.</dd>
+<dt>superusuário</dt>
+<dd>A conta <code>postgres</code>, criada na instalação, que pode tudo. Use só para administrar.</dd>
+<dt>diretório de dados</dt>
+<dd>A pasta com os arquivos do banco. É a memória do servidor; perder ela é perder os dados.</dd>
+<dt>pg_hba.conf</dt>
+<dd>O arquivo de regras de autenticação: quem pode entrar, de onde e com qual método.</dd>
+<dt>peer</dt>
+<dd>Método em que o sistema operacional empresta a identidade: usuário do terminal igual ao do banco.</dd>
+<dt>scram-sha-256</dt>
+<dd>O método de senha moderno do PostgreSQL.</dd>
+<dt>role</dt>
+<dd>O nome que o PostgreSQL dá a usuário e a grupo de permissões. <code>create user</code> cria uma role de
+login.</dd>
+</dl>
+
+<h2>3. Instalando no Linux</h2>
+
+<p>No Linux, o caminho mais comum é o gerenciador de pacotes da distribuição. Em Debian e Ubuntu, o pacote
+oficial costuma estar alguns lançamentos atrás; quem quer a versão atual acrescenta o repositório do projeto
+antes. A transcrição abaixo é de um servidor real:</p>
+
+<pre class="term">ana@notebook:~$ sudo apt install postgresql
+Lendo listas de pacotes... Pronto
+...
+Setting up postgresql-19 (19.0-1.pgdg120+1) ...
+Creating new PostgreSQL cluster 19/main ...
+/usr/lib/postgresql/19/bin/initdb -D /var/lib/postgresql/19/main
+...
+Success. You can now start the database server using:
+    pg_ctlcluster 19 main start
+
+ana@notebook:~$ systemctl status postgresql
+● postgresql.service - PostgreSQL RDBMS
+     Loaded: loaded (/lib/systemd/system/postgresql.service; enabled)
+     Active: active (exited) since Fri 2026-11-27 09:12:44 -03</pre>
+
+<p>Em Fedora, RHEL e derivados, o pacote é <code>postgresql-server</code> e existe um passo a mais:
+<code>sudo postgresql-setup --initdb</code> cria o diretório de dados, e depois
+<code>sudo systemctl enable --now postgresql</code> liga o serviço. No Arch, é
+<code>sudo pacman -S postgresql</code> mais a inicialização do cluster. Cada família tem seu ritual, mas o
+resultado é sempre o mesmo: um serviço ativo escutando a porta 5432.</p>
+
+<p>O comando que responde “está no ar?” sem precisar de senha é <code>pg_isready</code>. Ele vem no pacote do
+cliente e devolve uma linha curta — a melhor primeira pergunta de qualquer diagnóstico:</p>
+
+<pre class="term">ana@notebook:~$ pg_isready
+/var/run/postgresql:5432 - accepting connections
+
+ana@notebook:~$ psql --version
+psql (PostgreSQL) 19.0</pre>
+
+<h2>4. Instalando no Windows e no macOS</h2>
+
+<p>No Windows, o caminho oficial é o instalador gráfico do projeto (o “EDB installer”). Ele pergunta a pasta de
+instalação, a senha do superusuário <code>postgres</code> e a porta — aceite 5432 se estiver livre. No fim, cria
+um serviço do Windows chamado <code>postgresql-x64-19</code>, que sobe junto com o sistema. Quem prefere linha
+de comando usa <code>winget install PostgreSQL.PostgreSQL</code> e depois confere o serviço em
+<em>Serviços</em> ou com <code>sc query postgresql-x64-19</code>.</p>
+
+<p>No macOS, o Homebrew resolve com <code>brew install postgresql@19</code>. O serviço é gerenciado pelo
+<code>brew services start postgresql@19</code>, e o diretório de dados fica dentro da pasta do Homebrew. A
+alternativa gráfica é o Postgres.app, que roda um servidor com um clique e já coloca o <code>psql</code> no
+caminho.</p>
+
+<pre class="term">ana@notebook:~$ brew install postgresql@19
+==&gt; Pouring postgresql@19--19.0.arm64_sequoia.bottle.tar.gz
+==&gt; Caveats
+This formula is keg-only, which means it was not symlinked into /opt/homebrew.
+To start postgresql@19 now and restart at login:
+  brew services start postgresql@19
+
+ana@notebook:~$ brew services start postgresql@19
+==&gt; Successfully started `postgresql@19` (label: homebrew.mxcl.postgresql@19)</pre>
+
+<p>Nos três sistemas, o detalhe importante é o mesmo: o servidor não abre janela, mas fica escutando. E o
+teste final é idêntico — <code>pg_isready</code>, <code>psql --version</code> e um <code>select version()</code>
+dentro do banco.</p>
+
+<h2>5. O serviço: o que mantém o banco de pé</h2>
+
+<p>Serviço é o nome que o sistema operacional dá a “programa que deve ficar rodando sempre”. No Linux é o
+systemd (<code>systemctl start|stop|status postgresql</code>); no Windows, o gerenciador de serviços; no macOS,
+o <code>brew services</code> ou o launchd. Quem manda o servidor subir no boot é ele, não você.</p>
+
+<p>Isso muda o jeito de diagnosticar. Se <code>psql</code> responde “connection refused”, a pergunta não é “o
+SQL está errado?”, é “o serviço está ativo?”. E se o serviço cai sozinho depois de um tempo, o lugar de olhar é
+o log do servidor — no Debian fica em <code>/var/log/postgresql/postgresql-19-main.log</code>, no Homebrew em
+<code>/opt/homebrew/var/log/postgresql@19.log</code>.</p>
+
+<p>No Linux com systemd, há um segundo lugar para olhar: <code>journalctl -u postgresql --since "10 min
+ago"</code> mostra o que o serviço escreveu, inclusive a razão de ele ter parado. É comum o log dizer
+“could not bind to IPv4 address … Address already in use” quando outra instalação já ocupa a porta — pista que
+economiza meia hora de tentativa e erro.</p>
+
+<p>A caixa abaixo confere a versão do servidor no painel. A primeira linha está com o comando errado: no
+PostgreSQL, <code>show</code> serve para parâmetro de configuração, não para versão. Rode, leia o erro e
+conserte.</p>
+
+<div class="trypg" data-goal="texto:PostgreSQL 19;;texto:wasm32">
+  <p class="try-task">Mostre a versão do servidor. A primeira tentativa usa um comando de outro banco. Troque
+  por <code>select version();</code>.</p>
+<pre class="sql">show version;</pre>
+<pre class="out">
+ERROR:  unrecognized configuration parameter "version"
+</pre>
+<pre class="solucao">select version();</pre>
+</div>
+
+<p>A resposta começa com <code>PostgreSQL 19.0</code> e depois despeja detalhes de compilação: a plataforma
+(<code>wasm32</code>, aqui, porque o painel roda o banco compilado para o navegador) e o compilador usado. Num
+servidor Linux você veria <code>x86_64-pc-linux-gnu</code>. O pedaço que importa é o primeiro: a versão.</p>
+
+<p>Vale saber a diferença entre <code>select version()</code> e <code>show server_version</code>. O primeiro é
+uma função e devolve a string completa; o segundo é um parâmetro e devolve só o número. Os dois funcionam, e
+os dois provam a mesma coisa: existe um servidor respondendo do outro lado do cliente.</p>
+
+<h2>6. A senha do postgres e o pg_hba.conf</h2>
+
+<p>Na instalação, o superusuário <code>postgres</code> ganha uma senha — ou ganha acesso sem senha, dependendo
+do sistema. No Linux é comum o acesso local ser por <em>peer</em>: o sistema operacional confere se o usuário
+do terminal é o mesmo do banco, e por isso o jeito de entrar é <code>sudo -u postgres psql</code>. No Windows e
+no macOS, o instalador pede uma senha e o acesso local passa a exigi-la.</p>
+
+<p>Quem decide isso é um arquivo de configuração chamado <code>pg_hba.conf</code> — “hba” de <em>host-based
+authentication</em>. Ele lista regras: de onde vem a conexão, para qual banco, com qual método (confiança
+total, senha, certificado). É o arquivo que explica por que o mesmo comando funciona no terminal do
+<code>postgres</code> e falha no seu.</p>
+
+<pre class="term">ana@notebook:~$ psql -U postgres -d postgres
+psql: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed:
+        FATAL:  Peer authentication failed for user "postgres"
+
+ana@notebook:~$ sudo -u postgres psql
+psql (19.0)
+Type "help" for help.
+
+postgres=# alter user postgres password 's3nh4-forte';
+ALTER ROLE</pre>
+
+<p>Vale entender o segundo método citado ali: <code>scram-sha-256</code> é o nome técnico da autenticação
+por senha moderna do PostgreSQL (a antiga, <code>md5</code>, está a caminho da aposentadoria). Quando o
+instalador pergunta a senha do <code>postgres</code>, ele grava essa senha com esse método. Se você colocar
+<code>trust</code> no lugar, qualquer pessoa entra sem senha — funciona para estudo isolado e é um desastre em
+qualquer outro lugar.</p>
+
+<p>A primeira mensagem é a regra funcionando: <code>Peer authentication failed</code> quer dizer “o seu
+usuário do sistema não é o <code>postgres</code>, então eu não deixo entrar sem senha”. O conserto não é
+“desligar a autenticação”; é entrar como o dono (<code>sudo -u postgres</code>) e definir uma senha. Depois
+disso, <code>-h localhost</code> passa a pedir senha e funciona de qualquer usuário do sistema.</p>
+
+<h2>7. Criar o usuário e o banco da Ana</h2>
+
+<p>Entrar como <code>postgres</code> e sair usando <code>postgres</code> é um hábito ruim: o superusuário pode
+tudo, e um erro de digitação nele estraga o banco inteiro. A prática é criar um usuário para o trabalho e um
+banco de mesmo nome, com esse usuário como dono.</p>
+
+<pre class="term">postgres=# create user ana with password 's3nh4-da-ana';
+CREATE ROLE
+postgres=# create database loja owner ana;
+CREATE DATABASE
+postgres=# \q
+
+ana@notebook:~$ psql -U ana -d loja
+Password for user ana:
+psql (19.0)
+Type "help" for help.
+
+loja=&gt;</pre>
+
+<p>Duas linhas e pronto: <code>create user</code> cria a conta de login, <code>create database ... owner</code>
+cria o banco já com a Ana como dona. Existe o equivalente em linha de comando, para quem prefere:
+<code>createuser -P ana</code> (o <code>-P</code> pede a senha) e <code>createdb -O ana loja</code>. As duas
+rotas fazem a mesma coisa; a de SQL é mais didática porque você vê o que está acontecendo.</p>
+
+<p>O <code>owner</code> faz diferença prática: o dono do banco pode criar tabelas, apagar tabelas e dar
+permissões dentro dele, sem ser superusuário. Quem não é dono e não recebeu permissão recebe
+<code>permission denied for schema public</code> na primeira tentativa de <code>create table</code> — erro que
+assusta e tem conserto simples (dar <code>grant</code>, ou usar o dono certo).</p>
+
+<p>Repare no prompt do fim: <code>loja=&gt;</code>. Banco certo, usuário novo, sessão aberta. É nesse momento
+que uma instalação deixa de ser “instalei” e passa a ser “está pronto para usar”.</p>
+
+<h2>8. Conferindo tudo</h2>
+
+<p>Três perguntas, três respostas. <em>O servidor está no ar?</em> <code>pg_isready</code>. <em>Em qual porta e
+versão?</em> <code>show port</code> e <code>show server_version</code>. <em>Estou no banco certo, como o usuário
+certo?</em> <code>select current_user, current_database();</code>. A caixa faz a segunda e a terceira de uma
+vez.</p>
+
+<div class="trypg" data-goal="texto:5432;;texto:19.0;;texto:postgres">
+  <p class="try-task">Confira a porta, a versão do servidor e quem você é nesta sessão. A primeira linha tem o
+  parâmetro escrito em português e o nome do usuário errado — conserte os dois.</p>
+<pre class="sql">show porta;
+select usuario, current_database();</pre>
+<pre class="out">
+ERROR:  unrecognized configuration parameter "porta"
+ERROR:  column "usuario" does not exist
+LINE 1: select usuario, current_database()
+               ^
+</pre>
+<pre class="solucao">show port;
+show server_version;
+select current_user, current_database();</pre>
+</div>
+
+<p>O resultado é curto e definitivo: porta <code>5432</code>, versão <code>19.0</code>, usuário
+<code>postgres</code>. No painel do guia você está sempre como <code>postgres</code>, porque o painel é um
+servidor embutido; na sua máquina, depois dos passos desta aula, você estaria como <code>ana</code>. O que não
+muda é a leitura: essas três linhas são o atestado de que a instalação está funcional.</p>
+
+<p>A última conferência é sobre configuração. O PostgreSQL guarda os próprios parâmetros numa tabela visível,
+<code>pg_settings</code> — dá para consultá-los por SQL, sem editar arquivo nenhum. O diretório de dados
+também responde a um <code>show</code>. A caixa abaixo erra o nome do parâmetro de propósito: conserte e veja
+onde o painel guarda os dados.</p>
+
+<div class="trypg" data-goal="texto:/pglite;;texto:5432;;texto:data_directory">
+  <p class="try-task">Mostre o diretório de dados do servidor e leia a porta na tabela de parâmetros. A
+  primeira linha tem um espaço onde deveria haver sublinhado.</p>
+<pre class="sql">show data directory;
+
+select name, setting from pg_settings
+where name = 'port';</pre>
+<pre class="out">
+ERROR:  syntax error at or near "directory"
+LINE 1: show data directory
+                  ^
+name | setting
+-----+--------
+port | 5432
+(1 row)
+</pre>
+<pre class="solucao">show data_directory;
+
+select name, setting from pg_settings
+where name = 'port';</pre>
+</div>
+
+<p>No painel, o diretório é <code>/pglite/data</code>, porque o banco roda dentro do navegador. Numa instalação
+Linux de verdade você veria algo como <code>/var/lib/postgresql/19/main</code>. O importante é o gesto: sempre
+que alguém falar “o banco está lendo o lugar errado”, esse é o comando que responde.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os cinco tropeços de instalação, com o conserto</caption>
+<thead><tr><th>Mensagem</th><th>O que significa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>connection refused</code></td><td>ninguém escutando na porta</td><td>subir o serviço e conferir com
+<code>pg_isready</code></td></tr>
+<tr><td><code>role "ana" does not exist</code></td><td>o usuário não foi criado</td><td><code>create user ana
+...</code></td></tr>
+<tr><td><code>database "loja" does not exist</code></td><td>o banco não foi criado</td><td><code>create database loja
+owner ana</code></td></tr>
+<tr><td><code>password authentication failed</code></td><td>senha errada, ou regra do <code>pg_hba.conf</code></td><td>definir
+senha e conferir a regra</td></tr>
+<tr><td><code>Peer authentication failed</code></td><td>usuário do sistema diferente do usuário do banco</td><td>entrar com
+<code>sudo -u postgres</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<p>Você quer criar o banco da padaria já com a Ana como dona, e já deu <code>create database</code>. Complete a
+palavra que diz de quem é o banco:</p>
+<div class="ex-code">create database loja <input data-answer="owner"> ana;</div>
+<p class="ex-dica">Dica: em inglês, “dono”. Sem isso, o banco fica com o superusuário e a Ana vai precisar de
+permissões extras.</p>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A porta 5432 já está ocupada</p>
+<p>No Windows é comum haver outra instalação antiga escutando 5432; no Linux, um segundo cluster. O instalador
+reclama na hora. Duas saídas: configurar outra porta (<code>port = 5433</code> no
+<code>postgresql.conf</code>) ou remover a instalação antiga. Se mudar a porta, lembre de passar
+<code>-p 5433</code> no cliente.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“Funciona como postgres, não funciona como ana”</p>
+<p>É autenticação, quase sempre. O <code>pg_hba.conf</code> pode estar pedindo <em>peer</em> para o seu usuário
+e <em>scram</em> para o resto, ou vice-versa. A pista está na mensagem exata: “não existe” é criação, “senha
+falhou” é regra. Desconfie também do <code>-h</code>: sem ele, o psql usa socket local; com ele, usa TCP — e as
+duas coisas podem ter regras diferentes.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O servidor subiu, mas os dados não estavam lá</p>
+<p>Depois de reinstalar, o banco apareceu vazio. O diretório de dados é a memória do servidor: se ele foi
+recriado (ou se você inicializou outro cluster), os dados antigos ficaram na pasta velha. Confira onde o
+servidor está lendo com <code>show data_directory</code> antes de concluir que perdeu algo — e só depois pense
+em recuperar de backup.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Instalar é colocar os programas; subir é ligar o serviço. O serviço é o que o sistema operacional mantém
+vivo; sem ele, todo cliente recebe “conexão recusada”. O superusuário <code>postgres</code> é a porta de entrada
+criada na instalação, e o <code>pg_hba.conf</code> é quem decide como cada conexão se autentica. O trabalho de
+verdade acontece num usuário e num banco próprios: <code>create user ana</code> e
+<code>create database loja owner ana</code>. E a conferência final é sempre a mesma trinca: <code>pg_isready</code>,
+<code>show port</code>, <code>select current_user, current_database();</code>.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Depois de instalar, o servidor não abre janela. Por quê?</p>
+<label><input type="radio" name="q1"> a instalação falhou</label>
+<label><input type="radio" name="q1"> ele é um serviço: roda em segundo plano e escuta a porta</label>
+<label><input type="radio" name="q1"> o PostgreSQL só funciona com interface gráfica</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>pg_isready</code> responde?</p>
+<label><input type="radio" name="q2"> a versão do servidor</label>
+<label><input type="radio" name="q2"> a lista de bancos</label>
+<label><input type="radio" name="q2"> se um servidor está aceitando conexões naquele endereço e porta</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Para que serve o <code>pg_hba.conf</code>?</p>
+<label><input type="radio" name="q3"> definir como cada conexão se autentica (peer, senha, certificado)</label>
+<label><input type="radio" name="q3"> guardar os dados das tabelas</label>
+<label><input type="radio" name="q3"> listar os usuários do sistema operacional</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O instalador põe na máquina o servidor, o <code>psql</code>, o serviço, o diretório de dados, a porta 5432 e
+o superusuário <code>postgres</code>. Instalar não é subir: o serviço é que mantém o servidor de pé, e
+<code>pg_isready</code> é a pergunta mais rápida sobre isso. A autenticação local passa pelo
+<code>pg_hba.conf</code>, e é ele que explica “peer” e “senha”. O dia a dia pede usuário e banco próprios —
+<code>create user ana</code> e <code>create database loja owner ana</code> — e a conferência final é
+<code>show port</code> mais <code>select current_user, current_database();</code>. Na próxima aula a Ana abre o
+<code>psql</code> no banco dela e começa a trabalhar de verdade.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

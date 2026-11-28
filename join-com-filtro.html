@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Filtro no join | Guia PostgreSQL</title>
+<meta name="description" content="Filtro no ON ou no WHERE? No PostgreSQL a escolha muda o resultado do left join: veja quando o filtro vira junção interna e como não perder o cliente sem pedido.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Filtro no join</span></h1>
+<p class="intro">A Ana montou o relatório de sempre: todos os clientes, com a contagem de pedidos ao lado,
+inclusive quem nunca comprou. Acrescentou “só os entregues” na consulta e o cliente que nunca comprou
+desapareceu. O filtro estava certo; o <em>lugar</em> dele, não. Nesta aula, o mesmo filtro escrito no
+<code>on</code> e no <code>where</code> — e por que um muda o resultado.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>on</code> decide e o que o <code>where</code> decide numa junção.</li>
+  <li>Por que o filtro no <code>where</code> transforma o <code>left join</code> em junção interna.</li>
+  <li>Como manter o cliente sem pedido e, ao mesmo tempo, filtrar o que conta.</li>
+  <li>Por que <code>count(*)</code> mente nessa situação e <code>count(p.id)</code> não.</li>
+  <li>Quando tanto faz: no <code>join</code> comum, <code>on</code> e <code>where</code> dão o mesmo
+  resultado.</li>
+  <li>Onde colocar cada condição quando a consulta tem duas tabelas e dois filtros.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o cliente que nunca comprou</h2>
+
+<p>A consulta que a Ana usa para o relatório de relacionamento é um <code>left join</code>: todos os
+clientes de um lado, os pedidos do outro. Quem não tem pedido aparece com a coluna do pedido vazia — e essa
+linha vazia é justamente o que interessa, porque é a lista de quem precisa de um empurrãozinho comercial.</p>
+
+<p>Na semana passada ela quis o mesmo relatório, só com pedidos entregues. Escreveu a condição no
+<code>where</code>, do jeito que sempre fez, e rodou. O resultado veio plausível: Ana com 1, Bia com 1. Só que
+o terceiro cliente não apareceu — e ele não sumiu porque comprou muito, sumiu porque nunca teve pedido
+entregue.</p>
+
+<p>O erro é silencioso: não há mensagem vermelha, o número de linhas só é menor do que devia. E a explicação
+está na ordem em que a junção acontece: o <code>on</code> decide <em>quais pares</em> de linha se juntam; o
+<code>where</code> decide <em>quais linhas</em> sobrevivem depois. Filtrar o pedido no <code>where</code> é
+pedir que a linha sem pedido sobreviva a uma condição sobre o pedido — impossível.</p>
+
+<h2>2. Junta primeiro, filtra depois</h2>
+
+<p>Uma junção não é uma multiplicação de tabelas, é uma pergunta de casamento. O <code>on</code> é a regra do
+casamento: “case esta linha da esquerda com aquela da direita quando estas condições valerem”. No
+<code>join</code> comum, quem não casa fica fora do resultado. No <code>left join</code>, quem não casa
+aparece mesmo assim, com as colunas da direita vazias — é a promessa do “esquerda” no nome.</p>
+
+<p>Depois que o casamento termina, o <code>where</code> passa a peneira no resultado. E aí está o problema:
+uma linha mantida pelo <code>left join</code> tem as colunas da direita vazias, e a condição
+<code>p.status = 'entregue'</code> é falsa para vazio — porque vazio não é igual a nada, nem a ele mesmo. A
+peneira do <code>where</code> descarta a linha que o <code>left join</code> tinha acabado de preservar.</p>
+
+<p>Resultado: o <code>left join</code> trabalhou à toa. O que sai é indistinguível de um <code>join</code>
+comum — mesma quantidade de linhas, mesmas colunas preenchidas. Esse é o sintoma clássico, e ele engana
+porque a consulta “funciona”: o banco não tem como saber que a sua intenção era manter o cliente sem
+pedido.</p>
+
+<h2>3. Passo 1 — o filtro que virou junção interna</h2>
+
+<p>Comece pela consulta que a Ana escreveu: <code>left join</code> com a condição no <code>where</code>.
+Repare nas duas linhas do resultado e em quem falta. Depois mova a condição para o <code>on</code>, junto com
+a regra de casamento, e rode de novo.</p>
+
+<div class="trypg" data-goal="texto:(3 rows);;texto:Caio">
+  <p class="try-task">Rode: duas linhas, e o Caio não está entre elas. Mova
+  <code>p.status = 'entregue'</code> do <code>where</code> para o <code>on</code> (use <code>and</code> antes
+  da condição) e rode de novo: três linhas, com Caio em 0.</p>
+<pre class="sql">select c.nome,
+       count(p.id) as pedidos
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+where p.status = 'entregue'
+group by c.nome
+order by 1;</pre>
+<pre class="out">
+nome | pedidos
+-----+--------
+Ana  |       1
+Bia  |       1
+(2 rows)
+</pre>
+  <pre class="solucao">select c.nome,
+       count(p.id) as pedidos
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+ and p.status = 'entregue'
+group by c.nome
+order by 1;</pre>
+</div>
+
+<p>Três linhas, com Caio em 0. A diferença entre as duas consultas é de uma palavra e de posição: no
+<code>on</code>, a condição faz parte do casamento — “case só com pedido entregue”; no <code>where</code>,
+ela julga o resultado — “descarte a linha se o pedido não for entregue”. O cliente sem pedido casa com
+ninguém, mantém a linha com buraco, e volta com zero.</p>
+
+<p>Note também que a contagem usou <code>count(p.id)</code>, não <code>count(*)</code>. Esse detalhe é a
+próxima caixa, mas já vale o aviso: <code>count(*)</code> conta linhas, e a linha do Caio existe. Contar
+linhas ali daria 1 — um pedido que nunca aconteceu.</p>
+
+<h2>4. Passo 2 — a linha que sobra, com o buraco à vista</h2>
+
+<p>Para ver o buraco sem agregação no meio, tire o <code>group by</code> e mostre as colunas do pedido. É o
+mesmo <code>left join</code>, só que cru. Com a condição no <code>where</code>, sobram duas linhas; com a
+condição no <code>on</code>, sobra a linha do cliente que não casou, com as colunas da direita em branco.</p>
+
+<div class="trypg" data-goal="texto:(3 rows);;texto:Caio">
+  <p class="try-task">Rode: duas linhas, sem o Caio. Mova <code>p.status = 'entregue'</code> para o
+  <code>on</code> e rode de novo: três linhas, a última com pedido e status vazios.</p>
+<pre class="sql">select c.nome,
+       p.id as pedido,
+       p.status
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+where p.status = 'entregue'
+order by 1, 2;</pre>
+<pre class="out">
+nome | pedido | status
+-----+--------+---------
+Ana  |      1 | entregue
+Bia  |      3 | entregue
+(2 rows)
+</pre>
+  <pre class="solucao">select c.nome,
+       p.id as pedido,
+       p.status
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+ and p.status = 'entregue'
+order by 1, 2;</pre>
+</div>
+
+<p>A célula vazia é o <code>NULL</code> que o <code>left join</code> inventa para dizer “não houve
+casamento”. Ela é diferente de zero e diferente de texto vazio: é ausência de valor. E é justamente ela que
+faz a condição <code>p.status = 'entregue'</code> ser falsa, porque comparar qualquer coisa com
+<code>NULL</code> não dá verdadeiro — dá desconhecido, e o <code>where</code> só deixa passar o que é
+verdadeiro.</p>
+
+<p>Guardar isso ajuda a prever o comportamento: toda condição sobre a tabela da direita, escrita no
+<code>where</code> de um <code>left join</code>, elimina as linhas sem casamento. Não é um capricho do
+PostgreSQL; é a lógica de três valores fazendo o seu trabalho. Se a intenção é manter o buraco, a condição
+tem de ir para o <code>on</code>.</p>
+
+<p>Essa linha vazia também explica o tropeço da contagem. Quando a consulta junta e agrega, cada cliente
+vira um grupo; o grupo do cliente sem pedido tem uma única linha, com a coluna do pedido nula. Duas funções
+diferentes olham para essa linha e veem coisas diferentes: <code>count(*)</code> conta a linha, e a linha
+existe; <code>count(p.id)</code> conta valores de <code>p.id</code>, e o valor é nulo, então não entra na
+conta. No terminal, com as duas colunas lado a lado, a diferença fica evidente:</p>
+
+<pre class="term">loja=# select c.nome, count(*) as linhas,
+loja-#        count(p.id) as pedidos
+loja-# from clientes c
+loja-# left join pedidos p
+loja-#   on p.cliente_id = c.id
+loja-#  and p.status = 'entregue'
+loja-# group by c.nome order by 1;
+nome | linhas | pedidos
+-----+--------+---------
+Ana  |      1 |       1
+Bia  |      1 |       1
+Caio |      1 |       0
+(3 rows)</pre>
+
+<p>Repare que a coluna <code>linhas</code> nunca é zero: toda cliente tem pelo menos uma linha no resultado
+do <code>left join</code>, mesmo sem pedido. Já a coluna <code>pedidos</code> consegue zerar. Quando a
+pergunta é “quantos pedidos”, quem responde é a segunda. Guardar essa distinção evita um relatório inteiro
+com um pedido fantasma por cliente.</p>
+
+<h2>5. Passo 3 — dois filtros, dois lugares</h2>
+
+<p>Consultas de verdade têm mais de um filtro. A pergunta agora é: “todos os clientes de São Paulo, com a
+contagem de pedidos entregues ao lado, inclusive quem não tem nenhum”. São duas condições e elas não são do
+mesmo tipo — uma fala da cliente, outra fala do pedido.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:Caio">
+  <p class="try-task">Rode: as duas condições estão no <code>where</code> e sobra só a Ana. Deixe
+  <code>c.cidade = 'São Paulo'</code> no <code>where</code> e leve
+  <code>p.status = 'entregue'</code> para o <code>on</code>: duas linhas, com Caio em 0.</p>
+<pre class="sql">select c.nome,
+       count(p.id) as entregues
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+where c.cidade = 'São Paulo'
+ and p.status = 'entregue'
+group by c.nome
+order by 1;</pre>
+<pre class="out">
+nome | entregues
+-----+----------
+Ana  |         1
+(1 row)
+</pre>
+  <pre class="solucao">select c.nome,
+       count(p.id) as entregues
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+ and p.status = 'entregue'
+where c.cidade = 'São Paulo'
+group by c.nome
+order by 1;</pre>
+</div>
+
+<p>Duas linhas: Ana com 1, Caio com 0. A regra que resolveu o caso: condição sobre a tabela da
+<em>esquerda</em> (a que você quer preservar) vai no <code>where</code>; condição sobre a tabela da
+<em>direita</em> (a que só complementa) vai no <code>on</code>. A primeira escolhe quais clientes entram no
+relatório; a segunda escolhe quais pedidos contam para cada cliente.</p>
+
+<p>Se você inverter — cidade no <code>on</code> e status no <code>where</code> —, o estrago é duplo: a
+cidade deixa de filtrar clientes (todo mundo entra) e o status volta a eliminar quem não tem pedido. É o tipo
+de consulta que parece certa e devolve uma lista com nomes de fora do estado.</p>
+
+<p>E se a condição envolver as duas tabelas ao mesmo tempo? Um exemplo seria “pedidos entregues de clientes
+de São Paulo”, que junta cidade e status numa expressão só. Nesse caso não existe posição mágica: se a
+condição precisa manter a linha sem pedido, ela tem de ir para o <code>on</code> e ser escrita de um jeito que
+o <code>NULL</code> não a derrube — o que quase sempre significa aceitar que o buraco não passa no critério.
+Na dúvida, escreva a consulta, rode e olhe a quantidade de linhas: se o número caiu ao acrescentar um filtro
+que não deveria excluir ninguém, o filtro está na camada errada.</p>
+
+<h2>6. Quando tanto faz: o join comum</h2>
+
+<p>Tudo o que você leu até aqui vale para o <code>left join</code>, onde existe linha preservada. No
+<code>join</code> comum, o <code>on</code> e o <code>where</code> dão o mesmo resultado — e vale saber por
+quê, para não decorar regra sem motivo. Sem a promessa de preservar a esquerda, quem não casa já sai fora;
+uma condição no <code>on</code> só reduz os casamentos, e uma condição equivalente no <code>where</code>
+descarta exatamente as mesmas linhas no fim.</p>
+
+<pre class="term">loja=# select c.nome, p.id as pedido from clientes c
+loja-# join pedidos p on p.cliente_id = c.id
+loja-#  and p.status = 'entregue' order by 1;
+nome | pedido
+-----+-------
+Ana  |      1
+Bia  |      3
+(2 rows)
+
+loja=# select c.nome, p.id as pedido from clientes c
+loja-# join pedidos p on p.cliente_id = c.id
+loja-# where p.status = 'entregue' order by 1;
+nome | pedido
+-----+-------
+Ana  |      1
+Bia  |      3
+(2 rows)</pre>
+
+<p>Mesma saída, duas escritas. Nesse caso, a convenção é colocar no <code>on</code> só o que descreve o
+casamento — a chave estrangeira igual à chave primária — e no <code>where</code> o que é filtro de relatório.
+Fica mais fácil de ler e não muda o resultado. A convenção deixa de ser estilo no momento em que aparece um
+<code>left join</code>: aí a posição muda o resultado, como você viu.</p>
+
+<dl class="anatomy">
+<dt>from clientes c</dt>
+<dd>A tabela da esquerda, a que será preservada. Toda linha dela aparece pelo menos uma vez no
+resultado.</dd>
+<dt>left join pedidos p</dt>
+<dd>A tabela da direita, que só complementa. Quem não casa aparece com as colunas dela em
+<code>NULL</code>.</dd>
+<dt>on p.cliente_id = c.id</dt>
+<dd>A regra do casamento. Condições aqui reduzem os casamentos, mas não eliminam a linha da
+esquerda.</dd>
+<dt>and p.status = 'entregue'</dt>
+<dd>Uma condição extra no casamento: só casa pedido entregue. É o que mantém o cliente sem pedido no
+relatório.</dd>
+<dt>where c.cidade = 'São Paulo'</dt>
+<dd>Filtro de linha, aplicado depois da junção. Sobre a tabela da esquerda, é aqui que ele deve
+morar.</dd>
+<dt>count(p.id)</dt>
+<dd>Conta valores não nulos de <code>p.id</code>. Na linha sem casamento, o valor é <code>NULL</code> e não é
+contado.</dd>
+</dl>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A cliente sem pedido sumiu do relatório</p>
+<p>O relatório de relacionamento tinha de listar todo mundo, com a contagem de pedidos ao lado. Alguém
+acrescentou “só os entregues” no <code>where</code> e a lista caiu de três para duas linhas. O conserto foi
+mover a condição para o <code>on</code>: quem não tem pedido voltou, com zero. O relatório deixou de ser uma
+lista de compradores e voltou a ser uma lista de clientes.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O cliente com um pedido que não existe</p>
+<p>Outro relatório mostrava todo mundo com pelo menos um pedido — inclusive quem nunca comprou, aparecendo
+com 1. A causa era <code>count(*)</code>: a linha do cliente sem pedido existe no resultado do
+<code>left join</code>, e <code>count(*)</code> conta linhas, não valores. A troca por
+<code>count(p.id)</code> zerou quem devia estar zerado. É o mesmo cuidado da aula de contagens, aplicado a
+uma junção.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O filtro que não filtrava</p>
+<p>Uma consulta colocou a condição de cidade no <code>on</code> de um <code>left join</code>, esperando
+reduzir a lista de clientes. Não reduziu: todos continuaram aparecendo, e os de fora do estado ficaram com as
+colunas de pedido vazias, porque a condição impedia o casamento em vez de eliminar a linha. Filtro sobre a
+tabela preservada só funciona no <code>where</code>.</p>
+</div>
+
+<h2>8. As tabelas de referência</h2>
+
+<p>A primeira compara os dois lugares do filtro; a segunda parte dos sintomas, que é como o problema aparece
+na prática — ninguém vê a causa, só o resultado estranho.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Condição no ON e no WHERE</caption>
+<thead><tr><th></th><th><code>on</code></th><th><code>where</code></th></tr></thead>
+<tbody>
+<tr><td>Pergunta que responde</td><td>quais linhas casam</td><td>quais linhas do resultado ficam</td></tr>
+<tr><td>Quando roda</td><td>durante a junção</td><td>depois da junção</td></tr>
+<tr><td>Efeito no <code>left join</code></td><td>mantém a linha da esquerda, com buraco</td><td>descarta a linha
+sem casamento</td></tr>
+<tr><td>Efeito no <code>join</code> comum</td><td>filtra</td><td>filtra, com o mesmo resultado</td></tr>
+<tr><td>Condição sobre a tabela da esquerda</td><td>não elimina linha nenhuma</td><td>elimina</td></tr>
+<tr><td>Uso típico</td><td>chave do casamento e filtro da tabela complementar</td><td>filtro de
+relatório</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Sintoma, causa e conserto</caption>
+<thead><tr><th>Sintoma</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td>cliente sem pedido desapareceu</td><td>filtro da tabela da direita no <code>where</code></td><td>mover
+para o <code>on</code></td></tr>
+<tr><td>cliente sem pedido aparece com 1</td><td><code>count(*)</code> contando a linha vazia</td><td>usar
+<code>count(p.id)</code></td></tr>
+<tr><td>filtro sobre a esquerda não reduz nada</td><td>condição no <code>on</code></td><td>mover para o
+<code>where</code></td></tr>
+<tr><td>célula em branco no resultado</td><td>ausência de casamento no <code>left join</code></td><td>é o
+esperado; use <code>coalesce</code> para exibir um texto</td></tr>
+<tr><td>resultado igual ao de um <code>join</code> comum</td><td>o <code>where</code> já eliminou as linhas sem
+casamento</td><td>decidir se o buraco deve existir</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>O relatório pedido agora é “clientes de São Paulo com seus pedidos entregues, inclusive os sem pedido”. As
+duas condições já estão escritas; falta decidir qual fica em cada lugar. A pista é a tabela de origem: cidade
+é dado da cliente (esquerda, preservada); status é dado do pedido (direita, complementar).</p>
+
+<p>A consulta completa, com a resposta no lugar, devolve duas linhas — Ana com 1, Caio com 0 — e a Bia fica
+de fora por morar em Campinas. Se você errar a posição, o resultado perde o Caio e o relatório perde o
+sentido: é um relatório de clientes sem um dos clientes.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o filtro</p>
+<div class="ex-code">select c.nome,
+       count(p.id) as entregues
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+ and p.status = 'entregue'
+<input data-answer="where"> c.cidade = 'São Paulo'
+group by c.nome
+order by 1;</div>
+<p class="ex-dica">Dica: a condição é sobre a tabela da esquerda, a que precisa continuar no relatório. Se ela
+for para o <code>on</code>, deixa de filtrar clientes.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>O <code>on</code> decide o casamento; o <code>where</code> decide o que sobrevive. No <code>left
+join</code>, condição sobre a tabela complementar no <code>where</code> elimina a linha sem casamento e
+transforma o <code>left join</code> num <code>join</code> comum, sem aviso. Para manter o buraco, a condição
+vai no <code>on</code>.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Um <code>left join</code> com
+<code>where p.status = 'entregue'</code> devolve menos linhas que o esperado. Por quê?</p>
+<label><input type="radio" name="q1"> porque o <code>on</code> está incompleto</label>
+<label><input type="radio" name="q1"> porque o <code>where</code> descarta as linhas sem casamento, que têm
+<code>p.status</code> nulo</label>
+<label><input type="radio" name="q1"> porque <code>left join</code> não aceita <code>where</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O cliente sem pedido aparece com 1 na contagem. Qual é o
+conserto?</p>
+<label><input type="radio" name="q2"> trocar <code>left join</code> por <code>join</code></label>
+<label><input type="radio" name="q2"> agrupar por <code>p.id</code></label>
+<label><input type="radio" name="q2"> contar <code>count(p.id)</code> em vez de
+<code>count(*)</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Numa consulta com <code>join</code> comum, mudar a condição
+do <code>where</code> para o <code>on</code>:</p>
+<label><input type="radio" name="q1"> dá o mesmo resultado, porque não há linha preservada</label>
+<label><input type="radio" name="q1"> aumenta o número de linhas</label>
+<label><input type="radio" name="q1"> sempre devolve erro de sintaxe</label>
+</div>
+
+<p>Agora que filtro e junção estão no lugar certo, a Ana consegue montar os relatórios que a sócia pede sem
+perder cliente pelo caminho. A próxima aula muda o foco: em vez de filtrar grupos, juntar textos dentro
+deles.</p>
+
+<h2>Resumo</h2>
+
+<p>O <code>on</code> monta o casamento entre as tabelas; o <code>where</code> peneira o resultado. No
+<code>join</code> comum os dois dão no mesmo, e a convenção é deixar a chave no <code>on</code> e o filtro no
+<code>where</code>. No <code>left join</code> a posição muda tudo, porque existe linha preservada com as
+colunas da direita em <code>NULL</code>.</p>
+
+<p>Condição sobre a tabela complementar no <code>where</code> elimina essa linha — e o <code>left join</code>
+vira <code>join</code> comum sem avisar. Para manter o cliente sem pedido, a condição vai no <code>on</code>;
+para filtrar clientes, no <code>where</code>. E conte com <code>count(p.id)</code>, não
+<code>count(*)</code>: a linha vazia existe, o pedido não.</p>
+
+<p>A regra de bolso que resolve a maioria dos casos: pergunte de quem é o dado na condição. Dado da tabela
+que precisa continuar no relatório → <code>where</code>. Dado da tabela que só complementa →
+<code>on</code>. Quando o resultado vier com menos linhas do que devia, olhe primeiro para o
+<code>where</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comandos do psql | Guia PostgreSQL</title>
+<meta name="description" content="A referência dos comandos do psql: metacomandos de barra, as flags de conexão, as variáveis e os atalhos de teclado, com o que cada um faz e quando usar.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Comandos do <span class="hl">psql</span></h1>
+<p class="intro">A Ana sabe que existe um comando para listar tabelas, mas nunca lembra se é
+<code>\dt</code> ou <code>\d</code>; sabe que dá para ligar no banco com <code>-h</code> e
+<code>-U</code>, mas não sabe o que é <code>-W</code>. Esta página é a lista para consultar com pressa:
+os metacomandos de barra, as flags do programa, as variáveis e os atalhos — com uma coluna dizendo o que
+o painel deste guia consegue rodar e o que é transcrição de um servidor de verdade.</p>
+
+<div class="note">
+<strong>Como usar esta página</strong>
+<ul>
+  <li>Só quer listar tabelas, ver a estrutura ou sair? Seção 4, primeira tabela.</li>
+  <li>Está montando a linha de conexão? Seção 4, segunda tabela.</li>
+  <li>Quer parar de redigitar valores? Seção 5, variáveis.</li>
+  <li>Quer praticar dois minutos? As duas caixas da seção 7 rodam no painel.</li>
+  <li>Precisa da linguagem SQL em si? <a href="ref-sql.html">A linguagem SQL</a>.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página</h2>
+
+<p>O <code>psql</code> tem dois tipos de comando. Os de SQL vão para o servidor e terminam em ponto e
+vírgula: <code>select</code>, <code>insert</code>, <code>create table</code>. Os de barra — chamados de
+<em>metacomandos</em> — ficam no próprio cliente: ele resolve sozinho, sem enviar nada ao servidor, e
+não pedem ponto e vírgula. É por isso que <code>\dt</code> responde na hora e <code>select * from
+produtos</code> sem ponto e vírgula fica esperando.</p>
+
+<p>Há uma vantagem prática nessa divisão que vale entender: metacomando não pode estragar dado. Se
+você está com pressa e digita <code>\d</code> no lugar de <code>delete</code>, nada acontece. É por
+isso que o começo de qualquer investigação no terminal é sempre um comando de barra — olhar antes de
+mexer. Quem pula essa etapa costuma descobrir o nome certo da coluna depois de um erro que já custou
+tempo.</p>
+
+<p>Esta página cobre os metacomandos, as flags do programa <code>psql</code>, as variáveis da sessão e os
+atalhos de teclado. Ela não cobre SQL (isso é <a href="ref-sql.html">A linguagem SQL</a>) nem o fluxo de
+trabalho de quem passa o dia no terminal — histórico, editor, arquivo — que tem aula própria em
+<a href="psql-no-dia-a-dia.html">O psql no dia a dia</a>. A aula <a href="primeiro-psql.html">O primeiro
+psql</a> mostra a primeira sessão, do zero.</p>
+
+<p>Um aviso honesto antes das tabelas: o painel deste guia roda o PostgreSQL de verdade, mas não é um
+<code>psql</code> completo. Ele reproduz <code>\l</code>, <code>\dt</code>, <code>\dn</code> e
+<code>\d tabela</code>. Todo o resto — <code>\di</code>, <code>\df</code>, <code>\x</code>,
+<code>\timing</code>, <code>\set</code>, <code>\c</code>, <code>\copy</code> — não existe lá, e por
+isso aparece nesta página como transcrição de um servidor real, sempre identificada. Nas tabelas, a
+última coluna diz onde cada comando roda.</p>
+
+<h2>2. O essencial em dez linhas</h2>
+
+<p>Se você decorar dez coisas do <code>psql</code>, decore estas — são as que aparecem em quase toda
+sessão.</p>
+
+<ol>
+  <li>Para entrar: <code>psql -h localhost -U ana -d loja</code>.</li>
+  <li>Para ver os bancos do servidor: <code>\l</code>.</li>
+  <li>Para ver as tabelas do schema atual: <code>\dt</code>.</li>
+  <li>Para ver a estrutura de uma tabela: <code>\d produtos</code>.</li>
+  <li>Para ver os schemas: <code>\dn</code>.</li>
+  <li>Para achar uma coluna perdida: <code>\d tabela</code> e leia a lista.</li>
+  <li>Para ler uma tabela larga: <code>\x</code> (saída deitada).</li>
+  <li>Para medir tempo: <code>\timing</code>.</li>
+  <li>Para rodar um arquivo: <code>\i caminho.sql</code>.</li>
+  <li>Para sair: <code>\q</code> (ou <code>Ctrl</code> + <code>D</code>).</li>
+</ol>
+
+<p>Faltou o comando na lista? O próprio <code>psql</code> responde: <code>\?</code> mostra todos os
+metacomandos, e <code>\h</code> mostra a ajuda dos comandos SQL, aceitando o nome depois da barra
+(<code>\h insert</code>). É mais confiável que procurar na internet, porque a resposta vem da versão que
+está instalada na sua máquina. No painel deste guia esses dois devolvem apenas uma linha lembrando os
+atalhos que ele conhece.</p>
+
+<p>A forma curta de tudo isso, quando você só quer uma resposta e não quer abrir sessão, é a flag
+<code>-c</code>:</p>
+
+<pre class="term">ana@notebook:~$ psql -d loja -c "select count(*) from pedidos"
+ count
+-------
+     4
+(1 row)</pre>
+
+<p>Repare que a saída é a mesma da sessão interativa: a tabela alinhada e a contagem de linhas no rodapé.
+O que muda é que o <code>psql</code> roda o comando, imprime e fecha sozinho. É a forma que você usa
+dentro de um script, num cron ou numa linha de comando de instalação.</p>
+
+<h2>3. Anatomia de um comando do psql</h2>
+
+<p>Metacomando é curto e não tem cerimônia, mas cada pedaço dele significa uma coisa. Entender os seis
+termos abaixo resolve a maior parte das dúvidas de “qual comando eu uso mesmo”.</p>
+
+<dl class="anatomy">
+<dt>metacomando</dt>
+<dd>Comando do próprio cliente, sempre começando com barra invertida. Não vai ao servidor e não leva
+ponto e vírgula.</dd>
+<dt>a barra invertida</dt>
+<dd>É o que separa os dois mundos: sem barra é SQL, com barra é o <code>psql</code>. No teclado
+brasileiro, é a tecla ao lado do <code>Shift</code> da direita.</dd>
+<dt>argumento</dt>
+<dd>O complemento do comando, separado por espaço: <code>\d produtos</code> tem
+<code>produtos</code> como argumento.</dd>
+<dt>flag</dt>
+<dd>Opção do programa <code>psql</code>, escrita com um hífen e passada na linha de comando:
+<code>-h</code>, <code>-U</code>, <code>-c</code>.</dd>
+<dt>variável</dt>
+<dd>Um valor com nome dentro da sessão, criado com <code>\set</code> e usado com
+<code>:nome</code>.</dd>
+<dt>sessão</dt>
+<dd>A conversa aberta entre o seu terminal e o banco. Começa quando você liga e termina quando você
+sai — variáveis e <code>\timing</code>, por exemplo, morrem com ela.</dd>
+</dl>
+
+<p>Dá para reconhecer o tipo de comando antes de rodar. Começa com barra? É do cliente, resposta
+imediata. Começa com uma palavra do SQL (<code>select</code>, <code>insert</code>,
+<code>create</code>)? Vai para o servidor, precisa de ponto e vírgula e pode alterar dados. E se começa
+com <code>psql</code>, é o programa em si: aí você nem está dentro da sessão ainda.</p>
+
+<p>Antes das tabelas, uma dica de leitura. Repare que quase todo metacomando começa com a mesma letra
+<code>d</code>, de <em>describe</em> (descrever): <code>\d</code> para tabelas, <code>\di</code> para
+índices, <code>\df</code> para funções, <code>\dv</code> para views. A letra final é o tipo do objeto.
+Quando você esquece a combinação, pense no que quer descrever e tente a inicial em inglês — dá certo na
+maioria das vezes, e quando não der, <code>\?</code> resolve. Os que não seguem o padrão são
+<code>\l</code> (listar bancos) e <code>\q</code> (sair), os dois mais antigos da família.</p>
+
+<h2>4. O que se usa todo dia</h2>
+
+<p>A primeira tabela é a dos metacomandos, agrupados por tarefa. A coluna “roda aqui” diz se o painel
+deste guia reproduz o comando — os marcados como transcrição funcionam igual num servidor real, mas não
+neste painel.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Metacomandos do psql, por tarefa</caption>
+<thead><tr><th>Comando</th><th>O que mostra ou faz</th><th>Roda aqui?</th></tr></thead>
+<tbody>
+<tr><td><code>\l</code></td><td>os bancos do servidor, com dono e codificação</td><td>sim</td></tr>
+<tr><td><code>\dt</code></td><td>as tabelas do schema atual</td><td>sim</td></tr>
+<tr><td><code>\dt *.*</code></td><td>as tabelas de todos os schemas</td><td>sim</td></tr>
+<tr><td><code>\d produtos</code></td><td>colunas, tipos, índices e constraints da tabela</td><td>sim</td></tr>
+<tr><td><code>\dn</code></td><td>os schemas do banco</td><td>sim</td></tr>
+<tr><td><code>\d+ produtos</code></td><td>o mesmo, com comentários e valores de armazenamento</td><td>não</td></tr>
+<tr><td><code>\di</code></td><td>os índices, um por linha</td><td>não</td></tr>
+<tr><td><code>\dv</code></td><td>as views (consultas salvas com nome)</td><td>não</td></tr>
+<tr><td><code>\df</code></td><td>as funções; com <code>round</code> filtra a busca</td><td>não</td></tr>
+<tr><td><code>\du</code></td><td>os papéis (usuários e grupos) do servidor</td><td>não</td></tr>
+<tr><td><code>\dp</code></td><td>os privilégios de tabelas e sequências</td><td>não</td></tr>
+<tr><td><code>\x</code></td><td>liga e desliga a saída deitada, uma coluna por linha</td><td>não</td></tr>
+<tr><td><code>\timing</code></td><td>liga e desliga o cronômetro por comando</td><td>não</td></tr>
+<tr><td><code>\i arquivo.sql</code></td><td>lê um arquivo e executa o conteúdo</td><td>não</td></tr>
+<tr><td><code>\c outro_banco</code></td><td>troca de banco sem sair da sessão</td><td>não</td></tr>
+<tr><td><code>\conninfo</code></td><td>resume a conexão atual: host, porta, usuário</td><td>não</td></tr>
+<tr><td><code>\watch 2</code></td><td>repete a última consulta a cada 2 segundos</td><td>não</td></tr>
+<tr><td><code>\q</code></td><td>encerra a sessão</td><td>não</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A segunda tabela é a das flags: tudo o que se passa para o programa <code>psql</code>, fora da
+sessão. Elas são a diferença entre “abrir o banco” e “rodar exatamente o comando que eu quero, no banco
+que eu quero, e sair”.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Flags do programa psql</caption>
+<thead><tr><th>Flag</th><th>Forma longa</th><th>O que faz</th></tr></thead>
+<tbody>
+<tr><td><code>-h</code></td><td><code>--host</code></td><td>endereço do servidor; sem ela, vale o soquete local</td></tr>
+<tr><td><code>-p</code></td><td><code>--port</code></td><td>porta; o padrão é 5432</td></tr>
+<tr><td><code>-U</code></td><td><code>--username</code></td><td>usuário do banco (não é o usuário do sistema)</td></tr>
+<tr><td><code>-d</code></td><td><code>--dbname</code></td><td>banco em que você quer entrar</td></tr>
+<tr><td><code>-W</code></td><td>—</td><td>pede a senha antes de tentar conectar</td></tr>
+<tr><td><code>-w</code></td><td><code>--no-password</code></td><td>nunca pede senha; falha se ela for necessária</td></tr>
+<tr><td><code>-c "sql"</code></td><td><code>--command</code></td><td>roda um comando, imprime e sai</td></tr>
+<tr><td><code>-f arquivo</code></td><td><code>--file</code></td><td>roda um arquivo e sai</td></tr>
+<tr><td><code>-l</code></td><td><code>--list</code></td><td>lista os bancos e sai (equivale a <code>\l</code>)</td></tr>
+<tr><td><code>-v nome=valor</code></td><td><code>--set</code></td><td>define uma variável antes de rodar</td></tr>
+<tr><td><code>-X</code></td><td><code>--no-psqlrc</code></td><td>ignora o arquivo <code>~/.psqlrc</code></td></tr>
+<tr><td><code>-t</code></td><td><code>--tuples-only</code></td><td>sem cabeçalho nem rodapé, só as linhas</td></tr>
+<tr><td><code>-A</code></td><td><code>--no-align</code></td><td>saída sem alinhamento, boa para script</td></tr>
+<tr><td><code>-F</code></td><td><code>--field-separator</code></td><td>define o separador de campo (com <code>-A</code>)</td></tr>
+<tr><td><code>-1</code></td><td><code>--single-transaction</code></td><td>tudo em uma transação: ou vale tudo, ou nada</td></tr>
+<tr><td><code>-q</code></td><td><code>--quiet</code></td><td>esconde as mensagens de boas-vindas</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Para saber em que sessão você está sem decorar nada, existem dois caminhos. O primeiro é
+<code>\conninfo</code>, que resume host, porta, usuário e banco da conexão atual. O segundo é SQL puro e
+funciona em qualquer cliente: <code>select current_database(), current_user;</code>. Quando o
+<code>\dt</code> vem vazio, um desses dois responde “você está no banco errado” antes de você sair
+procurando a tabela.</p>
+
+<p>Duas flags merecem destaque porque salvam script. <code>-t -A</code> tira cabeçalho, rodapé e
+alinhamento, entregando uma linha por resultado — é o que você quer quando outro programa vai ler a
+saída. E <code>-1</code> embrulha o arquivo inteiro numa transação: se um comando do meio falhar, nada
+do que veio antes fica aplicado.</p>
+
+<h2>5. Os detalhes que confundem</h2>
+
+<p>O primeiro detalhe é o ponto e vírgula. Metacomando <strong>não</strong> leva: <code>\dt;</code> é
+lido como “listar as tabelas” e depois um destino vazio, e em algumas versões vira erro. O segundo
+detalhe é que a barra invertida às vezes dobra: para escrever uma contrabarra literal numa consulta,
+você digita duas. É um tropeço de digitação, não de conceito.</p>
+
+<p>O terceiro é o argumento. <code>\d</code> sozinho lista as tabelas do schema <code>public</code>;
+<code>\d produtos</code> mostra a estrutura de uma; <code>\d produtos.preco</code> <em>não</em> mostra o
+tipo da coluna — ele tenta achar uma relação com esse nome e responde
+<code>Did not find any relation named "produtos.preco".</code>. Para ver a coluna, é
+<code>\d produtos</code> e olhar a lista. Quem vem de outras ferramentas tenta o caminho
+“tabela.coluna” e se dá mal.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Atalhos que economizam digitação</caption>
+<thead><tr><th>Atalho</th><th>O que faz</th><th>Observação</th></tr></thead>
+<tbody>
+<tr><td><code>↑</code> / <code>↓</code></td><td>percorre o histórico da sessão</td><td>o comando volta inteiro, mesmo com várias linhas</td></tr>
+<tr><td><code>Ctrl</code> + <code>R</code></td><td>busca no histórico pelo texto</td><td>digite “pedidos” e ele acha o último que tem a palavra</td></tr>
+<tr><td><code>Ctrl</code> + <code>C</code></td><td>cancela o que está sendo digitado</td><td>não cancela consulta já enviada</td></tr>
+<tr><td><code>Ctrl</code> + <code>D</code></td><td>encerra a sessão</td><td>equivale a <code>\q</code></td></tr>
+<tr><td><code>\p</code></td><td>mostra o buffer sem executar</td><td>útil antes de mandar um comando comprido</td></tr>
+<tr><td><code>\g</code></td><td>executa o que está no buffer</td><td>quando falta só o ponto e vírgula</td></tr>
+<tr><td><code>\e</code></td><td>abre o editor com o buffer</td><td>salvar e sair executa</td></tr>
+<tr><td><code>Tab</code></td><td>completa nome de tabela e de coluna</td><td>precisa do readline habilitado (padrão)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O quarto detalhe é o das variáveis, que são o jeito de não repetir um valor em cinco consultas. Você
+define com <code>\set nome valor</code> e usa com dois-pontos: <code>:nome</code>. Existe uma diferença
+que pega muita gente: <code>:nome</code> interpola o valor cru — bom para número —, enquanto
+<code>:'nome'</code> interpola como literal de texto, já com as aspas, e é o que você usa para nomes e
+datas. As variáveis vivem só na sessão.</p>
+
+<pre class="term">loja=# \set limite 10
+loja=# select nome, preco from produtos where preco &lt; :limite order by preco;
+nome            | preco
+----------------+------
+Pão francês     |  0.90
+Café coado      |  6.00
+Suco de laranja |  9.90
+(3 rows)</pre>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Variáveis e ajustes que valem decorar</caption>
+<thead><tr><th>Nome</th><th>Para que serve</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>\set nome valor</code></td><td>cria uma variável na sessão</td><td><code>\set limite 10</code></td></tr>
+<tr><td><code>:nome</code></td><td>usa o valor cru</td><td><code>where preco &lt; :limite</code></td></tr>
+<tr><td><code>:'nome'</code></td><td>usa o valor como texto, com aspas</td><td><code>where categoria = :'cat'</code></td></tr>
+<tr><td><code>:DBNAME</code>, <code>:USER</code></td><td>variáveis prontas da conexão</td><td><code>select :'DBNAME';</code></td></tr>
+<tr><td><code>ON_ERROR_STOP</code></td><td>para o script no primeiro erro</td><td><code>\set ON_ERROR_STOP on</code></td></tr>
+<tr><td><code>AUTOCOMMIT</code></td><td>desliga o commit automático</td><td><code>\set AUTOCOMMIT off</code></td></tr>
+<tr><td><code>\pset null 'NULL'</code></td><td>mostra o texto NULL em vez de espaço</td><td><code>\pset null 'NULL'</code></td></tr>
+<tr><td><code>\pset pager off</code></td><td>desliga o paginador</td><td><code>\pset pager off</code></td></tr>
+<tr><td><code>~/.psqlrc</code></td><td>executa esses ajustes em toda sessão</td><td>um arquivo com um <code>\set</code> por linha</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma nota sobre a saída deitada, o <code>\x</code>: ele é a salvação para tabela larga, mas engana
+na hora de copiar. Cada linha vira um bloco com o nome da coluna e o valor; se você colar isso numa
+planilha, vai precisar reorganizar. Para exportar, o caminho é outro — <code>\copy</code> para um arquivo
+CSV ou a flag <code>-A -F ';'</code> na linha de comando. O <code>\x</code> é para ler com o olho, não
+para levar embora.</p>
+
+<p><code>ON_ERROR_STOP</code> é o ajuste mais importante da tabela para quem roda script: sem ele, o
+<code>psql</code> continua depois de um erro e você descobre no fim que metade do arquivo não rodou. Com
+ele, o processo para no primeiro problema e o código de saída fica diferente de zero — o que faz o
+script de publicação falhar alto, como deve.</p>
+
+<h2>6. Erros e mensagens</h2>
+
+<p>As mensagens do <code>psql</code> são curtas e literais. Quatro delas cobrem a primeira semana:</p>
+
+<p><code>invalid command \di</code> seguido de <code>Try \? for help.</code> quer dizer que o cliente não
+conhece aquele metacomando. No <code>psql</code> de verdade, <code>\di</code> existe; no painel deste
+guia, não. Se você digitou a barra duas vezes (<code>\\dt</code>), o erro é o mesmo — a segunda barra
+virou parte do nome.</p>
+
+<p><code>Did not find any relation named "produtos.preco".</code> é o argumento errado: o <code>\d</code>
+espera nome de tabela, não de coluna. “Relation” é o termo genérico para tabela, view e índice; a
+mensagem está dizendo que não existe objeto com aquele nome.</p>
+
+<p><code>FATAL: database "loja" does not exist</code> acontece na conexão, antes de qualquer SQL. Ou o
+banco não foi criado, ou o <code>-d</code> aponta para o nome errado, ou você está em outro servidor —
+o <code>-h</code> leva para outra máquina, e lá o banco pode não existir. Confira com
+<code>psql -l</code>.</p>
+
+<p><code>FATAL: password authentication failed for user "ana"</code> é senha. Cuidado com o
+<code>-W</code>: ele só força o pedido de senha, não guarda nada. Para não digitar senha a cada
+comando, o servidor real oferece o arquivo <code>~/.pgpass</code> e as variáveis de ambiente
+<code>PGHOST</code>, <code>PGUSER</code>, <code>PGDATABASE</code> e <code>PGPORT</code> — o
+<code>psql</code> as lê sozinho quando a flag não é passada. Nenhuma delas existe no painel: aqui você
+não se conecta a servidor nenhum.</p>
+
+<p>Por último, uma distinção que evita confusão na hora de automatizar: mensagem de sucesso e
+mensagem de erro saem por canais diferentes, e o código de saída do programa é o que conta. O
+<code>psql</code> termina com zero quando tudo correu bem e com um número diferente de zero quando
+algum comando falhou — mas só se você pediu para parar no erro. Sem <code>ON_ERROR_STOP</code>, um
+arquivo com dez comandos pode falhar em cinco e ainda assim terminar “bem”. É por isso que todo script
+sério liga essa variável na primeira linha.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa é a conferência de contexto: em qual banco eu estou e quais schemas existem. É a
+dupla que resolve o “a tabela não aparece no <code>\dt</code>”.</p>
+
+<div class="trypg" data-goal="texto:template1;;texto:information_schema">
+  <p class="try-task">Liste os bancos do servidor e os schemas do banco atual. A caixa começa listando
+  apenas tabelas; troque pelos dois metacomandos certos.</p>
+<pre class="sql">\dt</pre>
+<pre class="out">
+Schema | Name         | Type
+-------+--------------+-----------
+bkp    | itens_pedido | BASE TABLE
+bkp    | pedidos      | BASE TABLE
+public | clientes     | BASE TABLE
+public | itens_pedido | BASE TABLE
+public | pedidos      | BASE TABLE
+public | produtos     | BASE TABLE
+(6 rows)
+</pre>
+<pre class="solucao">\l
+\dn</pre>
+</div>
+
+<p>A resposta traz <code>template0</code>, <code>template1</code> e <code>postgres</code> na lista de
+bancos — eles existem em qualquer instalação e não são seus. E traz <code>information_schema</code> e
+<code>pg_catalog</code> na lista de schemas: são os gaveteiros do próprio PostgreSQL, onde ficam as
+descrições de tudo. Se uma tabela sua não está em <code>public</code>, é aqui que você descobre onde
+ela foi parar.</p>
+
+<p>A segunda caixa é o argumento do <code>\d</code>. A Ana quis ver o tipo da coluna <code>email</code>
+e escreveu <code>\d clientes.email</code>; o cliente respondeu que não existe relação com esse nome.
+Ajuste para o nome da tabela.</p>
+
+<div class="trypg" data-goal="texto:clientes_email_key">
+  <p class="try-task">Mostre a estrutura da tabela <code>clientes</code> e confira o nome da constraint
+  de unicidade do e-mail.</p>
+<pre class="sql">\d clientes.email</pre>
+<pre class="out">
+Did not find any relation named "clientes.email".
+</pre>
+<pre class="solucao">\d clientes</pre>
+</div>
+
+<p>A saída lista as cinco colunas com tipo, se aceita nulo e o valor padrão, e no fim os índices e as
+constraints. É ali que aparece <code>clientes_email_key UNIQUE (email)</code> — o nome que você vai
+citar quando precisar tratar o erro de e-mail repetido no código. Sem o <code>\d</code>, esse nome
+ficaria invisível.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>A primeira sessão, com o prompt e os erros explicados linha por linha, está em
+<a href="primeiro-psql.html">O primeiro psql</a>. O trabalho de todo dia — histórico, editor,
+<code>\timing</code>, <code>\pset</code>, conexão que cai — está em
+<a href="psql-no-dia-a-dia.html">O psql no dia a dia</a>. Para a linguagem dos comandos que vão ao
+servidor, <a href="ref-sql.html">A linguagem SQL</a>.</p>
+
+<p>Quando o assunto passar a ser desempenho, o par é <code>\timing</code> para a impressão geral e
+<code>explain analyze</code> para o detalhe; a leitura de plano fica em
+<a href="ref-indices.html">Índices</a> e, mais adiante, na página de planos de execução. E, se o
+problema for permissão — <code>\du</code> e <code>\dp</code> —, o caminho é a página de privilégios.</p>
+
+<h2>Resumo</h2>
+
+<p>O <code>psql</code> tem dois mundos: SQL, que vai ao servidor e termina em ponto e vírgula, e os
+metacomandos de barra, que o cliente resolve sozinho. No dia a dia bastam <code>\l</code>,
+<code>\dt</code>, <code>\d tabela</code>, <code>\dn</code>, <code>\x</code>, <code>\timing</code>,
+<code>\i</code> e <code>\q</code>. As flags <code>-h</code>, <code>-p</code>, <code>-U</code> e
+<code>-d</code> montam a conexão; <code>-c</code> e <code>-f</code> rodam sem abrir sessão;
+<code>-t -A</code> deixam a saída pronta para script e <code>-1</code> embrulha tudo numa transação.</p>
+
+<p>As variáveis (<code>\set</code> e <code>:nome</code>) evitam repetir valores, e
+<code>ON_ERROR_STOP</code> faz o script parar no primeiro erro. Lembre sempre do argumento: o
+<code>\d</code> recebe o nome da tabela, não o da coluna — e é essa mensagem
+<code>Did not find any relation</code> que vai aparecer quando você esquecer.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>INSERT | Guia PostgreSQL</title>
+<meta name="description" content="A primeira linha nova na tabela: a forma completa do INSERT com a lista de colunas, o DEFAULT, a leitura de INSERT 0 1 e o que os erros de tipo e de constraint querem dizer.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">INSERT</span></h1>
+<p class="intro">Até agora a Ana só leu. Hoje ela escreve: entra na padaria uma fornada de roscas e o
+catálogo precisa de uma linha nova. O comando é o <code>INSERT</code>, e a primeira tentativa dela é a que
+todo mundo faz — jogar os valores na ordem em que aparecem na tabela, sem dizer o nome de nada. O banco
+recusa com uma mensagem que parece falar de outra coisa, e é justamente essa mensagem que ensina a forma
+certa: listar as colunas, dizer o que é padrão e respeitar as regras que a tabela carrega. Nesta aula a Ana
+cadastra a rosca, erra o preço com vírgula, tenta dar um brinde de graça e aprende a ler as três mensagens
+que o <code>INSERT</code> devolve quando alguma coisa não fecha.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A forma completa: <code>insert into tabela (colunas) values (valores)</code>.</li>
+  <li>Por que listar as colunas é obrigatório na prática, mesmo quando é opcional na sintaxe.</li>
+  <li>O que a palavra <code>default</code> faz e o que acontece com a coluna que você não citou.</li>
+  <li>Como o banco lê número, texto e data — e por que a vírgula decimal derruba o comando.</li>
+  <li>O que <code>INSERT 0 1</code> quer dizer, termo por termo.</li>
+  <li>Como interpretar os erros de tipo, de <code>check</code>, de <code>not null</code> e de unicidade.</li>
+</ul>
+</div>
+
+<h2>1. Escrever é diferente de ler</h2>
+
+<p>Ler é perguntar; escrever é prometer. Quando a Ana roda um <code>SELECT</code>, o pior que acontece é
+uma tabela vazia. Quando ela roda um <code>INSERT</code>, o banco precisa decidir se aceita aquela linha
+para sempre — e para decidir ele confere tudo: o tipo de cada valor, as colunas obrigatórias, as regras de
+faixa, as referências a outras tabelas, a unicidade. É por isso que o <code>INSERT</code> tem muito mais
+chance de dar erro do que o <code>SELECT</code>, e é por isso também que ele é mais útil: é escrevendo que
+o banco vira o sistema de verdade da padaria.</p>
+
+<p>Pense no caderno de fiado do balcão. Escrever uma linha nova nele exige saber em qual coluna vai cada
+coisa: nome em cima, valor do lado, data no fim. Se você escrever na ordem errada, o caderno fica errado
+para sempre — ninguém vai adivinhar depois que aquele número era o preço e não a quantidade. Com o banco é
+igual, com uma vantagem: ele confere antes de aceitar, e devolve uma mensagem dizendo o que não fechou. A
+desvantagem é que a mensagem vem em inglês e fala de “constraint”, “syntax” e “relation”. Traduzir essas
+mensagens é metade desta aula.</p>
+
+<p>Uma coisa que vale dizer desde já: o <code>INSERT</code> não mexe em linha existente nem apaga nada. Ele
+acrescenta. Se você errar e a linha entrar, o conserto é um <code>UPDATE</code> ou um <code>DELETE</code> —
+assunto das próximas aulas. E se você quiser conferir antes de confirmar, dá para rodar o
+<code>INSERT</code> dentro de uma transação e desfazer com <code>ROLLBACK</code>; a transação também tem
+aula própria mais adiante.</p>
+
+<h2>2. A forma completa</h2>
+
+<p>A sintaxe tem três pedaços: <code>insert into</code>, o nome da tabela com a lista de colunas entre
+parênteses, e <code>values</code> com os valores na mesma ordem. A correspondência é posicional: o primeiro
+valor vai para a primeira coluna da lista, o segundo para a segunda, e assim por diante. Se a quantidade
+não bater, ou se um valor não couber no tipo da coluna, o comando inteiro é recusado — não entra metade.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;conta:select * from produtos where nome = 'Rosca'=1">
+  <p class="try-task">Cadastre a rosca — nome, categoria <code>padaria</code>, preço 4,00 — deixando o
+  estoque no valor padrão. Depois confira que ela está na tabela.</p>
+<pre class="sql">insert into produtos values
+  ('Rosca', 'padaria', 4.00, 10);</pre>
+<pre class="out">
+ERROR:  invalid input syntax for type integer: "Rosca"
+LINE 2:   ('Rosca', 'padaria', 4.00, 10)
+           ^
+</pre>
+<pre class="solucao">insert into produtos
+  (nome, categoria, preco, estoque)
+values ('Rosca', 'padaria', 4.00,
+        default);
+
+select nome, preco, estoque
+from produtos
+where nome = 'Rosca';</pre>
+</div>
+
+<p>A mensagem da primeira tentativa é <code>ERROR: invalid input syntax for type integer: "Rosca"</code>.
+Parece absurda — “Rosca” não é inteiro nenhum —, mas faz sentido quando você lembra que a tabela tem cinco
+colunas e o comando deu quatro valores: o primeiro valor, <code>'Rosca'</code>, foi para a primeira coluna,
+que é o <code>id</code>, do tipo <code>integer</code>. O banco tentou converter “Rosca” em número e
+desistiu. É o tipo de erro que a lista de colunas evita de graça.</p>
+
+<p>Com a lista explícita, cada valor tem endereço fixo: <code>nome</code> recebe o texto,
+<code>categoria</code> recebe <code>'padaria'</code>, <code>preco</code> recebe <code>4.00</code> e
+<code>estoque</code> recebe <code>default</code> — a palavra que manda o banco usar o valor padrão definido
+na tabela, que no caso é zero. A resposta <code>INSERT 0 1</code> confirma uma linha. A seção 7 destrincha
+essa resposta; antes, vale entender por que a lista é mais que uma formalidade.</p>
+
+<dl class="anatomy">
+<dt>insert into</dt>
+<dd>As duas palavras que começam a escrita. <code>into</code> não é enfeite: é parte da sintaxe.</dd>
+<dt>produtos</dt>
+<dd>A tabela que recebe a linha. Precisa existir e você precisa de permissão de escrita nela.</dd>
+<dt>(nome, categoria, preco, estoque)</dt>
+<dd>A lista de colunas, na ordem em que os valores vão aparecer. É o contrato do comando.</dd>
+<dt>values</dt>
+<dd>A palavra que separa “onde” de “o quê”. Depois dela vêm os valores entre parênteses.</dd>
+<dt>('Rosca', 'padaria', 4.00, default)</dt>
+<dd>Um grupo de valores, um por coluna da lista. Vários grupos separados por vírgula inserem várias
+linhas.</dd>
+<dt>default</dt>
+<dd>Pede o valor padrão da coluna em vez de um valor escrito. Não é o mesmo que <code>null</code>.</dd>
+<dt>;</dt>
+<dd>O fim do comando. Sem ele, o <code>psql</code> continua esperando e nada é enviado.</dd>
+</dl>
+
+<h2>3. O que a lista de colunas evita</h2>
+
+<p>Sem a lista, o comando depende da <em>ordem física</em> das colunas na tabela. Essa ordem existe, mas é
+um detalhe de implementação: alguém pode acrescentar uma coluna no meio, e a sua inserção antiga passa a
+escrever o preço no lugar do estoque — sem erro, se os tipos forem compatíveis. Com a lista, a consulta
+continua correta depois da mudança, porque ela diz o nome do que está escrevendo. É a mesma razão pela qual
+a gente evita <code>select *</code>: contrato explícito envelhece melhor que posição implícita.</p>
+
+<p>Há um segundo ganho, mais imediato: a lista permite omitir colunas. Você cita só o que tem valor e o
+resto fica com o padrão. Isso é o normal em tabela com <code>id serial</code> — ninguém escreve o
+<code>id</code>, o banco gera — e em coluna de data com <code>default now()</code>. O comando fica menor,
+mais legível e menos sujeito a erro de contagem. O único cuidado é que coluna omitida <em>sem</em> padrão
+recebe <code>NULL</code>, e se ela for <code>not null</code> o comando é recusado.</p>
+
+<p>Um erro comum de quem está começando é tentar escrever o <code>id</code> à mão para “controlar a
+numeração”. Não faça: a sequência do <code>serial</code> é o que garante unicidade, e um <code>id</code>
+escrito à mão pode colidir com o próximo que o banco gerar. Quando você precisa saber o número que o banco
+gerou, existe o <code>RETURNING</code> — que tem aula própria neste guia, logo depois de
+<code>UPDATE</code> e <code>DELETE</code>.</p>
+
+<h2>4. O valor padrão</h2>
+
+<p>Cada coluna pode ter um valor padrão, usado quando você não escreve nada. Na tabela da padaria, o
+<code>id</code> tem <code>nextval('produtos_id_seq')</code> — a sequência que gera o próximo número —, o
+<code>estoque</code> tem <code>0</code> e o <code>criado_em</code> dos clientes tem <code>now()</code>, o
+instante da inserção. O padrão não é um valor guardado: é uma receita que o banco executa na hora de
+inserir.</p>
+
+<pre class="term">loja=# \d produtos
+                                     Table "public.produtos"
+  Column   |     Type      | Nullable |           Default
+-----------+---------------+----------+------------------------------
+ id        | integer       | not null | nextval('produtos_id_seq')
+ nome      | text          | not null |
+ categoria | text          | not null |
+ preco     | numeric(8,2)  | not null |
+ estoque   | integer       | not null | 0
+Indexes:
+    "produtos_pkey" PRIMARY KEY, btree (id)
+Check constraints:
+    "produtos_preco_check" CHECK (preco > 0.00)
+</pre>
+
+<p>Essa é a estrutura real da tabela, vista por um <code>\d</code> num servidor. As três colunas com
+<code>Default</code> preenchido são as que você pode omitir; as sem padrão e com <code>not null</code>
+(<code>nome</code>, <code>categoria</code>, <code>preco</code>) são obrigatórias. Repare que
+<code>estoque</code> tem <code>not null</code> <em>e</em> <code>0</code>: não é que ele aceite nulo e vire
+zero depois — é que, se você não escrever nada, o banco escreve zero, e se você escrever
+<code>null</code> explicitamente, ele recusa.</p>
+
+<p>A palavra <code>default</code> dentro do <code>VALUES</code> serve para dizer “use o padrão desta
+coluna” de forma explícita, no meio de valores que você está passando. É útil quando a lista tem muitas
+colunas e você quer deixar claro que a ausência é intencional, e não um esquecimento. O efeito é o mesmo de
+omitir a coluna — a diferença é para quem lê.</p>
+
+<h2>5. Números, textos e o tipo da coluna</h2>
+
+<p>O banco não adivinha: cada coluna tem um tipo, e o valor precisa caber nele. Texto vai entre aspas
+simples; número vai sem aspas, com ponto decimal. Se você escrever <code>'4,50'</code> entre aspas — com
+vírgula, do jeito que a gente fala em português —, o PostgreSQL até tenta converter, mas a vírgula não é
+separador decimal para ele, e o comando morre com <code>invalid input syntax for type numeric:
+"4,50"</code>. Não é implicância: em muitas partes do mundo a vírgula separa milhar, e o banco não tem como
+saber qual convenção você quis usar.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;conta:select * from produtos where preco = 4.50=1">
+  <p class="try-task">Cadastre a broa por quatro reais e cinquenta centavos, no formato que o banco
+  entende.</p>
+<pre class="sql">insert into produtos
+  (nome, categoria, preco)
+values ('Broa', 'padaria', '4,50');</pre>
+<pre class="out">
+ERROR:  invalid input syntax for type numeric: "4,50"
+LINE 3: values ('Broa', 'padaria', '4,50')
+                                   ^
+</pre>
+<pre class="solucao">insert into produtos
+  (nome, categoria, preco)
+values ('Broa', 'padaria', 4.50);</pre>
+</div>
+
+<p>A regra prática: número sem aspas, ponto decimal, sem separador de milhar. Texto sempre entre aspas
+simples — inclusive quando o conteúdo parece número, como um CEP ou um telefone. Data vai entre aspas, no
+formato <code>ano-mês-dia</code>, que é o único que o PostgreSQL aceita sem ambiguidade:
+<code>'2026-11-27'</code>. E se o texto tiver uma aspa simples dentro, ela é duplicada:
+<code>'D''Ávila'</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Como escrever cada tipo no VALUES</caption>
+<thead><tr><th>Tipo da coluna</th><th>Escreva</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td><code>text</code></td><td><code>'Pão francês'</code></td><td>Aspas simples; aspa interna duplicada</td></tr>
+<tr><td><code>integer</code></td><td><code>200</code></td><td>Sem aspas, sem ponto</td></tr>
+<tr><td><code>numeric(8,2)</code></td><td><code>4.50</code></td><td>Ponto decimal; vírgula dá erro</td></tr>
+<tr><td><code>boolean</code></td><td><code>true</code> ou <code>false</code></td><td>Aceita <code>'t'</code> e <code>'f'</code> também</td></tr>
+<tr><td><code>date</code></td><td><code>'2026-11-27'</code></td><td>Sempre ano-mês-dia</td></tr>
+<tr><td><code>timestamptz</code></td><td><code>'2026-11-27 08:30-03'</code></td><td>Com hora e fuso quando importa</td></tr>
+<tr><td>qualquer coluna</td><td><code>default</code></td><td>Usa o padrão da tabela, não nulo</td></tr>
+<tr><td>qualquer coluna</td><td><code>null</code></td><td>Só se a coluna aceitar nulo</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>6. As constraints recusam o que quebra a regra</h2>
+
+<p>Uma tabela não é só uma lista de colunas: ela carrega regras, as <em>constraints</em>. Na
+<code>produtos</code> há três: a chave primária do <code>id</code>, o <code>not null</code> de
+<code>nome</code>, <code>categoria</code> e <code>preco</code>, e um <code>check</code> que exige
+<code>preco &gt; 0</code>. Quando o valor viola uma delas, o banco recusa a linha inteira e diz qual regra
+foi quebrada. Isso é bom: significa que o dado errado não entra, em vez de entrar e ser descoberto três
+meses depois no fechamento do mês.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;conta:select * from produtos where nome = 'Brinde'=1">
+  <p class="try-task">A Ana quer cadastrar um brinde de graça, mas a tabela exige preço maior que zero.
+  Dê ao brinde o menor preço que a regra aceita: cinquenta centavos.</p>
+<pre class="sql">insert into produtos
+  (nome, categoria, preco)
+values ('Brinde', 'padaria', 0);</pre>
+<pre class="out">
+ERROR:  new row for relation "produtos" violates check constraint "produtos_preco_check"
+DETAIL:  Failing row contains (5, Brinde, padaria, 0.00, 0).
+</pre>
+<pre class="solucao">insert into produtos
+  (nome, categoria, preco, estoque)
+values ('Brinde', 'padaria', 0.50, 20);</pre>
+</div>
+
+<p>A mensagem completa é esta, e vale ler com calma:</p>
+
+<p><code>ERROR: new row for relation "produtos" violates check constraint "produtos_preco_check"</code>,
+seguida de <code>DETAIL: Failing row contains (5, Brinde, padaria, 0.00, 0).</code> A primeira linha diz o
+que aconteceu — a linha nova viola a regra <code>produtos_preco_check</code> — e a segunda mostra a linha
+inteira que seria gravada, com o <code>id</code> que o banco chegou a reservar. O <code>DETAIL</code> é o
+presente do PostgreSQL: você vê exatamente o que ele ia gravar, e o valor culpado fica na cara.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os erros de INSERT e o que cada um quer dizer</caption>
+<thead><tr><th>Mensagem</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>invalid input syntax for type integer</code></td><td>Valor de texto numa coluna numérica (ou ordem trocada)</td><td>Listar as colunas e passar número sem aspas</td></tr>
+<tr><td><code>invalid input syntax for type numeric: "4,50"</code></td><td>Vírgula decimal</td><td>Trocar por ponto: <code>4.50</code></td></tr>
+<tr><td><code>more target columns than expressions</code></td><td>A lista de colunas tem mais itens que o <code>VALUES</code></td><td>Igualar as quantidades</td></tr>
+<tr><td><code>more expressions than target columns</code></td><td>O <code>VALUES</code> tem mais valores que a lista</td><td>Igualar as quantidades ou acrescentar a coluna</td></tr>
+<tr><td><code>violates check constraint "produtos_preco_check"</code></td><td>Preço zero ou negativo</td><td>Dar um valor que satisfaça a regra</td></tr>
+<tr><td><code>violates not-null constraint</code></td><td>Coluna obrigatória ficou sem valor</td><td>Passar o valor ou usar <code>default</code></td></tr>
+<tr><td><code>duplicate key value violates unique constraint</code></td><td>Valor repetido numa coluna única, como o e-mail</td><td>Usar outro valor ou conferir se a linha já existe</td></tr>
+<tr><td><code>violates foreign key constraint</code></td><td>O id citado não existe na outra tabela</td><td>Cadastrar a linha referida antes</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Os dois últimos merecem um exemplo, porque a mensagem deles é comprida mas muito informativa. Tentar
+cadastrar a Ana de novo com o mesmo e-mail devolve
+<code>ERROR: duplicate key value violates unique constraint "clientes_email_key"</code> e
+<code>DETAIL: Key (email)=(ana@loja.test) already exists.</code> — ou seja, o banco não está reclamando do
+nome, está apontando exatamente o valor repetido. Já um <code>INSERT</code> em <code>pedidos</code> com
+<code>cliente_id</code> 99, que não existe, falha na chave estrangeira: a tabela só aceita cliente que
+exista, e essa é a garantia de que não vai sobrar pedido órfão no banco.</p>
+
+<h2>7. Lendo a resposta: INSERT 0 1</h2>
+
+<p>Quando dá certo, o <code>psql</code> responde <code>INSERT 0 1</code>. São três pedaços. O primeiro é o
+comando que rodou. O segundo, <code>0</code>, é o OID — um identificador antigo de objeto, que hoje é
+sempre zero e existe por compatibilidade; pode ignorar. O terceiro é o que interessa: a quantidade de linhas
+inseridas. Em um <code>INSERT</code> de uma linha, é 1; de três linhas, é 3; de zero, é 0 — e zero linhas
+inseridas é um resultado perfeitamente normal quando o comando tem um <code>SELECT</code> que não devolveu
+nada (assunto da próxima aula).</p>
+
+<pre class="term">loja=# insert into produtos
+loja-#   (nome, categoria, preco, estoque)
+loja-# values ('Rosca', 'padaria', 4.00, default);
+INSERT 0 1
+loja=# select nome, preco, estoque from produtos
+loja-#  where nome = 'Rosca';
+ nome  | preco | estoque
+-------+-------+---------
+ Rosca |  4.00 |       0
+(1 row)
+</pre>
+
+<p>Repare no prompt <code>loja-#</code>: enquanto o comando não termina em ponto e vírgula, o
+<code>psql</code> continua esperando, e é por isso que dá para escrever um <code>INSERT</code> em várias
+linhas sem problema. O painel do guia mostra o editor, não o prompt, mas a regra é a mesma — e a resposta
+<code>INSERT 0 1</code> aparece igual, porque é o servidor que manda. Essa transcrição é de um servidor
+real, com o mesmo banco da padaria.</p>
+
+<p>Uma conferência que vale virar hábito: depois de inserir, rode um <code>SELECT</code> filtrando pelo
+valor que você acabou de gravar. Não por desconfiança do banco, mas porque o erro mais comum não é o
+<code>INSERT</code> falhar — é ele dar certo com um valor diferente do que você queria. Ver a linha na
+tela, com os valores nas colunas certas, é a prova de que a lista de colunas e a lista de valores estavam
+alinhadas.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O erro fala de “integer” e o valor é um nome de produto</p>
+<p>É a caixa 1: o comando não listou as colunas, e o primeiro valor foi para o <code>id</code>. Liste as
+colunas sempre. Se você já sabe que a tabela tem uma coluna gerada no início, esse erro deixa de existir
+por construção.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O preço entrou arredondado ou o comando morreu na vírgula</p>
+<p>Vírgula decimal é erro de sintaxe para o PostgreSQL; ponto é o separador. Se o valor vem de um formulário
+brasileiro, converta antes de montar o comando — e nunca concatene texto de formulário direto no SQL; use
+parâmetros. Arredondamento, por outro lado, é o <code>numeric(8,2)</code> fazendo o trabalho dele: um valor
+com três casas é arredondado para duas ao ser gravado.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A linha não entra e o erro fala de uma constraint</p>
+<p>Leia o nome da constraint na mensagem e o <code>DETAIL</code> logo abaixo: ele mostra a linha que seria
+gravada, com o valor culpado. Se a regra está errada para o negócio, o conserto é mudar a tabela
+(<code>ALTER TABLE</code>), não contornar a regra no código. Se a regra está certa, o dado é que precisa
+mudar.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana vai cadastrar o sonho de creme, com preço e estoque, mas quer deixar o estoque no padrão da tabela
+— que é zero — para preencher depois da contagem física. Em vez de escrever zero à mão, use a palavra que
+manda o banco aplicar o padrão.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">insert into produtos
+  (nome, categoria, preco, estoque)
+values ('Sonho', 'doces', 5.00,
+        <input data-answer="default">);</div>
+<p class="ex-dica">Dica: é a mesma palavra que aparece na coluna <code>Default</code> do <code>\d</code>,
+em minúsculas e sem aspas.</p>
+</div>
+
+<p>Se você trocar essa palavra por <code>null</code>, o comando é recusado com
+<code>violates not-null constraint</code>: a coluna aceita o padrão, mas não aceita ausência. É uma
+diferença fina e importante — <code>default</code> é “o valor que a tabela escolhe”, <code>null</code> é
+“nenhum valor”. Em tabela bem modelada, a maioria das colunas tem um dos dois, e a mensagem de erro diz
+qual dos dois você tentou usar.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>O <code>INSERT</code> acrescenta linhas e é conferido pelo banco antes de aceitar. A forma completa é
+<code>insert into tabela (colunas) values (valores)</code>, com correspondência posicional e lista de
+colunas sempre explícita — é ela que evita o valor cair no <code>id</code> e que permite omitir colunas com
+padrão. A palavra <code>default</code> usa o padrão da tabela, que não é o mesmo que <code>null</code>.
+Texto vai entre aspas simples, número vai sem aspas e com ponto decimal, data vai em ano-mês-dia. A
+resposta <code>INSERT 0 1</code> diz que uma linha entrou (o zero é o OID, herança histórica). Os erros
+vêm em três famílias: tipo (<code>invalid input syntax</code>), forma (<code>more target columns than
+expressions</code>) e regra (<code>violates check / not-null / unique / foreign key constraint</code>), e o
+<code>DETAIL</code> mostra a linha culpada. Na próxima aula a Ana insere muitas linhas de uma vez:
+<code>values</code> com vários grupos, <code>insert … select</code> e o custo de fazer isso linha a
+linha.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que a resposta <code>INSERT 0 1</code> quer dizer?</p>
+<label><input type="radio" name="q1"> que zero linhas foram inseridas e uma foi ignorada</label>
+<label><input type="radio" name="q1"> que uma linha foi inserida (o zero é o OID, sempre zero hoje)</label>
+<label><input type="radio" name="q1"> que a tabela tem uma coluna com padrão</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que listar as colunas no <code>INSERT</code> é
+recomendado, mesmo sendo opcional?</p>
+<label><input type="radio" name="q2"> porque sem a lista o comando fica mais lento</label>
+<label><input type="radio" name="q2"> porque o banco proíbe inserir sem lista em tabelas com chave primária</label>
+<label><input type="radio" name="q2"> porque sem a lista os valores dependem da ordem física das colunas, que pode mudar</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O comando falhou com <code>violates check constraint
+"produtos_preco_check"</code>. O que fazer?</p>
+<label><input type="radio" name="q3"> passar um preço que satisfaça a regra (maior que zero) ou rever a regra na tabela</label>
+<label><input type="radio" name="q3"> trocar o tipo da coluna para texto</label>
+<label><input type="radio" name="q3"> rodar o comando de novo, porque é erro transitório</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>INSERT INTO tabela (colunas) VALUES (valores)</code> acrescenta linhas, e a lista de colunas é o
+que mantém o comando correto quando a tabela muda. Colunas omitidas recebem o padrão; a palavra
+<code>default</code> pede o padrão explicitamente, e não é a mesma coisa que <code>null</code>. Os valores
+seguem o tipo da coluna: texto entre aspas simples, número sem aspas e com ponto, data em ano-mês-dia.
+<code>INSERT 0 1</code> significa uma linha inserida. Os erros de tipo vêm como
+<code>invalid input syntax for type …</code>; os de forma, como <code>more target columns than
+expressions</code>; os de regra, como <code>violates … constraint</code>, sempre com um
+<code>DETAIL</code> mostrando a linha culpada. Conferir com um <code>SELECT</code> logo depois é o hábito
+que fecha o ciclo. A próxima aula é o <code>INSERT</code> em lote: vários grupos de valores num comando
+só, <code>insert … select</code> e o custo real de inserir linha a linha.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Três tabelas | Guia PostgreSQL</title>
+<meta name="description" content="Juntar pedidos, clientes e itens numa consulta só: a ordem das junções, o papel da tabela do meio, quantas linhas esperar e como perceber o nome trocado.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Três <span class="hl">tabelas</span></h1>
+<p class="intro">A Ana quer responder uma pergunta que parece simples: <em>quem comprou o quê na padaria?</em>
+Só que a resposta não está em tabela nenhuma — está espalhada em três. O nome de quem comprou fica em
+<code>clientes</code>, a data e o status ficam em <code>pedidos</code>, e os produtos ficam em
+<code>itens_pedido</code> junto com <code>produtos</code>. Nesta aula ela junta as três de uma vez, aprende
+por que a ordem das junções importa e ganha o hábito de conferir se o resultado faz sentido antes de
+confiar nele.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que uma pergunta de padaria costuma precisar de três tabelas, não de uma.</li>
+  <li>O papel da tabela do meio (<code>itens_pedido</code>): ela é a ponte entre pedido e produto.</li>
+  <li>Escrever duas junções e depois três, sem se perder nos apelidos.</li>
+  <li>Prever quantas linhas o resultado deve ter — e desconfiar quando o número não fecha.</li>
+  <li>Reconhecer o erro mais caro desta aula: juntar pela coluna errada e receber nomes plausíveis.</li>
+  <li>Apelidar colunas com o mesmo nome para o resultado ficar legível.</li>
+</ul>
+</div>
+
+<h2>1. A cena: quem comprou o quê</h2>
+
+<p>Na padaria da Ana, cada venda vira três anotações em cadernos diferentes. No caderno de clientes, o nome
+de quem comprou. No caderno de pedidos, uma linha por compra, com data, status e total. No caderno de itens,
+uma linha por produto daquela compra, com quantidade e preço do dia. São cadernos separados porque cada um
+guarda um assunto — e é justamente por isso que a pergunta “quem comprou o quê” não se responde olhando um
+caderno só.</p>
+
+<p>Um jeito de imaginar a junção é pensar em três listas pregadas na parede com barbante entre elas. O
+barbante sai do número do pedido no caderno de pedidos e vai até o número do cliente no caderno de clientes:
+é assim que você descobre de quem era a compra. Outro barbante sai do mesmo número de pedido e vai até as
+linhas do caderno de itens: é assim que você descobre o que foi comprado. Quando os dois barbantes estão
+esticados ao mesmo tempo, cada linha do resultado é <em>um item de um pedido de um cliente</em>.</p>
+
+<p>É exatamente o que o <code>JOIN</code> faz. Ele não “cola tabelas”: ele pega cada linha de uma tabela,
+procura as linhas da outra que satisfazem a condição do <code>ON</code> e produz uma linha combinada para
+cada par encontrado. Com duas tabelas isso já dá trabalho. Com três, o que muda não é a dificuldade — é a
+quantidade de pares possíveis, e a chance de você escrever uma condição que “funciona” e devolve bobagem.</p>
+
+<h2>2. Por que três, e não duas</h2>
+
+<p>A tabela <code>pedidos</code> guarda o <code>cliente_id</code>, mas não o nome do cliente: só o número.
+Guardar o nome junto seria repetir “Ana” em cada pedido dela, e no dia em que ela mudasse de nome você teria
+de corrigir uma porção de linhas. O mesmo vale para o produto: <code>itens_pedido</code> guarda
+<code>produto_id</code> e o preço do dia, não o nome do pão. Essa divisão é o que se chama de
+<em>normalização</em>, e o preço dela é este: para ler a história inteira, você precisa juntar.</p>
+
+<p>E aí aparece a tabela do meio. <code>itens_pedido</code> não é uma tabela de “coisas”: é uma tabela de
+<em>encontros</em>. Cada linha dela diz “o pedido 1 levou 10 pães franceses”. Por isso ela tem duas chaves
+estrangeiras — <code>pedido_id</code> e <code>produto_id</code> — e a chave primária é o par das duas: o
+mesmo produto não aparece duas vezes no mesmo pedido. Quem começa a modelar dados descobre rápido que quase
+toda pergunta de negócio passa por uma tabela assim.</p>
+
+<p>Com isso, o desenho da consulta fica claro antes de você escrever uma linha de SQL. Comece pelo
+<code>pedidos</code>, que é o fato central. Junte <code>clientes</code> para saber quem. Junte
+<code>itens_pedido</code> para saber o que. Junte <code>produtos</code> para saber o nome do que. Quatro
+tabelas, três junções — e a última é a que a maioria esquece, porque o <code>produto_id</code> parece
+suficiente até você precisar ler o resultado em voz alta para a Ana.</p>
+
+<h2>3. O esqueleto de uma junção</h2>
+
+<p>Toda junção tem três pedaços: a tabela que entra (<code>join clientes c</code>), o apelido
+(<code>c</code>) e a condição (<code>on c.id = p.cliente_id</code>). O apelido não é enfeite: com três
+tabelas, escrever <code>clientes.nome</code> e <code>produtos.nome</code> toda vez cansa, e as duas colunas
+se chamam <code>nome</code>. O apelido encurta e, principalmente, desempata.</p>
+
+<p>A condição do <code>ON</code> é a parte que decide o resultado. Ela sempre compara uma chave de um lado
+com a chave estrangeira do outro. Quando você acerta, cada linha do resultado corresponde a um par real.
+Quando você erra por uma coluna, o banco não reclama: ele encontra pares que <em>existem</em>, só que não são
+os que você queria. É o erro mais caro desta aula justamente porque ele não parece um erro.</p>
+
+<dl class="anatomy">
+<dt>from pedidos p</dt>
+<dd>A tabela de partida, com apelido <code>p</code>. É dela que saem as linhas que serão combinadas.</dd>
+<dt>join clientes c</dt>
+<dd>A tabela que entra na combinação, com apelido <code>c</code>.</dd>
+<dt>on c.id = p.cliente_id</dt>
+<dd>A condição: a chave primária de um lado, a chave estrangeira do outro. Sem <code>ON</code>, o banco
+combina tudo com tudo.</dd>
+<dt>join itens_pedido i on i.pedido_id = p.id</dt>
+<dd>A segunda junção, encadeada na primeira. Ela pode usar tanto a tabela de partida quanto a que acabou de
+entrar.</dd>
+<dt>where p.id = 3</dt>
+<dd>O filtro, aplicado depois de as linhas combinadas existirem.</dd>
+<dt>order by</dt>
+<dd>A ordem do resultado. Sem ele, a ordem das linhas não é garantida.</dd>
+</dl>
+
+<h2>4. Passo 1 — o pedido e o cliente</h2>
+
+<p>Primeiro só duas tabelas, para aquecer. A pergunta é pequena: <em>quem fez o pedido 4?</em> A consulta
+abaixo já tem o <code>join</code>, o apelido e o filtro — e uma condição errada, daquelas que passam sem
+avisar. Rode e veja o que acontece.</p>
+
+<div class="trypg" data-goal="texto:Caio;;texto:(1 row)">
+  <p class="try-task">Rode do jeito que está: a resposta vem vazia. Depois conserte a condição do
+  <code>ON</code> para juntar o pedido ao cliente certo e rode de novo — o nome do cliente do pedido 4 tem
+  de aparecer.</p>
+<pre class="sql">select c.nome as cliente
+from pedidos p
+join clientes c
+  on c.id = p.id
+where p.id = 4;</pre>
+<pre class="out">
+cliente
+-------
+(0 rows)
+</pre>
+  <pre class="solucao">select c.nome as cliente
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+where p.id = 4;</pre>
+</div>
+
+<p>O resultado vazio é a pista. O <code>ON</code> dizia “junte o pedido ao cliente cujo <em>id</em> é igual ao
+<em>id do pedido</em>”. Isso funciona por coincidência para os pedidos 1, 2 e 3, porque os números batem: o
+pedido 1 é da cliente 1, o 2 da 2, o 3 da 3. No pedido 4 não existe cliente com id 4, então não há par — e a
+linha desaparece. Não é erro de sintaxe; é uma junção que não encontra ninguém.</p>
+
+<pre class="term">loja=# select p.id, c.nome as cliente
+loja-# from pedidos p
+loja-# join clientes c on c.id = p.id
+loja-# order by p.id;
+ id | cliente
+----+---------
+  1 | Ana
+  2 | Bia
+  3 | Caio
+(3 rows)
+
+loja=# select p.id, c.nome as cliente
+loja-# from pedidos p
+loja-# join clientes c on c.id = p.cliente_id
+loja-# order by p.id;
+ id | cliente
+----+---------
+  1 | Ana
+  2 | Ana
+  3 | Bia
+  4 | Caio
+(4 rows)</pre>
+
+<p>A comparação é o retrato do problema. Na primeira consulta, três linhas e um cliente por pedido — parece
+até razoável. Na segunda, quatro linhas e a Ana aparecendo duas vezes, porque ela fez dois pedidos. A
+diferença entre as duas não é de estilo: é de significado. E repare que a primeira nem avisa que perdeu o
+pedido 4.</p>
+<p>Com a condição certa (<code>c.id = p.cliente_id</code>), o banco lê o número guardado na coluna
+<code>cliente_id</code> do pedido e busca o cliente correspondente. O pedido 4 aponta para o cliente 3, que é
+o Caio. Uma linha, um nome, e a resposta que a Ana queria.</p>
+
+<p>Vale rodar a versão errada sem o filtro para sentir o estrago: ela devolve três linhas em vez de quatro,
+com os nomes deslocados — Ana para o pedido 1, Bia para o 2, Caio para o 3. Nada vazio, nada esquisito, só
+errado. Quem confia no resultado sem conferir contra a realidade da padaria toma essa rasteira todo dia.</p>
+
+<h2>5. Passo 2 — o item e o produto</h2>
+
+<p>Agora a segunda ponta: o que o pedido levou. <code>itens_pedido</code> guarda <code>produto_id</code>, e
+<code>produtos</code> guarda o nome. São mais duas tabelas na conversa, e a consulta começa a ficar comprida
+— mas cada linha continua tendo um papel claro.</p>
+
+<div class="trypg" data-goal="texto:Pão francês;;texto:(3 rows);;texto:Bolo de fubá">
+  <p class="try-task">Rode e leia o erro: a consulta pede <code>pr.nome</code>, mas a tabela
+  <code>produtos</code> não entrou na junção. Acrescente o <code>join produtos pr on pr.id =
+  i.produto_id</code> e rode de novo: o pedido 1 tem de mostrar três produtos.</p>
+<pre class="sql">select pr.nome as produto,
+       i.quantidade
+from pedidos p
+join itens_pedido i
+  on i.pedido_id = p.id
+where p.id = 1
+order by pr.nome;</pre>
+<pre class="out">
+ERROR:  missing FROM-clause entry for table "pr"
+LINE 1: select pr.nome as produto,
+               ^
+</pre>
+  <pre class="solucao">select pr.nome as produto,
+       i.quantidade
+from pedidos p
+join itens_pedido i
+  on i.pedido_id = p.id
+join produtos pr
+  on pr.id = i.produto_id
+where p.id = 1
+order by pr.nome;</pre>
+</div>
+
+<p>O erro é curto e específico: <code>missing FROM-clause entry for table "pr"</code>. Traduzindo: “você
+mencionou <code>pr</code>, mas essa tabela não está na lista de tabelas da consulta”. É a mensagem mais comum
+de quem está começando com três tabelas — e a causa quase sempre é a mesma: o <code>join</code> que faltou
+escrever.</p>
+
+<p>Com a terceira junção no lugar, o resultado tem três linhas: bolo de fubá, pão francês e suco de laranja.
+Repare que o preço não aparece: quem guarda o preço do dia é <code>itens_pedido</code>
+(<code>preco_unitario</code>), e quem guarda o preço de tabela é <code>produtos</code>. Numa consulta de
+verdade você escolhe um dos dois de propósito — o do dia é o que vale para faturar.</p>
+
+<h2>6. Passo 3 — as três de uma vez</h2>
+
+<p>Agora a pergunta original, com cliente e produto na mesma linha. A consulta encadeia quatro tabelas e três
+junções; a leitura é da esquerda para a direita, como uma frase. Comece por <code>pedidos</code> e vá
+pendurando: cliente, itens, produto. Cada <code>on</code> novo pode usar qualquer tabela que já esteja na
+consulta.</p>
+
+<div class="trypg" data-goal="texto:Bia;;texto:(1 row)">
+  <p class="try-task">A consulta do pedido 3 traz o cliente errado, porque o <code>ON</code> do cliente
+  compara <code>c.id</code> com <code>p.id</code>. Conserte para <code>p.cliente_id</code> e rode: quem
+  pediu o bolo do pedido 3 é a Bia.</p>
+<pre class="sql">select c.nome as cliente,
+       pr.nome as produto,
+       i.quantidade
+from pedidos p
+join clientes c
+  on c.id = p.id
+join itens_pedido i
+  on i.pedido_id = p.id
+join produtos pr
+  on pr.id = i.produto_id
+where p.id = 3
+order by pr.nome;</pre>
+<pre class="out">
+cliente | produto      | quantidade
+--------+--------------+-----------
+Caio    | Bolo de fubá |          2
+(1 row)
+</pre>
+  <pre class="solucao">select c.nome as cliente,
+       pr.nome as produto,
+       i.quantidade
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+join itens_pedido i
+  on i.pedido_id = p.id
+join produtos pr
+  on pr.id = i.produto_id
+where p.id = 3
+order by pr.nome;</pre>
+</div>
+
+<p>Sem o filtro, essa mesma consulta devolve todas as linhas de item do banco — seis. Seis, não quatro. Esse
+número é a chave da aula: o pedido 1 tem três itens, o 2 tem um, o 3 tem um e o 4 tem um. Quando você junta
+pedido com item, cada pedido aparece <em>uma vez por item</em>. O pedido 1 aparece três vezes, e nas três
+vezes repete o mesmo cliente e o mesmo status.</p>
+
+<p>Essa repetição é o comportamento correto da junção, e é também a origem do problema da próxima aula: se
+você somar o total do pedido depois de juntar com os itens, vai somar o mesmo total três vezes. Guarde a
+frase — <em>juntar com o filho repete o pai</em> — porque ela explica metade dos números errados que
+aparecem em relatório de padaria.</p>
+
+<p>Há um jeito de ver esse número na prática: tirar o <code>ON</code> e deixar o banco combinar tudo com
+tudo. Ele faz exatamente o que você mandou — e devolve vinte e quatro linhas.</p>
+
+<pre class="term">loja=# select count(*) as combinacoes
+loja-# from pedidos p
+loja-# join itens_pedido i on true;
+ combinacoes
+-------------
+          24
+(1 row)</pre>
+
+<p>Vinte e quatro é quatro vezes seis: cada um dos quatro pedidos combinado com cada uma das seis linhas de
+item, inclusive as que não têm nada a ver com ele. O <code>ON</code> existe para eliminar essas combinações
+sem sentido. Sem ele, o banco não erra — ele obedece.</p>
+<p>Uma dica de leitura que economiza tempo: dê apelido às colunas com <code>as</code> quando os nomes se
+repetem. Sem apelido, o resultado traz duas colunas chamadas <code>nome</code>, e o cabeçalho fica ambíguo na
+tela. Com <code>as cliente</code> e <code>as produto</code>, qualquer pessoa lê a tabela em voz alta sem
+perguntar qual nome é qual.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O resultado tem linhas demais</p>
+<p>A consulta de “pedidos com itens” devolveu doze linhas em vez de quatro, e a Ana achou que havia pedidos
+duplicados. Não havia: quatro pedidos e doze itens produzem doze linhas de item. Quem quer uma linha por
+pedido precisa agrupar (assunto de outra aula) ou usar <code>distinct</code>. Antes de acusar o banco de
+duplicar, conte as linhas da tabela filha.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O nome existe, mas não é o daquele pedido</p>
+<p>Uma consulta com três junções devolvia nomes de cliente que não batiam com a nota fiscal. O
+<code>ON</code> do cliente estava comparando <code>c.id = p.id</code> — funcionava para os três primeiros
+pedidos e falhava do quarto em diante. O conserto foi uma coluna, mas a lição foi maior: junção que “às
+vezes funciona” está errada nas duas vezes.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A tabela do meio sem nome óbvio</p>
+<p>Um colega novo procurou uma tabela <code>vendas</code> e não achou. As vendas estavam em
+<code>itens_pedido</code>, que guarda quantidade e preço de cada produto em cada pedido. Quando a tabela do
+meio tem nome de “detalhe”, “item” ou “movimento”, ela é a ponte entre duas pontas — e é por ali que quase
+toda pergunta começa.</p>
+</div>
+
+<h2>8. As tabelas de referência</h2>
+
+<p>Duas listas para consultar com pressa. A primeira diz o que cada junção acrescenta ao resultado; a
+segunda junta os erros desta aula com o que fazer em cada caso.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada junção acrescenta</caption>
+<thead><tr><th>Junção</th><th>O que entra</th><th>Quantas linhas no nosso banco</th></tr></thead>
+<tbody>
+<tr><td>só <code>pedidos</code></td><td>a compra: data, status, total</td><td>4</td></tr>
+<tr><td><code>+ clientes</code></td><td>o nome de quem comprou</td><td>4</td></tr>
+<tr><td><code>+ itens_pedido</code></td><td>um produto por linha do pedido</td><td>6</td></tr>
+<tr><td><code>+ produtos</code></td><td>o nome do produto</td><td>6</td></tr>
+<tr><td>sem <code>ON</code></td><td>todas as combinações possíveis</td><td>4 × 6 = 24</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros desta aula e o conserto</caption>
+<thead><tr><th>O que aparece</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>missing FROM-clause entry for table "pr"</code></td><td>a tabela foi citada, mas o
+<code>join</code> não foi escrito</td><td>acrescentar <code>join produtos pr on pr.id = i.produto_id</code></td></tr>
+<tr><td>resultado vazio onde deveria haver linha</td><td><code>ON</code> comparando colunas que não são par
+(chave × chave estrangeira)</td><td>trocar para <code>c.id = p.cliente_id</code></td></tr>
+<tr><td>nome plausível, mas trocado</td><td>mesma causa, com números que coincidem nos primeiros
+registros</td><td>conferir a condição e testar um pedido alto (o 4)</td></tr>
+<tr><td>duas colunas <code>nome</code> no cabeçalho</td><td>colunas homônimas de tabelas
+diferentes</td><td><code>as cliente</code>, <code>as produto</code></td></tr>
+<tr><td>linhas repetidas do mesmo pedido</td><td>o pedido se repete por item — é o esperado</td><td>agrupar ou
+usar <code>distinct</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>Antes de escrever, traduza a pergunta em pedaços. “Quais produtos o pedido 2 levou” é a lista de colunas:
+<code>pr.nome</code> e <code>i.quantidade</code>. “O pedido 2” é o filtro <code>p.id = 2</code>. “Levou” é a
+junção com <code>itens_pedido</code> mais a junção com <code>produtos</code>. Não há agrupamento, não há
+soma: é uma lista.</p>
+
+<p>O exercício abaixo tem uma junção só escrita pela metade. Complete a condição do <code>ON</code> pensando
+em qual coluna de <code>itens_pedido</code> aponta para qual coluna de <code>pedidos</code> — e depois rode,
+porque a resposta certa é uma lista de nomes, não um número.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a junção</p>
+<div class="ex-code">select pr.nome as produto, i.quantidade
+from pedidos p
+join itens_pedido i on i.<input data-answer="pedido_id"> = p.id
+join produtos pr on pr.id = i.produto_id
+where p.id = 2;</div>
+<p class="ex-dica">Dica: a coluna de <code>itens_pedido</code> que aponta para o pedido tem o nome da tabela
+no singular mais <code>_id</code> — igual ao que você viu no <code>\d itens_pedido</code>.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Nesta aula a Ana juntou quatro tabelas em três junções. Viu que a condição do <code>ON</code> é o que
+decide o resultado, que errar uma coluna produz saída plausível em vez de erro e que a tabela do meio
+(<code>itens_pedido</code>) é a ponte entre pedido e produto. Viu também que o número de linhas do resultado
+é previsível: quatro pedidos mais seis itens dão seis linhas, não quatro.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Por que a consulta “quem comprou o quê” precisa de três
+tabelas?</p>
+<label><input type="radio" name="q1"> porque o PostgreSQL só aceita três tabelas por consulta</label>
+<label><input type="radio" name="q1"> porque o nome do cliente, a compra e o produto ficam em tabelas
+diferentes, ligadas por chaves</label>
+<label><input type="radio" name="q1"> porque cada tabela guarda uma cópia dos mesmos dados</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Você juntou <code>pedidos</code> com
+<code>itens_pedido</code> e o pedido 1 aparece três vezes. O que houve?</p>
+<label><input type="radio" name="q2"> o banco duplicou o pedido por engano</label>
+<label><input type="radio" name="q2"> falta um <code>distinct</code> obrigatório em toda junção</label>
+<label><input type="radio" name="q2"> é o esperado: o pedido se repete uma vez por item</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que faz o <code>ON</code> de uma junção?</p>
+<label><input type="radio" name="q3"> diz qual par de linhas conta como combinação válida</label>
+<label><input type="radio" name="q3"> escolhe quais colunas aparecem no resultado</label>
+<label><input type="radio" name="q3"> ordena as linhas do resultado</label>
+</div>
+
+<p>Na próxima aula a Ana leva essa consulta para o lado do dinheiro — e descobre que somar depois de juntar
+dá um número que não fecha com a gaveta.</p>
+
+<h2>Resumo</h2>
+
+<p>Juntar três tabelas é encadear junções: <code>from pedidos p join clientes c on c.id = p.cliente_id join
+itens_pedido i on i.pedido_id = p.id join produtos pr on pr.id = i.produto_id</code>. Cada <code>ON</code>
+compara uma chave primária com uma chave estrangeira, e o apelido de cada tabela é o que mantém a consulta
+legível quando as colunas têm o mesmo nome.</p>
+
+<p>A tabela do meio — <code>itens_pedido</code> — é a ponte: ela não guarda “coisas”, guarda encontros entre
+um pedido e um produto, com quantidade e preço do dia. Por isso o resultado de uma junção com ela tem uma
+linha por item, e o pedido se repete. Prever esse número (quatro pedidos, seis itens, seis linhas) é o teste
+mais rápido de que a consulta está certa.</p>
+
+<p>E o erro que não parece erro: comparar as colunas erradas no <code>ON</code>. Ele devolve menos linhas, ou
+linhas com nomes trocados, sem nenhuma mensagem. Por isso o roteiro é sempre o mesmo: escreva a junção,
+confira a condição contra o <code>\d</code> da tabela, rode com um filtro de um registro conhecido e leia o
+resultado em voz alta. Se o nome não fizer sentido na vida real da padaria, a consulta está errada — não o
+banco.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

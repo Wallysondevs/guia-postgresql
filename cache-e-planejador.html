@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cache e planejador | Guia PostgreSQL</title>
+<meta name="description" content="A memória que o PostgreSQL usa para guardar páginas, como o planejador escolhe o caminho e por que o plano de um prepared statement pode mudar no meio do caminho.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Cache e <span class="hl">planejador</span></h1>
+<p class="intro">Toda manhã, quando a Ana abre o site da padaria, a primeira tela demora uns três segundos.
+Depois disso, tudo responde na hora, o dia inteiro. No dia seguinte, a mesma coisa. Ela já concluiu que
+&quot;o banco pega o jeito com o uso&quot; — e está quase certa: existe uma memória que guarda o que já foi
+lido, e existe um programa que decide, a cada consulta, por onde começar a procurar. Nesta aula você
+conhece os dois, e descobre o ponto onde eles se cruzam: o plano escolhido uma vez e reaproveitado
+depois.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é o <code>shared_buffers</code> e por que ele não é &quot;mais memória, mais rápido&quot;.</li>
+  <li>Como o plano conta páginas lidas do cache (<code>hit</code>) e do disco (<code>read</code>).</li>
+  <li>O que o planejador decide e por que ele escolhe pelo custo, não pela beleza.</li>
+  <li>Como forçar um caminho com <code>enable_seqscan</code> — e por que isso costuma piorar.</li>
+  <li><code>prepare</code>, <code>execute</code>, <code>deallocate</code> e o plano guardado.</li>
+  <li>Plano genérico contra plano customizado, e por que o plano muda de repente.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o site esquenta</h2>
+
+<p>Não é só o site: é qualquer sistema. Depois de reiniciar o servidor, as primeiras consultas são
+lentas; cinco minutos depois, tudo acelera. A Ana repara nisso toda manhã e não gosta nada — parece que
+o sistema tem preguiça de acordar.</p>
+
+<p>A explicação é simples e não tem nada de mágica. O PostgreSQL não lê linhas: ele lê <strong>páginas</strong>,
+blocos de 8 kB que agrupam muitas linhas. Essas páginas vêm do disco para uma área de memória do próprio
+banco, o <code>shared_buffers</code>, e ficam lá. Na segunda vez que alguém pede a mesma página, o banco
+a entrega da memória — milhares de vezes mais rápido que ir ao disco. É o mesmo princípio do cache do
+navegador, mas no nível do bloco.</p>
+
+<p>O outro personagem entra na história porque o plano de execução precisa saber o que está guardado. Se
+90% das páginas de uma tabela já estão na memória, ler a tabela inteira fica barato; se estão no disco,
+fica caro. O planejador usa essa informação para escolher entre varrer tudo ou ir pelo índice. Cache e
+plano são o mesmo assunto visto de dois ângulos: <em>o que está na mão</em> e <em>por onde ir</em>.</p>
+
+<h2>2. shared_buffers, a mesa de trabalho</h2>
+
+<p>Imagine a bancada da padaria. A massa fica na masseira (o disco, grande e lenta) e a porção do dia
+fica na mesa, ao alcance da mão. A mesa não precisa ser do tamanho da masseira: precisa ser grande o
+bastante para o que se usa o tempo todo. O <code>shared_buffers</code> é essa mesa, e é compartilhado por
+todas as sessões — daí o nome.</p>
+
+<dl class="anatomy">
+<dt>shared_buffers</dt>
+<dd>Quantidade de memória que o banco reserva para guardar páginas lidas. Vem de fábrica em 128 MB; o
+valor é medido em blocos de 8 kB.</dd>
+<dt>página (bloco de 8 kB)</dt>
+<dd>A unidade de leitura do PostgreSQL. Uma tabela de 20 mil linhas ocupa umas 200 páginas; o banco
+nunca lê uma linha sozinha, lê a página inteira.</dd>
+<dt>hit</dt>
+<dd>A página foi encontrada na memória. Barato. Aparece no plano como <code>shared hit</code>.</dd>
+<dt>read</dt>
+<dd>A página não estava na memória e veio do disco. Caro. Aparece como <code>shared read</code>.</dd>
+<dt>cache do sistema operacional</dt>
+<dd>Uma segunda camada, fora do banco. O arquivo do banco também fica em memória no Linux; por isso o
+<code>read</code> do plano nem sempre é leitura física do disco.</dd>
+<dt>work_mem</dt>
+<dd>Memória por operação (ordenação, junção), não cache. É outra coisa: serve para não usar disco no
+meio de um <code>order by</code>.</dd>
+</dl>
+
+<p>Você vê os valores com <code>show</code>. Os números abaixo são do motor deste guia, que é o
+PostgreSQL de verdade rodando no navegador — e ele vem com os padrões de fábrica:</p>
+
+<pre class="term">loja=# show shared_buffers;
+ shared_buffers
+----------------
+ 128MB
+(1 row)
+
+loja=# show work_mem;
+ work_mem
+----------
+ 4MB
+(1 row)</pre>
+
+<p>A conta que interessa: <code>128MB</code> divididos em páginas de 8 kB dão 16.384 páginas. Se a tabela
+de pedidos ocupa 3.000 páginas e alguém a varre inteira, ela cabe na mesa com folga. Se a tabela de log
+ocupa 400 mil páginas, cabem 4% e o resto vira <code>read</code> a cada consulta. Aumentar o
+<code>shared_buffers</code> ajuda até certo ponto: passando de um quarto da memória da máquina, você
+começa a competir com o cache do sistema operacional, que já estava fazendo esse trabalho. Não é knob de
+&quot;quanto mais melhor&quot;.</p>
+
+<h2>3. Lendo o plano em páginas</h2>
+
+<p>O <code>explain analyze</code> conta páginas para você, e essa é a forma mais direta de ver o cache
+agindo. A caixa abaixo monta uma tabela de 20 mil linhas e faz duas coisas: primeiro busca por uma coluna
+sem índice (varredura completa, centenas de páginas); depois busca pela chave primária (uma página, no
+máximo duas).</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:Index Scan using leituras_pkey;;texto:Buffers: shared hit=">
+  <p class="try-task">A consulta busca por <code>valor</code>, que não tem índice, e o plano varre a tabela
+  inteira. Troque o filtro por <code>where id = 7</code> e veja o plano virar
+  <code>Index Scan using leituras_pkey</code>, com pouquíssimas páginas em <code>Buffers</code>.</p>
+<pre class="sql">create table leituras (
+  id serial primary key,
+  sensor int not null,
+  valor int not null
+);
+
+insert into leituras (sensor, valor)
+select n % 500, n
+from generate_series(1, 20000) n;
+
+analyze leituras;
+
+explain (analyze, buffers on,
+         timing off, summary off)
+select * from leituras
+where valor = 7;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 20000
+ANALYZE
+QUERY PLAN
+------------------------------------------------------------------------------------
+Seq Scan on leituras  (cost=0.00..359.00 rows=1 width=12) (actual rows=1.00 loops=1)
+  Filter: (valor = 7)
+  Rows Removed by Filter: 19999
+  Buffers: shared hit=217 dirtied=1 written=1
+Planning:
+  Buffers: shared hit=21
+(6 rows)
+</pre>
+<pre class="solucao">create table leituras (
+  id serial primary key,
+  sensor int not null,
+  valor int not null
+);
+
+insert into leituras (sensor, valor)
+select n % 500, n
+from generate_series(1, 20000) n;
+
+analyze leituras;
+
+explain (analyze, buffers on,
+         timing off, summary off)
+select * from leituras
+where id = 7;</pre>
+</div>
+
+<p>A linha <code>Buffers: shared hit=4</code> é o resumo da festa: quatro páginas, todas encontradas na
+memória, para devolver uma linha. A varredura anterior precisou de mais de duzentas. Guarde a proporção
+— não o número exato, que muda com o tamanho da tabela. E note: nenhuma das duas consultas está
+&quot;errada&quot;; a diferença é onde o dado estava e por qual caminho o banco foi buscá-lo.</p>
+
+<p>Quando o plano mostra <code>read</code> em vez de <code>hit</code>, a página veio de fora da memória
+do banco. Isso não é erro: é a primeira leitura de uma página, e é normal depois de reiniciar. O que
+merece atenção é uma consulta de rotina com <code>read</code> alto toda vez — aí ou a tabela é grande
+demais para o cache, ou a consulta insiste em varrer o que ninguém mais usa.</p>
+
+<h2>4. O planejador: quem decide o caminho</h2>
+
+<p>Toda consulta chega ao banco como um pedido em linguagem humana e sai como um <strong>plano</strong>:
+uma árvore de operações com ordem definida. Entre o pedido e a execução existe um programa, o
+planejador, que faz três perguntas e escolhe: <em>leio a tabela inteira ou vou pelo índice?</em>,
+<em>junto as tabelas uma linha por vez ou monto as duas listas e comparo?</em>, <em>ordeno com
+<code>sort</code> ou aproveito um índice que já está em ordem?</em></p>
+
+<p>Nenhuma dessas escolhas é sobre elegância. O planejador estima o custo de cada alternativa — páginas
+a ler, linhas a processar, memória a usar — e pega a mais barata. É por isso que ele às vezes escolhe uma
+varredura completa que parece absurda para um humano: com as estatísticas que ele tem, aquilo é mais
+barato. E é por isso que a resposta dele muda quando a tabela cresce, quando as estatísticas envelhecem
+ou quando as páginas quentes entram no cache.</p>
+
+<p>A aula <a href="custo-e-estatisticas.html">custo e estatísticas</a> entra no cálculo em detalhe. Aqui
+interessa a consequência prática: <strong>o plano é uma decisão, não uma propriedade da consulta</strong>.
+A mesma frase SQL pode virar dois planos diferentes em dias diferentes, sem ninguém editar nada. Quem
+acha que &quot;a consulta mudou&quot; costuma estar olhando para o lugar errado.</p>
+
+<h2>5. Forçar a mão: enable_seqscan</h2>
+
+<p>Existe um jeito de discordar do planejador: desligar uma alternativa. O parâmetro
+<code>enable_seqscan</code> não proíbe a varredura completa (o PostgreSQL mantém a opção como último
+recurso), mas dá a ela um custo tão alto que qualquer outra vira preferível. A caixa mostra o efeito, e
+mostra também o preço.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:Bitmap Heap Scan;;texto:631.19">
+  <p class="try-task">A consulta pega 19.600 das 20.000 linhas — quase tudo. O plano escolhe varrer a
+  tabela, custo 408.00. Coloque <code>set enable_seqscan = off;</code> antes do <code>explain</code> e
+  veja o plano mudar para <code>Bitmap Heap Scan</code>. Compare os dois custos.</p>
+<pre class="sql">create table leituras (
+  id serial primary key,
+  sensor int not null,
+  valor int not null
+);
+
+insert into leituras (sensor, valor)
+select n % 500, n
+from generate_series(1, 20000) n;
+
+analyze leituras;
+
+create index leituras_sensor_idx
+on leituras (sensor);
+
+explain
+select count(*) from leituras
+where sensor &lt; 490;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 20000
+ANALYZE
+CREATE INDEX
+QUERY PLAN
+------------------------------------------------------------------
+Aggregate  (cost=408.00..408.01 rows=1 width=8)
+  -&gt;  Seq Scan on leituras  (cost=0.00..359.00 rows=19600 width=0)
+        Filter: (sensor &lt; 490)
+(3 rows)
+</pre>
+<pre class="solucao">create table leituras (
+  id serial primary key,
+  sensor int not null,
+  valor int not null
+);
+
+insert into leituras (sensor, valor)
+select n % 500, n
+from generate_series(1, 20000) n;
+
+analyze leituras;
+
+create index leituras_sensor_idx
+on leituras (sensor);
+
+set enable_seqscan = off;
+
+explain
+select count(*) from leituras
+where sensor &lt; 490;</pre>
+</div>
+
+<p>O plano forçado custa <strong>631.19</strong>; o plano que o banco tinha escolhido sozinho custava
+<strong>408.00</strong>. Ou seja: obrigar o uso do índice piorou a estimativa em mais de 50%. Não porque o
+índice seja ruim, mas porque ler 98% das linhas por índice significa visitar o índice e depois voltar à
+tabela quase linha por linha — trabalho que a varredura sequencial faz de uma vez, em ordem, sem voltar.</p>
+
+<p>É por isso que <code>enable_*</code> é ferramenta de diagnóstico, não de produção. Serve para provar
+uma hipótese: &quot;se eu forçar o índice, o custo cai?&quot;. Se cair muito, o problema está nas
+estatísticas ou no custo configurado, não na decisão. Se subir, o planejador estava certo e o problema é
+outro. A aula <a href="quando-o-indice-nao-usa.html">quando o índice não é usado</a> continua essa
+conversa.</p>
+
+<h2>6. Prepared statements: a consulta guardada</h2>
+
+<p>Existe um jeito de mandar a consulta uma vez e executá-la muitas vezes com valores diferentes.
+Chama-se <em>prepared statement</em>, e a sintaxe tem três comandos: <code>prepare</code> dá nome e
+guarda, <code>execute</code> roda com os valores, <code>deallocate</code> joga fora.</p>
+
+<pre class="term">loja=# prepare busca (int) as
+loja-#   select id, valor from leituras
+loja-#   where sensor = $1;
+PREPARE
+loja=# execute busca(7);
+  id  | valor
+------+-------
+  507 |   507
+ 1007 |  1007
+(2 rows)
+loja=# deallocate busca;
+DEALLOCATE</pre>
+
+<p>O <code>$1</code> é o buraco onde o valor entra. A vantagem prática não é digitar menos: é que a
+consulta viaja até o servidor uma vez só, já analisada e com o plano pronto. Em aplicação que roda a
+mesma consulta mil vezes por minuto, isso economiza trabalho de análise a cada chamada.</p>
+
+<p>E aí aparece o problema que dá nome a esta aula. Se o plano foi calculado antes de saber o valor, ele
+foi calculado para <em>um</em> valor — ou para nenhum. O PostgreSQL resolve isso do jeito esperto: nas
+primeiras execuções ele planeja com o valor de verdade (plano <strong>customizado</strong>); depois de
+cinco, ele compara e decide se compensa fixar um plano genérico, sem valor. É o parâmetro
+<code>plan_cache_mode</code>, que vem em <code>auto</code>.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:(sensor = $1)">
+  <p class="try-task">Este <code>prepare</code> roda com o valor 7 e o plano aparece com o valor
+  substituído: <code>sensor = 7</code>. Coloque <code>set plan_cache_mode =
+  force_generic_plan;</code> antes do <code>prepare</code> e o plano passa a mostrar
+  <code>sensor = $1</code> — o plano que vale para qualquer valor.</p>
+<pre class="sql">create table leituras (
+  id serial primary key,
+  sensor int not null,
+  valor int not null
+);
+
+insert into leituras (sensor, valor)
+select n % 500, n
+from generate_series(1, 20000) n;
+
+analyze leituras;
+
+prepare conta (int) as
+select count(*) as achados
+from leituras
+where sensor = $1;
+
+execute conta(7);
+
+explain execute conta(7);</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 20000
+ANALYZE
+PREPARE
+achados
+-------
+     40
+(1 row)
+QUERY PLAN
+---------------------------------------------------------------
+Aggregate  (cost=359.10..359.11 rows=1 width=8)
+  -&gt;  Seq Scan on leituras  (cost=0.00..359.00 rows=40 width=0)
+        Filter: (sensor = 7)
+(3 rows)
+</pre>
+<pre class="solucao">create table leituras (
+  id serial primary key,
+  sensor int not null,
+  valor int not null
+);
+
+insert into leituras (sensor, valor)
+select n % 500, n
+from generate_series(1, 20000) n;
+
+analyze leituras;
+
+set plan_cache_mode = force_generic_plan;
+
+prepare conta (int) as
+select count(*) as achados
+from leituras
+where sensor = $1;
+
+execute conta(7);
+
+explain execute conta(7);</pre>
+</div>
+
+<p>Repare que a consulta é a mesma nos dois casos e a resposta também: 40 linhas. O que muda é o que o
+plano sabe. Com o valor, ele pode usar estatística específica daquele valor; sem o valor, usa a média da
+coluna. Se os valores da coluna forem parecidos, tanto faz. Se forem muito desiguais — um sensor que
+aparece 40 vezes e outro que aparece 19 mil —, o plano genérico pode ser bom para um e péssimo para
+outro.</p>
+
+<h2>7. Por que o plano muda</h2>
+
+<p>Depois de cinco execuções, o banco decide sozinho. Numa sessão real, dá para ver a troca acontecendo
+na contabilidade do próprio servidor:</p>
+
+<pre class="term">loja=# execute b(1); execute b(2); execute b(3);
+loja=# execute b(4); execute b(5); execute b(6);
+loja=# select name, generic_plans, custom_plans
+loja-# from pg_prepared_statements;
+ name | generic_plans | custom_plans
+------+---------------+--------------
+ b    |             1 |            5
+(1 row)</pre>
+
+<p>Cinco planos customizados, um genérico. Da sexta execução em diante, o mesmo plano é reaproveitado. E
+aqui está a armadilha clássica: a consulta foi escrita pensando no cliente grande (&quot;o sensor que tem
+19 mil leituras&quot;), rodou seis vezes com o cliente pequeno, e o plano fixado é o do caso errado.
+Do outro lado, a consulta roda bem em teste e mal em produção porque em produção o cache está frio.</p>
+
+<p>As causas de mudança de plano, em ordem de frequência: estatística velha ou amostra pequena (o
+<code>analyze</code> resolve); cache quente contra frio (depois de reiniciar, tudo é <code>read</code>);
+valor do parâmetro diferente do que o plano assumiu; índice novo que o planejador passou a considerar; e
+parâmetro de custo mexido na mão (<code>random_page_cost</code>, <code>enable_*</code>).</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que mudou no plano e o que fazer</caption>
+<thead><tr><th>Sintoma</th><th>Causa provável</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>rows=</code> muito longe de <code>actual rows=</code></td><td>estatística velha ou amostra pequena</td><td><code>analyze</code> na tabela; conferir <code>default_statistics_target</code></td></tr>
+<tr><td>lento depois de reiniciar, rápido depois</td><td>cache frio</td><td>nada: é o comportamento normal; medir com o cache quente</td></tr>
+<tr><td>mesma consulta, plano diferente em horários diferentes</td><td>valor do parâmetro ou plano genérico</td><td><code>explain execute</code> com o valor real; considerar <code>force_custom_plan</code></td></tr>
+<tr><td>plano trocou sozinho após criar índice</td><td>uma alternativa nova entrou na conta</td><td>comparar custos; se piorou, o índice não serve para essa consulta</td></tr>
+<tr><td>plano estranho sem explicação</td><td>alguém mexeu em <code>enable_*</code> ou <code>random_page_cost</code></td><td><code>show</code> nos parâmetros e comparar com o padrão</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A primeira venda do dia é lenta</p>
+<p>A Ana abre o caixa às 6h e a tela de produtos demora quatro segundos. Às 6h05, meio segundo. O
+relatório do dia anterior mostra que o banco leu 3.400 páginas na primeira consulta e 12 nas seguintes:
+o restante veio do <code>shared_buffers</code>. Nada está quebrado — o servidor acabou de ligar. O
+conserto de verdade, se incomodar, é manter o servidor ligado, não aumentar memória.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O prepared statement que aprendeu errado</p>
+<p>O sistema da padaria usa <code>prepare</code> para a consulta de pedidos por cliente, com plano
+genérico fixado depois de cinco execuções. Nos testes, todos os clientes tinham dezenas de pedidos. Em
+produção, um cliente atacadista tinha 12 mil — e o plano genérico, feito para o cliente médio, virou um
+pesadelo naquele caso. O conserto foi <code>set plan_cache_mode = force_custom_plan</code> só naquela
+consulta: cada execução planeja com o valor real.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice que piorou a consulta</p>
+<p>Convencida de que varredura completa era sempre ruim, ela desligou <code>enable_seqscan</code> no
+servidor inteiro. A consulta que lê 98% da tabela passou a usar índice e ficou 50% mais cara; o backup
+noturno dobrou de tempo. Forçar não é Otimizar: o planejador estava fazendo a conta certa. O parâmetro
+foi removido e a lição ficou.</p>
+</div>
+
+<h2>9. Os parâmetros que importam</h2>
+
+<p>Quatro números e uma escolha. Estes são os valores reais do motor deste guia, lidos de
+<code>pg_settings</code>:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Memória e planejamento: para que serve cada parâmetro</caption>
+<thead><tr><th>Parâmetro</th><th>Aqui vale</th><th>Serve para</th></tr></thead>
+<tbody>
+<tr><td><code>shared_buffers</code></td><td>128MB</td><td>páginas guardadas pelo banco; acima de ~25% da memória da máquina começa a competir com o sistema</td></tr>
+<tr><td><code>work_mem</code></td><td>4MB</td><td>memória <em>por operação</em> de ordenação/junção; é multiplicado pelo número de operações simultâneas</td></tr>
+<tr><td><code>effective_cache_size</code></td><td>4GB</td><td>o que o planejador assume que está em cache (banco + sistema); não reserva nada, só informa</td></tr>
+<tr><td><code>max_connections</code></td><td>100</td><td>quantas sessões ao mesmo tempo; cada uma custa memória</td></tr>
+<tr><td><code>plan_cache_mode</code></td><td>auto</td><td>como escolher entre plano genérico e customizado em prepared statements</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas confusões comuns, para não repetir: <code>effective_cache_size</code> não aloca memória nenhuma —
+é uma promessa que você faz ao planejador, e mentir para ele produz planos ruins. E <code>work_mem</code>
+não é cache: é espaço de trabalho temporário, que existe durante uma consulta e desaparece. Aumentar
+<code>work_mem</code> para 1 GB em um servidor com 100 conexões é pedir 100 GB que não existem.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select name, setting
+from pg_settings
+where name like 'enable_%'
+order by name
+limit <input data-answer="5">;</div>
+<p class="ex-dica">Dica: são os parâmetros que ligam e desligam alternativas do planejador. Liste todos
+sem <code>limit</code> para ver quantos são — e lembre que mexer neles é diagnóstico, não conserto.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O <code>shared_buffers</code> guarda o quê?</p>
+<label><input type="radio" name="q1"> o resultado das consultas já executadas</label>
+<label><input type="radio" name="q1"> páginas de dados lidas do disco</label>
+<label><input type="radio" name="q1"> o plano de cada consulta preparada</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Num plano, <code>Buffers: shared read=120</code>
+significa que…</p>
+<label><input type="radio" name="q2"> 120 linhas foram descartadas pelo filtro</label>
+<label><input type="radio" name="q2"> o plano leu 120 páginas da memória</label>
+<label><input type="radio" name="q2"> 120 páginas tiveram de vir de fora da memória do banco</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Depois de cinco execuções de um prepared statement, o
+que o <code>plan_cache_mode = auto</code> faz?</p>
+<label><input type="radio" name="q3"> pode fixar um plano genérico, igual para todos os valores</label>
+<label><input type="radio" name="q3"> apaga a consulta preparada e obriga um novo <code>prepare</code></label>
+<label><input type="radio" name="q3"> desliga as estatísticas da tabela usada</label>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>Duas engrenagens, uma consequência. A memória determina quanto custa ler; o planejador determina por
+onde ir; e ele decide com base no que a memória tem. Quando a primeira leitura é lenta e as seguintes são
+rápidas, isso é cache funcionando, não defeito. Quando a mesma consulta alterna de plano sem ninguém
+mexer, isso é o planejador recalculando com informação diferente.</p>
+
+<p>O hábito que resolve a maior parte dos casos: antes de culpar o banco, olhe <code>Buffers</code> (está
+vindo do disco toda vez?), olhe <code>rows=</code> contra <code>actual rows=</code> (a estimativa está
+certa?) e olhe o parâmetro do prepared (<code>$1</code> ou o valor?). Três olhadas respondem quase tudo —
+e nenhuma delas exige reiniciar o servidor nem aumentar memória.</p>
+
+<h2>Resumo</h2>
+
+<p>O PostgreSQL lê páginas de 8 kB e guarda as usadas no <code>shared_buffers</code> (128MB de fábrica no
+motor deste guia); o plano mostra <code>shared hit</code> quando a página veio da memória e
+<code>shared read</code> quando veio de fora. O planejador escolhe o caminho pelo custo estimado, nada
+mais; forçar com <code>enable_seqscan = off</code> costuma piorar, e o exemplo da aula mostrou custo
+subindo de 408 para 631. Prepared statements guardam a consulta analisada e o plano: nas cinco primeiras
+execuções o plano é customizado (com o valor), depois o banco pode fixar um plano genérico com
+<code>$1</code>, controlado por <code>plan_cache_mode</code>. O plano muda porque a estatística envelhece,
+porque o cache esquenta ou porque o valor do parâmetro é outro — e cada uma dessas causas tem um jeito
+próprio de conferir.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

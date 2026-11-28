@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Índices reais | Guia PostgreSQL</title>
+<meta name="description" content="Projeto de índices na padaria: encher a tabela de pedidos, medir com EXPLAIN, criar o índice certo, provar a mudança no plano e reconhecer o índice que ninguém usa.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Índices <span class="hl">Reais</span></h1>
+<p class="intro">A padaria da Ana cresceu, e com ela o banco: a tabela <code>pedidos</code> passou de quatro
+linhas para milhares, e a tela que mostra “os pedidos deste cliente” começou a demorar. O código não mudou
+uma vírgula. Neste projeto a Ana faz o que separa quem adivinha de quem sabe: mede o plano da consulta
+antes de mexer em qualquer coisa, cria <strong>um</strong> índice — o que responde exatamente à pergunta da
+tela —, mede de novo e mostra a diferença. Depois ela cria um segundo índice, em outra coluna, e descobre
+que ele não serve para nada naquela consulta. É a lição mais útil do assunto: índice não é enfeite, é
+resposta a uma pergunta.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que uma tabela de quatro linhas nunca convence ninguém sobre índice.</li>
+  <li>Como encher uma tabela de teste com <code>generate_series</code> e por que rodar <code>ANALYZE</code>.</li>
+  <li>Como ler um plano do <code>EXPLAIN</code>: o nó, o custo, as linhas estimadas e a condição.</li>
+  <li>O que muda no plano quando o índice certo existe.</li>
+  <li>Como provar a mudança com número, e não com impressão.</li>
+  <li>Por que o mesmo índice é usado numa consulta e ignorado em outra.</li>
+  <li>O que conferir depois: <code>\d</code>, <code>pg_indexes</code> e o custo de manter índice.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>No fim deste projeto você terá um roteiro de quatro comandos que serve para qualquer tabela grande:
+encher de dados de teste, medir, criar o índice e medir de novo. O roteiro é curto de propósito, porque a
+parte difícil não é digitar — é saber o que olhar na resposta do banco.</p>
+
+<p>A meta concreta é a tela “Pedidos do cliente”, aquela em que a Ana digita o nome e vê o histórico. Por
+dentro, ela é uma consulta simples: pegar as linhas de <code>pedidos</code> cujo <code>cliente_id</code>
+é o daquele cliente. Com quatro linhas, é instantânea em qualquer configuração. Com duas mil, ainda é
+rápida — mas o <strong>caminho</strong> que o banco escolhe para responder já começa a aparecer no plano,
+e é esse caminho que a gente vai mudar.</p>
+
+<p>O resultado que você vai saber explicar em uma frase: <em>o banco pode ler a tabela inteira ou ir
+direto às linhas que interessam, e quem decide é o planejador, olhando o custo das duas alternativas</em>.
+O índice muda o custo de uma das alternativas. Se ele não mudar, o índice não serve para aquela
+pergunta — e não há nada de errado com o banco.</p>
+
+<h2>2. O problema da padaria</h2>
+
+<p>A queixa chegou pela filha da Ana, que ajuda no balcão: “mãe, quando eu clico no nome da dona Bia, a
+tela fica um tempão”. A Ana abriu o banco, rodou a consulta no <code>psql</code> e ela voltou na hora.
+Quatro linhas, claro. O sistema da loja, porém, não tinha quatro linhas: tinha o histórico de dois anos,
+importado do sistema antigo, mais tudo o que a loja nova registrou desde a inauguração.</p>
+
+<p>O primeiro impulso foi aumentar o tempo de espera do servidor, o que é o equivalente a comprar um
+relógio maior para o forno não queimar o pão. O segundo foi criar índice em tudo — e esse é o impulso que
+este projeto existe para domar. Índice custa espaço em disco, custa tempo em cada <code>insert</code> (o
+banco precisa atualizar o índice também) e, se for o errado, não acelera nada.</p>
+
+<p>Antes de criar qualquer coisa, a Ana fez três perguntas. Qual é a consulta lenta, escrita exatamente
+como a aplicação escreve? Quantas linhas ela devolve? E quantas linhas a tabela tem? As três respostas
+vieram de comandos, não de palpite. É esse hábito que o projeto instala: <strong>medir primeiro, criar
+depois, medir de novo</strong>.</p>
+
+<h2>3. Antes de começar</h2>
+
+<p>Você precisa de duas ferramentas que já apareceram no guia, agora usadas a sério. A primeira é o
+<code>EXPLAIN</code>, que pede ao banco <em>o plano</em> de uma consulta: o passo a passo que ele pretende
+executar, com uma estimativa de custo para cada passo. Ele não executa a consulta — só mostra a intenção.
+A segunda é o <code>ANALYZE</code>, que faz o banco olhar os dados e atualizar as estatísticas (“nesta
+tabela, <code>cliente_id = 3</code> aparece em duas mil e uma linhas; <code>cliente_id = 1</code>, em
+duas”). Sem essas estatísticas, o planejador chuta, e o chute costuma ser ruim.</p>
+
+<p>A terceira peça é o número de linhas. Índice é ferramenta para tabela grande: com quatro linhas, o
+banco prefere ler tudo, porque ler tudo é barato e não precisa de mais nada. Por isso o banco da padaria,
+sozinho, nunca vai mostrar um plano interessante. A solução é a mesma que qualquer pessoa usa para testar
+desempenho: criar volume de teste — e é isso que o Passo 1 faz, com <code>generate_series</code>, que
+fabrica linhas a partir de um intervalo de números.</p>
+
+<p>Um aviso honesto sobre o painel: ele roda um PostgreSQL de verdade, mas dentro do navegador, sobre um
+disco emprestado. Os <strong>planos</strong> que você vai ver são reais e estáveis, e é neles que a gente
+confia. Os <strong>tempos em milissegundos</strong> são do navegador e não valem como medida de produção
+— quem mede tempo de verdade é o <code>EXPLAIN ANALYZE</code> num servidor. Você vai ver um exemplo de
+transcrição mais adiante, identificado como tal.</p>
+
+<h2>4. Passo 1 — encher a tabela e medir</h2>
+
+<p>O script abaixo é o começo do projeto. Ele insere duas mil linhas em <code>pedidos</code>, todas do
+cliente 3, com datas de janeiro em diante, e depois pede o plano da consulta da tela. As duas mil linhas
+do cliente 3 imitam o convênio da escola, que compra todo dia — é o cliente “gordo” da tabela, e essa
+diferença de volume vai importar no Passo 3.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pedidos=2004;;texto:Seq Scan on pedidos">
+  <p class="try-task">O teste com dez linhas não convence ninguém: a tabela continua pequena e o plano não
+  muda de ideia. Troque o <code>10</code> por <code>2000</code> em <code>generate_series</code>, rode e
+  leia o plano com atenção.</p>
+<pre class="sql">insert into pedidos (cliente_id, feito_em, status, total)
+select 3,
+       timestamptz '2026-01-01 09:00-03' + (g * interval '7 minutes'),
+       'entregue',
+       10.00
+from generate_series(1, 10) g;
+
+analyze pedidos;
+
+explain select * from pedidos where cliente_id = 1;</pre>
+<pre class="out">
+INSERT 0 10
+ANALYZE
+QUERY PLAN
+------------------------------------------------------
+Seq Scan on pedidos  (cost=0.00..1.18 rows=2 width=29)
+  Filter: (cliente_id = 1)
+(2 rows)
+</pre>
+<pre class="solucao">insert into pedidos (cliente_id, feito_em, status, total)
+select 3,
+       timestamptz '2026-01-01 09:00-03' + (g * interval '7 minutes'),
+       'entregue',
+       10.00
+from generate_series(1, 2000) g;
+
+analyze pedidos;
+
+explain select * from pedidos where cliente_id = 1;</pre>
+</div>
+
+<p>Leia a resposta por partes. <code>INSERT 0 2000</code> é o número de linhas inseridas — o zero do meio é
+o número de linhas que vieram de gatilhos, e não interessa agora. <code>ANALYZE</code> é o aviso de que as
+estatísticas foram atualizadas. E o plano, depois de <code>QUERY PLAN</code>, tem uma linha e meia:</p>
+
+<dl class="anatomy">
+<dt>Seq Scan on pedidos</dt>
+<dd>O nó do plano: varredura sequencial, lendo a tabela inteira de cima a baixo.</dd>
+<dt>cost=0.00..40.05</dt>
+<dd>Custo estimado para começar e para terminar o passo. Unidade abstrata, para comparar alternativas — não é tempo.</dd>
+<dt>rows=2</dt>
+<dd>Quantas linhas o banco <em>acha</em> que vão sobrar. Aqui ele acertou: são duas.</dd>
+<dt>width=29</dt>
+<dd>Tamanho médio de cada linha que sai do passo, em bytes.</dd>
+<dt>Filter: (cliente_id = 1)</dt>
+<dd>A condição aplicada linha a linha, depois de ler. O filtro não ajuda a chegar mais rápido.</dd>
+</dl>
+
+<p>O ponto importante está na combinação de <code>rows=2</code> com <code>Seq Scan</code>: o banco
+<strong>sabe</strong> que só duas linhas interessam e, mesmo assim, escolheu ler as duas mil e quatro. Por
+quê? Porque, para ele, ler a tabela inteira custa 40 e ir linha por linha custaria mais — e, sem índice,
+“ir linha por linha” é literalmente varrer tudo de novo. Ele não tem atalho nenhum para chegar às tais
+duas linhas.</p>
+
+<p>Guarde essa leitura, porque ela vai se repetir: <code>Seq Scan</code> não é erro, é escolha. O banco
+só troca de estratégia quando aparece uma alternativa mais barata. Criar um índice é criar essa
+alternativa.</p>
+
+<h2>5. Passo 2 — o índice que responde à pergunta</h2>
+
+<p>A consulta pergunta por <code>cliente_id</code>. Então o índice tem de ser sobre <code>cliente_id</code>
+— nem sobre <code>status</code>, nem sobre <code>total</code>. Parece óbvio escrito assim, e é justamente
+onde as pessoas erram no calor do momento: criam índice na coluna que “parece importante” em vez da coluna
+que aparece no <code>WHERE</code>.</p>
+
+<p>A sintaxe tem três pedaços: um nome (inventado por você, e é boa ideia seguir o padrão
+<code>tabela_coluna_idx</code>), a tabela e a coluna entre parênteses. Depois de criar, rode
+<code>ANALYZE</code> de novo e peça o plano outra vez. O resultado é o que a Ana queria ver desde o
+começo.</p>
+
+<div class="trypg" data-goal="existe:indice:pedidos_cliente_id_idx;;texto:Index Scan using pedidos_cliente_id_idx">
+  <p class="try-task">Falta o atalho. Crie o índice <code>pedidos_cliente_id_idx</code> na coluna que a
+  consulta filtra, rode <code>ANALYZE</code> e peça o plano de novo. A meta confere que o índice existe e
+  que o plano passou a usá-lo.</p>
+<pre class="sql">insert into pedidos (cliente_id, feito_em, status, total)
+select 3,
+       timestamptz '2026-01-01 09:00-03' + (g * interval '7 minutes'),
+       'entregue',
+       10.00
+from generate_series(1, 2000) g;
+
+analyze pedidos;
+
+explain select * from pedidos where cliente_id = 1;</pre>
+<pre class="out">
+INSERT 0 2000
+ANALYZE
+QUERY PLAN
+-------------------------------------------------------
+Seq Scan on pedidos  (cost=0.00..40.05 rows=2 width=29)
+  Filter: (cliente_id = 1)
+(2 rows)
+</pre>
+<pre class="solucao">insert into pedidos (cliente_id, feito_em, status, total)
+select 3,
+       timestamptz '2026-01-01 09:00-03' + (g * interval '7 minutes'),
+       'entregue',
+       10.00
+from generate_series(1, 2000) g;
+
+analyze pedidos;
+
+create index pedidos_cliente_id_idx on pedidos (cliente_id);
+
+analyze pedidos;
+
+explain select * from pedidos where cliente_id = 1;</pre>
+</div>
+
+<p>A resposta muda em três lugares e vale reparar em todos. O nó deixa de ser <code>Seq Scan</code> e vira
+<code>Index Scan using pedidos_cliente_id_idx on pedidos</code> — o nome do índice aparece no plano, o que
+é a prova mais direta de que ele foi usado. O custo cai de <code>40.05</code> para <code>8.31</code>: o
+banco continua achando que são duas linhas, mas agora chegar até elas é barato. E a condição muda de nome:
+de <code>Filter</code> para <code>Index Cond</code>, porque o filtro deixou de ser aplicado linha a linha
+e passou a ser a chave da busca no índice.</p>
+
+<dl class="anatomy">
+<dt>create index</dt>
+<dd>O comando que constrói o atalho. Roda uma vez e é mantido pelo banco a partir daí.</dd>
+<dt>pedidos_cliente_id_idx</dt>
+<dd>O nome do índice. É escolha sua; o padrão <code>tabela_coluna_idx</code> evita confusão depois.</dd>
+<dt>on pedidos</dt>
+<dd>A tabela indexada. O mesmo nome de índice não pode existir duas vezes no schema.</dd>
+<dt>(cliente_id)</dt>
+<dd>A coluna (ou colunas) que o índice sabe responder. É a chave da busca.</dd>
+<dt>if not exists</dt>
+<dd>Opção que evita o erro quando o índice já existe. Boa em script que roda mais de uma vez.</dd>
+<dt>concurrently</dt>
+<dd>Opção de produção: cria sem bloquear escrita. Mais lenta, e não pode rodar em transação.</dd>
+</dl>
+
+<p>Esse é o teste que encerra qualquer discussão sobre “será que o índice está sendo usado?”. Não se
+discute: pede-se o plano e procura-se o nome do índice. Se o nome não aparece, o índice existe mas não
+está sendo usado — e o Passo 3 mostra por que isso acontece.</p>
+
+<p>Esses três nomes de nó não são os únicos, mas são os que você vai encontrar com mais frequência. Vale
+reconhecer cada um de longe, porque o primeiro olhar no plano é sempre procurar o nó do topo:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As varreduras que você vai encontrar no plano</caption>
+<thead><tr><th>Nó no plano</th><th>Como funciona</th><th>Quando o banco escolhe</th></tr></thead>
+<tbody>
+<tr><td><code>Seq Scan</code></td><td>Lê a tabela inteira e filtra linha a linha</td><td>Tabela pequena ou retorno grande</td></tr>
+<tr><td><code>Index Scan</code></td><td>Vai ao índice e busca cada linha na tabela</td><td>Poucas linhas, filtro seletivo</td></tr>
+<tr><td><code>Index Only Scan</code></td><td>Responde só pelo índice, sem tocar na tabela</td><td>Quando todas as colunas pedidas estão no índice</td></tr>
+<tr><td><code>Bitmap Index Scan</code></td><td>Monta um mapa de páginas e lê em bloco, com <code>Bitmap Heap Scan</code></td><td>Seletividade média: muitas linhas, mas não todas</td></tr>
+<tr><td><code>Append</code></td><td>Soma o resultado de várias tabelas</td><td>Tabela particionada ou <code>union all</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O <code>Index Only Scan</code> merece uma frase: ele existe quando o índice já contém tudo o que a
+consulta precisa, e aí a tabela nem é visitada. É o plano dos sonhos para relatório de contagem, e o
+motivo pelo qual o índice composto aparece tanto em sistemas grandes.</p>
+
+<h2>6. Passo 3 — o índice que não serve para nada</h2>
+
+<p>Agora o experimento que muda a cabeça de quem está começando. O script cria um índice em
+<code>status</code> e outro em <code>cliente_id</code>, mostra o plano da mesma consulta e, no fim, lista
+os índices que existem na tabela. Repare no que aparece onde.</p>
+
+<div class="trypg" data-goal="existe:indice:pedidos_cliente_id_idx;;texto:Index Scan using pedidos_cliente_id_idx;;texto:pedidos_status_idx">
+  <p class="try-task">O índice em <code>status</code> já está criado e não ajudou em nada. Acrescente o
+  índice em <code>cliente_id</code> e confira as duas coisas: o plano usa um deles, e a lista do fim mostra
+  os dois existindo.</p>
+<pre class="sql">insert into pedidos (cliente_id, feito_em, status, total)
+select 3,
+       timestamptz '2026-01-01 09:00-03' + (g * interval '7 minutes'),
+       'entregue',
+       10.00
+from generate_series(1, 2000) g;
+
+analyze pedidos;
+
+create index pedidos_status_idx on pedidos (status);
+
+analyze pedidos;
+
+explain select * from pedidos where cliente_id = 1;
+
+select indexname from pg_indexes where tablename = 'pedidos' order by 1;</pre>
+<pre class="out">
+INSERT 0 2000
+ANALYZE
+CREATE INDEX
+ANALYZE
+QUERY PLAN
+-------------------------------------------------------
+Seq Scan on pedidos  (cost=0.00..40.05 rows=2 width=29)
+  Filter: (cliente_id = 1)
+(2 rows)
+indexname
+------------------
+pedidos_pkey
+pedidos_status_idx
+(2 rows)
+</pre>
+<pre class="solucao">insert into pedidos (cliente_id, feito_em, status, total)
+select 3,
+       timestamptz '2026-01-01 09:00-03' + (g * interval '7 minutes'),
+       'entregue',
+       10.00
+from generate_series(1, 2000) g;
+
+analyze pedidos;
+
+create index pedidos_status_idx on pedidos (status);
+create index pedidos_cliente_id_idx on pedidos (cliente_id);
+
+analyze pedidos;
+
+explain select * from pedidos where cliente_id = 1;
+
+select indexname from pg_indexes where tablename = 'pedidos' order by 1;</pre>
+</div>
+
+<p>Olhe as duas saídas juntas. A lista do fim mostra três índices: <code>pedidos_cliente_id_idx</code>,
+<code>pedidos_pkey</code> e <code>pedidos_status_idx</code>. O plano, porém, só menciona um deles. O índice
+em <code>status</code> existe, ocupa espaço, é atualizado em cada <code>insert</code> — e não tem nada a
+ver com esta consulta, que não filtra por status. Ele não é “ruim”; ele é <em>de outra pergunta</em>.</p>
+
+<p>E se a consulta filtrasse por status? Aí o plano provavelmente continuaria em <code>Seq Scan</code>,
+por outro motivo: no nosso teste, quase todas as linhas são <code>'entregue'</code>. Um índice serve para
+<strong>descartar</strong> linhas; se ele não descarta quase nada, o banco prefere ler tudo de uma vez,
+porque ler em ordem aleatória custa mais caro do que ler em sequência. É a mesma lógica de procurar uma
+palavra num livro: com índice remissivo é rápido achar “farinha”; se você procura a palavra “de”, que está
+em toda página, melhor ler o livro do que andar de remissivo em remissivo.</p>
+
+<p>Faça o teste com a consulta do cliente 3, a que devolve duas mil linhas: o mesmo índice do Passo 2, que
+deixou o plano bonito na consulta do cliente 1, agora será ignorado. Não há contradição — há volume.
+Índice feito para achar poucas linhas não serve para trazer quase todas.</p>
+
+<p>Reunindo o que o projeto mostrou, os motivos de um índice não aparecer no plano são poucos e
+repetitivos. Esta tabela é a que vale colar ao lado do monitor quando alguém disser “criei o índice e não
+mudou nada”:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Quando o índice é ignorado (e o que conferir)</caption>
+<thead><tr><th>Situação</th><th>Por que acontece</th><th>O que conferir</th></tr></thead>
+<tbody>
+<tr><td>Tabela com poucas linhas</td><td>Ler tudo custa menos que consultar o índice</td><td>Quantas linhas a tabela tem de verdade</td></tr>
+<tr><td>Filtro que casa quase tudo</td><td>O índice não descarta nada</td><td>Quantas linhas a consulta devolve</td></tr>
+<tr><td>Função em volta da coluna</td><td><code>lower(nome)</code> não casa com índice em <code>nome</code></td><td>Se o <code>WHERE</code> usa a coluna “crua”</td></tr>
+<tr><td>Estatística velha</td><td>O planejador estima com números antigos</td><td>Rodar <code>ANALYZE</code> e repetir o plano</td></tr>
+<tr><td>Índice em outra coluna</td><td>O índice responde a outra pergunta</td><td>Se a coluna do índice é a do <code>WHERE</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>7. Conferindo</h2>
+
+<p>A primeira conferência é ver a lista de índices pelo <code>psql</code>, com o metacomando
+<code>\d pedidos</code>: ele mostra as colunas, depois a seção <em>Indexes</em> e, no fim, as constraints.
+É a visão que você quer quando alguém jura que “o índice está lá”. A segunda é
+<code>select indexname from pg_indexes where tablename = 'pedidos'</code>, que dá a mesma informação em
+forma de tabela — e é o que a terceira caixa usa, porque funciona igual no painel e no servidor.</p>
+
+<p>A terceira conferência é a mais importante e a mais esquecida: saber se o índice é
+<strong>usado</strong>. Um índice que nunca aparece em plano nenhum é custo puro: espaço em disco e
+trabalho em cada escrita. Em produção, o lugar de olhar é <code>pg_stat_user_indexes</code>, na coluna
+<code>idx_scan</code> — se ela fica em zero por semanas, ninguém está usando aquele índice. Esse
+levantamento é assunto de manutenção, mas o hábito começa aqui: todo índice que você cria deve ter uma
+consulta que o use.</p>
+
+<p>Sobre o custo de escrever, vale um número mental: cada <code>insert</code>, <code>update</code> ou
+<code>delete</code> precisa atualizar todos os índices da tabela. Uma tabela com cinco índices faz cinco
+trabalhos extras por linha escrita. Por isso a regra prática é criar índice para as consultas que
+importam — as telas e relatórios que as pessoas usam — e não para todas as colunas que existem.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os índices da tabela de pedidos depois do projeto</caption>
+<thead><tr><th>Índice</th><th>Coluna</th><th>Responde a</th></tr></thead>
+<tbody>
+<tr><td><code>pedidos_pkey</code></td><td><code>id</code></td><td>“me dá o pedido 42” — criado junto com a tabela</td></tr>
+<tr><td><code>pedidos_cliente_id_idx</code></td><td><code>cliente_id</code></td><td>“os pedidos deste cliente” — o do Passo 2</td></tr>
+<tr><td><code>pedidos_status_idx</code></td><td><code>status</code></td><td>quase nada, no nosso volume: todos são “entregue”</td></tr>
+<tr><td><code>pedidos_feito_em_idx</code></td><td><code>feito_em</code></td><td>“os pedidos de novembro” — o do exercício</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Essa tabela é o retrato do que um conjunto de índices deve ser: cada linha existe porque alguém faz
+aquela pergunta. Nenhuma delas existe “por precaução”. E repare que a chave primária já é um índice
+(<code>pedidos_pkey</code>): ela responde “me dá o pedido de id 3” de graça, desde a criação da tabela.
+Chave primária e índice não são a mesma coisa, mas toda chave primária vem com um por baixo.</p>
+
+<pre class="term">loja=# \di
+                           List of relations
+ Schema |          Name          | Type  | Owner | Table
+--------+------------------------+-------+-------+---------
+ public | pedidos_cliente_id_idx | index | ana   | pedidos
+ public | pedidos_pkey           | index | ana   | pedidos
+ public | pedidos_status_idx     | index | ana   | pedidos
+(3 rows)</pre>
+
+<p>O <code>\di</code> é o irmão do <code>\dt</code> para índices: uma linha por índice, com a tabela a que
+ele pertence. O bloco acima é transcrição de um servidor real — o painel não implementa esse metacomando,
+mas implementa o <code>\d pedidos</code>, que lista os mesmos três nomes no fim da descrição da tabela.
+Quando você tiver dúvida sobre “o índice existe mesmo?”, os dois caminhos respondem.</p>
+
+<h2>8. Quando não funciona</h2>
+
+<p>Estes são os tropeços reais de quem começa, com a mensagem que o banco devolve e o que fazer. Nenhum
+deles quebrou dados: são erros de comando, não de conteúdo.</p>
+
+<div class="cenario">
+<p class="cen-titulo">“Já existe” ao criar o índice</p>
+<p>A mensagem é <code>ERROR: relation "pedidos_cliente_id_idx" already exists</code>. O índice está lá,
+com aquele nome. Ou use <code>if not exists</code> para o comando não reclamar
+(<code>create index if not exists …</code>), ou escolha outro nome. Nome de índice é único no schema
+inteiro — não é “por tabela”, como muita gente imagina.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice existe e o plano continua Seq Scan</p>
+<p>Três causas prováveis: a tabela é pequena (ler tudo sai barato mesmo), a consulta devolve grande parte
+das linhas (índice não ajuda a trazer quase tudo) ou a estatística está velha. Rode <code>ANALYZE</code> e
+peça o plano de novo; se continuar, provavelmente o índice não é a resposta para aquela consulta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A produção travou na hora de criar o índice</p>
+<p><code>create index</code> comum bloqueia escrita na tabela enquanto roda — em uma tabela de milhões de
+linhas, são minutos com o caixa parado. Em produção usa-se <code>create index concurrently</code>, que não
+bloqueia escrita: é mais lento, gasta mais CPU e, em troca, deixa a loja funcionando. A contrapartida é que
+ele não pode rodar dentro de uma transação.</p>
+</div>
+
+<p>Há ainda dois erros de digitação que aparecem muito: <code>column "cliente" does not exist</code> (o
+nome certo é <code>cliente_id</code>) e <code>syntax error at or near "("</code> quando alguém escreve
+<code>create index on pedidos cliente_id</code> sem os parênteses. Nos dois casos a mensagem aponta o
+lugar, e o conserto é na linha indicada.</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=*# create index concurrently pedidos_total_idx on pedidos (total);
+ERROR:  CREATE INDEX CONCURRENTLY cannot run inside a transaction block
+loja=!# rollback;
+ROLLBACK</pre>
+
+<p>Esse é o tropeço clássico de quem aprendeu o <code>concurrently</code> e tentou usá-lo dentro de uma
+migração que abre transação. O PostgreSQL recusa, e a razão é técnica: o comando faz duas passagens pela
+tabela e precisa de estados intermediários que não cabem em uma transação. Rode fora do
+<code>begin</code>, de preferência em uma janela de pouco movimento.</p>
+
+<h2>9. O que ficou de aprendizado</h2>
+
+<p>O roteiro que você leva deste projeto é uma sequência de perguntas: <em>qual é a consulta? quantas
+linhas ela devolve? quantas linhas a tabela tem? o plano usa o índice?</em> Nessa ordem, e sem pular a
+primeira — porque otimizar a consulta errada é o erro mais caro de todos.</p>
+
+<p>Você também aprendeu a diferença entre <code>Filter</code> e <code>Index Cond</code>, que é a marca
+visível do índice funcionando, e viu que o mesmo índice é usado numa consulta e ignorado em outra. Isso
+não é instabilidade do banco: é o planejador fazendo a conta de novo para cada pergunta, com os números
+daquela pergunta.</p>
+
+<p>Para continuar sozinho, três exercícios honestos: criar um índice em <code>feito_em</code> e medir a
+consulta “pedidos de novembro”; comparar o plano da consulta do cliente 3 antes e depois do índice do
+Passo 2; e apagar o índice de status com <code>drop index pedidos_status_idx</code>, conferindo com
+<code>\d pedidos</code> que ele saiu. Cada um leva dois minutos e ensina algo que nenhuma leitura
+ensina.</p>
+
+<pre class="term">loja=# explain analyze select * from pedidos where cliente_id = 1;
+                                                          QUERY PLAN
+---------------------------------------------------------------------------------------------------------------------------
+ Index Scan using pedidos_cliente_id_idx on pedidos  (cost=0.28..8.31 rows=2 width=29) (actual time=0.031..0.034 rows=2 loops=1)
+   Index Cond: (cliente_id = 1)
+ Planning Time: 0.148 ms
+ Execution Time: 0.061 ms
+(3 rows)</pre>
+
+<p>Esse bloco é a transcrição de um servidor real, com outro volume de dados: os tempos são da máquina
+dele, não do painel. O que importa nele é a estrutura que o <code>EXPLAIN ANALYZE</code> acrescenta — o
+<code>actual time</code> e a contagem real de linhas ao lado da estimativa, além de <em>Planning Time</em>
+e <em>Execution Time</em>. É ali que se descobre se o plano era bom e o tempo ruim, ou o contrário.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>EXPLAIN</code> mostra?</p>
+<label><input type="radio" name="q1"> o tempo exato de cada linha lida</label>
+<label><input type="radio" name="q1"> o plano que o banco pretende executar, com custo estimado por passo</label>
+<label><input type="radio" name="q1"> os índices que existem na tabela</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que a consulta do cliente 1 deixou de ser
+<code>Seq Scan</code>?</p>
+<label><input type="radio" name="q2"> porque o <code>ANALYZE</code> apagou as linhas antigas</label>
+<label><input type="radio" name="q2"> porque o banco passou a ler a tabela em outra ordem</label>
+<label><input type="radio" name="q2"> porque existe um índice na coluna que a consulta filtra</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O índice em <code>status</code> não apareceu no plano.
+Isso quer dizer que…</p>
+<label><input type="radio" name="q3"> ele não responde a esta consulta, que não filtra por status</label>
+<label><input type="radio" name="q3"> ele está corrompido e precisa ser recriado</label>
+<label><input type="radio" name="q3"> o banco esqueceu de olhar o índice</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<p>A tela “pedidos de um mês” filtra por <code>feito_em</code>. Complete o índice que responde a essa
+pergunta:</p>
+<div class="ex-code">create index pedidos_feito_em_idx
+on pedidos (<input data-answer="feito_em">);</div>
+<p class="ex-dica">Dica: a coluna do índice é a mesma que aparece no <code>WHERE</code> da consulta. Se
+você escrever <code>status</code>, o índice existe mas a tela continua varrendo a tabela.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Índice é atalho, e atalho só faz sentido quando se sabe para onde ir. Neste projeto a Ana encheu a
+tabela com <code>generate_series</code>, rodou <code>ANALYZE</code> para o planejador ter números, e leu o
+plano: <code>Seq Scan on pedidos</code>, custo 40,05, duas linhas estimadas — o banco sabia que só duas
+interessavam e ia ler as duas mil e quatro de qualquer jeito.</p>
+
+<p>Depois criou <code>pedidos_cliente_id_idx</code> na coluna do <code>WHERE</code>, rodou
+<code>ANALYZE</code> e pediu o plano de novo: <code>Index Scan using pedidos_cliente_id_idx</code>, custo
+8,31, e <code>Index Cond</code> no lugar de <code>Filter</code>. Em seguida criou um índice em
+<code>status</code> e viu que ele não aparece no plano: existe, ocupa espaço, não responde àquela
+pergunta. Com duas mil linhas do mesmo cliente, o índice do cliente também seria ignorado — a lição final
+é que quem decide é a conta do planejador, consulta por consulta.</p>
+
+<p>Para fechar, os quatro hábitos: medir antes de criar, criar na coluna que o <code>WHERE</code> usa,
+medir de novo procurando o nome do índice no plano, e desconfiar de índice que ninguém usa. No próximo
+projeto o mesmo cuidado muda de assunto: em vez de acelerar leitura, vamos proteger a escrita — fechar um
+pedido em uma transação que não deixa nada pela metade.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Expressões e AS | Guia PostgreSQL</title>
+<meta name="description" content="Contas e textos dentro do SELECT: divisão inteira, aritmética com numeric, concatenação, o nome que o AS dá à coluna e por que esse nome não vale no WHERE.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Expressões e <span class="hl">AS</span></h1>
+<p class="intro">Até agora a Ana pediu colunas que já existiam: <code>nome</code>, <code>preco</code>,
+<code>total</code>. Mas o relatório que ela precisa hoje não está em lugar nenhum da tabela — é o preço
+com dez por cento de aumento, é a receita potencial de cada produto, é o nome do produto junto com a
+categoria. O <code>SELECT</code> não é só uma lista de colunas: é uma calculadora que roda linha por linha,
+e o <code>AS</code> é o que dá nome ao resultado dessa conta. Nesta aula a Ana aprende a fazer as contas,
+a escolher o tipo certo para não perder centavos e a entender por que o nome que ela inventou funciona
+numa parte da consulta e dá erro em outra.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Como o <code>SELECT</code> calcula uma expressão para cada linha da tabela.</li>
+  <li>Por que <code>7 / 2</code> dá 3 e <code>7.0 / 2</code> dá 3,5 — e o que é <code>numeric</code>.</li>
+  <li>O que o <code>AS</code> faz, quando usar aspas e como o cabeçalho muda.</li>
+  <li>Por que o alias não existe no <code>WHERE</code> nem no <code>HAVING</code>, mas existe no
+  <code>ORDER BY</code>.</li>
+  <li>Como batizar uma subconsulta com alias no <code>FROM</code> e por que isso ajuda.</li>
+  <li>Concatenar textos com <code>||</code> e o que acontece quando um pedaço é nulo.</li>
+</ul>
+</div>
+
+<h2>1. O SELECT é uma calculadora</h2>
+
+<p>Uma tabela é uma grade de valores guardados. Uma consulta é uma pergunta que produz <em>outra</em> grade,
+e nada obriga que as colunas da resposta sejam colunas da tabela. Entre o <code>SELECT</code> e o
+<code>FROM</code> você pode escrever qualquer expressão — soma, multiplicação, função, concatenação — e o
+banco calcula aquilo uma vez para cada linha que passa pelo filtro. É como uma planilha: a coluna “total”
+pode ser uma fórmula que multiplica duas outras, e a fórmula é recalculada a cada linha.</p>
+
+<p>O teste mais simples dispensa tabela: <code>select 2 + 3 * 4</code> devolve 14, e
+<code>select (2 + 3) * 4</code> devolve 20. As regras de precedência são as da matemática da escola —
+multiplicação antes da soma, parênteses mandam — e o resultado vem com um cabeçalho chamado
+<code>?column?</code>, porque o banco não tem como inventar um nome para uma conta que você não batizou.
+Esse <code>?column?</code> é o primeiro sinal de que o <code>AS</code> vai ser necessário.</p>
+
+<p>Quando a expressão envolve colunas, o cálculo acontece linha por linha, com o valor daquela linha. Na
+padaria, <code>preco * estoque</code> devolve 180,00 para o pão (0,90 × 200), 480,00 para o café (6,00 ×
+80), 222,00 para o bolo (18,50 × 12) e 396,00 para o suco (9,90 × 40). Repare que o banco não somou nada
+disso: ele devolveu quatro números, um por linha. Somar é trabalho de uma agregação, com
+<code>sum</code> — e aí o resultado vira uma linha só.</p>
+
+<h2>2. Aritmética e tipos: por que 7 / 2 dá 3</h2>
+
+<p>Aqui está a primeira surpresa de quem vem de outras linguagens. <code>select 7 / 2</code> devolve 3, não
+3,5. O motivo é o tipo: 7 e 2 são inteiros, e a divisão entre inteiros no PostgreSQL é a divisão inteira,
+que descarta a parte fracionária em vez de arredondar. Para obter o resultado com casas decimais, pelo menos
+um dos lados tem de ser decimal: <code>select 7.0 / 2</code> devolve <code>3.5000000000000000</code>. E o
+<code>%</code> é o resto da divisão: <code>select 7 % 2</code> devolve 1.</p>
+
+<p>Nas colunas da padaria, o tipo já é decimal. A coluna <code>preco</code> é <code>numeric(8,2)</code> —
+oito dígitos no total, dois depois da vírgula —, então <code>preco * 1.1</code> devolve
+<code>0.990</code>, <code>6.600</code>, <code>20.350</code> e <code>10.890</code>. Repare nas três casas
+decimais: a multiplicação por 1.1 (que tem uma casa) somou casas ao resultado. O <code>numeric</code> é
+exato, mas não é mágico: cada operação define quantas casas o resultado carrega, e é por isso que relatório
+de dinheiro em cima de conta sem <code>round</code> costuma sair com um número esquisito de zeros.</p>
+
+<pre class="term">loja=# \d produtos
+                                     Table "public.produtos"
+  Column   |     Type      | Nullable |           Default
+-----------+---------------+----------+------------------------------
+ id        | integer       | not null | nextval('produtos_id_seq')
+ nome      | text          | not null |
+ categoria | text          | not null |
+ preco     | numeric(8,2)  | not null |
+ estoque   | integer       | not null | 0
+Indexes:
+    "produtos_pkey" PRIMARY KEY, btree (id)
+Check constraints:
+    "produtos_preco_check" CHECK (preco > 0.00)
+</pre>
+
+<p>Essa é a estrutura vista por um <code>\d</code> num servidor real, e ela explica o comportamento: o
+preço é <code>numeric</code> com duas casas na tabela, mas o resultado de uma conta é outro valor, com as
+casas que a operação produziu. Se você precisa de duas casas na saída, diga isso explicitamente com
+<code>round</code>. E se precisa de um número inteiro a partir de um decimal, use <code>round</code> ou
+<code>trunc</code> — nunca confie na conversão implícita, que corta sem avisar.</p>
+
+<p>Uma nota sobre precedência e comparação: a expressão do <code>SELECT</code> e a do <code>WHERE</code>
+são independentes. Escrever <code>preco * 1.1</code> na lista de colunas não muda o que o
+<code>WHERE</code> vê; se você quer filtrar pelo valor com aumento, a conta tem de aparecer também no
+filtro. É esse desencontro que produz o erro da seção 4.</p>
+
+<h2>3. AS: dando nome ao resultado</h2>
+
+<p>O <code>AS</code> batiza a coluna de saída. Ele não cria coluna na tabela, não guarda nada e não muda o
+dado: muda só o cabeçalho da resposta e o nome pelo qual você pode se referir àquela coluna em outras
+partes da consulta. Sem ele, o cabeçalho é o nome da coluna quando você pediu uma coluna, e
+<code>?column?</code> quando você pediu uma conta. Com ele, o relatório passa a ter nomes que fazem sentido
+para quem lê.</p>
+
+<div class="trypg" data-goal="texto:com_aumento;;texto:0.99">
+  <p class="try-task">Dê à coluna calculada o nome <code>com_aumento</code> e arredonde o valor para duas
+  casas decimais.</p>
+<pre class="sql">select nome,
+       preco * 1.1
+from produtos
+order by id;</pre>
+<pre class="out">
+nome            | ?column?
+----------------+---------
+Pão francês     |    0.990
+Café coado      |    6.600
+Bolo de fubá    |   20.350
+Suco de laranja |   10.890
+(4 rows)
+</pre>
+<pre class="solucao">select nome,
+       round(preco * 1.1, 2)
+         as com_aumento
+from produtos
+order by id;</pre>
+</div>
+
+<p>O <code>round</code> recebe dois argumentos: o número e a quantidade de casas. Sem o segundo argumento,
+ele arredonda para inteiro — o que, em preço, é um erro de dez centavos que ninguém vê. E o
+<code>AS</code> aceita tanto um nome simples, como <code>com_aumento</code>, quanto um nome com espaços e
+acentos, desde que entre aspas duplas: <code>as "preço com aumento"</code>. Aspas duplas em SQL delimitam
+<em>identificador</em>; aspas simples delimitam <em>texto</em>. Trocar uma pela outra é um dos erros mais
+comuns de quem está começando.</p>
+
+<dl class="anatomy">
+<dt>round(preco * 1.1, 2)</dt>
+<dd>A expressão: uma função que recebe a conta e a quantidade de casas decimais do resultado.</dd>
+<dt>preco * 1.1</dt>
+<dd>A conta em si, calculada linha por linha com o valor daquela linha. O asterisco é multiplicação.</dd>
+<dt>as</dt>
+<dd>A palavra que liga a expressão ao nome. É opcional na sintaxe, mas não escrever deixa a consulta
+ambígua para quem lê.</dd>
+<dt>com_aumento</dt>
+<dd>O nome da coluna de saída. Sem aspas, vira minúsculo; com aspas duplas, preserva espaços e
+maiúsculas.</dd>
+<dt>from produtos</dt>
+<dd>A tabela de onde as colunas vêm. A expressão não pode usar coluna que não esteja aqui.</dd>
+<dt>order by id</dt>
+<dd>A ordem das linhas. Note que o <code>id</code> não aparece na saída: ordenar não exige mostrar.</dd>
+</dl>
+
+<p>Um detalhe que economiza tempo: o <code>AS</code> é opcional. <code>select preco * 1.1 com_aumento</code>
+funciona igual. Mas escrever o <code>AS</code> evita uma confusão clássica — esquecer uma vírgula entre duas
+colunas e o banco interpretar a segunda como apelido da primeira, sem erro nenhum. Com o <code>AS</code>
+explícito, o erro de vírgula aparece na hora.</p>
+
+<p>Quando o nome precisa de espaço, acento ou parêntese, ele vai entre aspas duplas — e é isso que salva o
+relatório de média por categoria. Sem <code>round</code>, a média de um <code>numeric</code> sai com
+dezesseis casas; sem alias, o cabeçalho fica <code>avg</code>, que não diz nada a quem abre a planilha.
+Repare também que a expressão pode ser uma agregação: o <code>round</code> envolve o <code>avg</code>, e o
+resultado é um número por grupo.</p>
+
+<div class="trypg" data-goal="texto:preço médio;;texto:9.70">
+  <p class="try-task">Dê ao cabeçalho o nome <code>preço médio</code> e arredonde a média para duas
+  casas decimais.</p>
+<pre class="sql">select categoria,
+       avg(preco)
+from produtos
+group by categoria
+order by 2 desc;</pre>
+<pre class="out">
+categoria |                avg
+----------+-------------------
+padaria   | 9.7000000000000000
+bebidas   | 7.9500000000000000
+(2 rows)
+</pre>
+<pre class="solucao">select categoria,
+       round(avg(preco), 2)
+         as "preço médio"
+from produtos
+group by categoria
+order by 2 desc;</pre>
+</div>
+
+<p>O <code>order by 2</code> ordena pela segunda coluna da saída — o que, aqui, é a média. Ordenar por
+posição é prático em consulta curta e perigoso em consulta que muda; em código que vai durar, prefira
+escrever o nome ou a expressão. E note que o <code>GROUP BY</code> não usa o alias: ele agrupa pela coluna
+<code>categoria</code>, que existe na tabela, e não pelo nome que você inventou na saída.</p>
+
+<h2>4. Por que o alias não vale no WHERE</h2>
+
+<p>Este é o erro que a Ana vai cometer pelo menos uma vez: batizar a conta de <code>com_aumento</code> e
+tentar filtrar por esse nome. A resposta é
+<code>ERROR: column "com_aumento" does not exist</code>, com a linha e o ponto exato embaixo. Não é
+teimosia do banco: é ordem de execução. O SQL não roda a consulta na ordem em que você escreve. Ele lê o
+<code>FROM</code>, aplica o <code>WHERE</code>, agrupa, calcula o <code>SELECT</code> — e só então ordena.
+O apelido nasce no <code>SELECT</code>, que acontece <em>depois</em> do <code>WHERE</code>; quando o filtro
+roda, o nome ainda não existe.</p>
+
+<div class="trypg" data-goal="texto:Suco de laranja;;texto:Bolo de fubá">
+  <p class="try-task">Faça a consulta rodar e trazer os dois produtos cujo preço com aumento passa de dez
+  reais.</p>
+<pre class="sql">select nome,
+       preco * 1.1 as com_aumento
+from produtos
+where com_aumento &gt; 10
+order by com_aumento;</pre>
+<pre class="out">
+ERROR:  column "com_aumento" does not exist
+LINE 4: where com_aumento &gt; 10
+              ^
+</pre>
+<pre class="solucao">select nome,
+       preco * 1.1 as com_aumento
+from produtos
+where preco * 1.1 &gt; 10
+order by com_aumento;</pre>
+</div>
+
+<p>O conserto é repetir a expressão no <code>WHERE</code>. Parece redundante escrever a mesma conta duas
+vezes, e é — mas é o que a ordem de execução exige. A alternativa é embrulhar a consulta numa subconsulta
+com alias (a seção 5): lá dentro a conta vira coluna de verdade, e o filtro de fora pode usar o nome. Em
+consulta pequena, repetir é mais legível; em consulta com uma conta enorme, a subconsulta vale a pena.</p>
+
+<p>O mesmo vale para o <code>HAVING</code>, que filtra <em>depois</em> do agrupamento mas ainda antes do
+<code>SELECT</code>. Na padaria,
+<code>select categoria, count(*) as n from produtos group by categoria having n &gt; 1</code> responde
+<code>ERROR: column "n" does not exist</code>; para funcionar, o <code>HAVING</code> precisa repetir
+<code>count(*) &gt; 1</code>. Já o <code>ORDER BY</code> aceita o apelido, porque roda depois do
+<code>SELECT</code> — é por isso que <code>order by com_aumento</code> funciona e
+<code>where com_aumento</code> não.</p>
+
+<p>Resumindo a ordem em uma linha: <code>FROM</code> → <code>WHERE</code> → <code>GROUP BY</code> →
+<code>HAVING</code> → <code>SELECT</code> → <code>DISTINCT</code> → <code>ORDER BY</code> →
+<code>LIMIT</code>. Guarde essa fila; ela explica quase todos os “column does not exist” que você vai ver.
+E explica também por que o <code>WHERE</code> pode usar uma coluna que não aparece na saída: ele roda
+antes, quando a tabela original ainda está inteira.</p>
+
+<h2>5. Alias no FROM: batizando uma subconsulta</h2>
+
+<p>Uma subconsulta no <code>FROM</code> é uma consulta dentro da consulta, e o resultado dela é usado como
+se fosse uma tabela. Como toda tabela numa consulta precisa de nome, o alias é obrigatório — e é ele que
+permite escrever <code>caros.preco</code> lá fora. No painel,
+<code>select * from (select nome, preco from produtos) as caros where preco &gt; 10</code> funciona e
+devolve o bolo e o suco: o filtro de fora enxerga as colunas que a subconsulta produziu.</p>
+
+<p>É aqui que a solução da seção 4 ganha a forma mais elegante. Em vez de repetir a conta, você calcula uma
+vez, dá nome e filtra pelo nome:</p>
+
+<pre class="term">loja=# select nome, receita
+loja-# from (
+loja(#   select nome, preco * estoque as receita
+loja(#   from produtos
+loja(# ) as potencial
+loja-# where receita &gt; 300
+loja-# order by receita desc;
+ nome            | receita
+-----------------+---------
+ Café coado      |  480.00
+ Suco de laranja |  396.00
+(2 rows)
+</pre>
+
+<p>Essa é uma transcrição de um servidor real, e o painel devolve a mesma tabela se você digitar a consulta
+— inclusive o resultado, que confere com a conta feita à mão na seção 1. Repare no prompt virando
+<code>loja(#</code> nas linhas de dentro: o <code>psql</code> mostra que você abriu parênteses e ainda não
+fechou. É o mesmo mecanismo do ponto e vírgula: enquanto a frase não termina, ele espera.</p>
+
+<p>Alias de tabela também serve para encurtar. Em vez de <code>produtos.preco</code>, você escreve
+<code>p.preco</code> depois de <code>from produtos as p</code>. Com uma tabela só, é conveniência; com
+duas, é obrigatório para desambiguar colunas de mesmo nome — e é o que a aula de junções vai usar o tempo
+todo. O hábito de batizar tabela com uma letra só, porém, envelhece mal; prefira abreviações legíveis
+quando a consulta passa de duas tabelas.</p>
+
+<h2>6. Textos: concatenação e o nulo que engole tudo</h2>
+
+<p>O operador de concatenar texto no PostgreSQL é <code>||</code>. Na padaria,
+<code>nome || ' (' || categoria || ')'</code> produz <code>Pão francês (padaria)</code>,
+<code>Café coado (bebidas)</code> e assim por diante. É a forma mais rápida de montar uma etiqueta para o
+relatório sem mexer nos dados. Existe também a função <code>concat</code>, que tem uma diferença
+importante: ela ignora nulos, enquanto o <code>||</code> não.</p>
+
+<p>E aí vem a pegadinha: <code>nome || null</code> devolve <code>NULL</code>. Não devolve o nome, não
+devolve o nome com um espaço — devolve ausência. O motivo é o mesmo da aula de <code>NULL</code>: qualquer
+coisa concatenada com desconhecido é desconhecida. Em relatório com coluna opcional, isso faz a etiqueta
+inteira desaparecer quando um pedaço está em branco. O conserto é dar um valor ao pedaço antes de juntar:
+<code>nome || ' (' || coalesce(cidade, 'sem cidade') || ')'</code>.</p>
+
+<pre class="term">loja=# \x on
+Expanded display is on.
+loja=# select nome as produto, preco * estoque
+loja-#   as "receita potencial (R$)"
+loja-# from produtos order by nome limit 2;
+-[ RECORD 1 ]-----------+---------
+produto                 | Bolo de fubá
+receita potencial (R$)  | 222.00
+-[ RECORD 2 ]-----------+---------
+produto                 | Café coado
+receita potencial (R$)  | 480.00
+</pre>
+
+<p>O <code>\x</code> é o modo “deitado” do <code>psql</code>: cada linha vira um bloco, e nomes de coluna
+compridos deixam de espremer a tabela. É um metacomando do cliente, então o painel do guia não o
+reproduz — daí a transcrição. Repare que o alias com espaços e parênteses sobreviveu inteiro porque foi
+escrito entre aspas duplas, e que a ordem alfabética põe “Bolo” antes de “Café”, com os valores calculados
+em cada linha.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório saiu com uma coluna chamada ?column?</p>
+<p>Falta o <code>AS</code>. O banco só nomeia sozinho o que veio direto de uma coluna; qualquer conta,
+função ou concatenação precisa de nome. Aproveite para escolher um nome que diga o que a conta significa —
+<code>com_aumento</code> é melhor que <code>preco_2</code>, e quem lê o CSV depois de você agradece.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">column "com_aumento" does not exist</p>
+<p>Você usou o apelido do <code>SELECT</code> no <code>WHERE</code> ou no <code>HAVING</code>. Repita a
+expressão no filtro ou embrulhe a consulta numa subconsulta com alias. Se o erro acontecer no
+<code>ORDER BY</code>, a causa é outra: provavelmente uma vírgula sobrando ou um nome digitado
+diferente.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A média saiu com dezesseis casas decimais</p>
+<p>É o tipo do resultado, não um bug. <code>avg</code> sobre <code>numeric</code> produz muitas casas, e o
+relatório precisa de <code>round(avg(preco), 2)</code>. Em dinheiro, arredonde sempre na saída, nunca no
+meio da conta: arredondar cada linha e somar depois dá um total diferente de somar e arredondar no fim.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar com pressa</h2>
+
+<p>A primeira é a aritmética do dia a dia, com o tipo de resultado que cada operação produz. A segunda é o
+mapa do alias: em quais partes da consulta o nome de saída existe e em quais não.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Operadores e funções de expressão</caption>
+<thead><tr><th>Escreva</th><th>Resultado na padaria</th><th>Detalhe</th></tr></thead>
+<tbody>
+<tr><td><code>preco * 1.1</code></td><td>0.990, 6.600, 20.350</td><td>Multiplicação; ganha casas decimais</td></tr>
+<tr><td><code>preco / 2</code></td><td>0.45000000000000000000</td><td>Divisão com muitas casas; use <code>round</code></td></tr>
+<tr><td><code>preco + 1</code></td><td>1.90, 7.00, 19.50</td><td>Soma; mantém a escala do <code>numeric</code></td></tr>
+<tr><td><code>preco - 0.10</code></td><td>0.80, 5.90, 18.40</td><td>Subtração, útil para desconto fixo</td></tr>
+<tr><td><code>estoque % 2</code></td><td>0 ou 1</td><td>Resto da divisão; par ou ímpar</td></tr>
+<tr><td><code>round(x, 2)</code></td><td>0.99, 6.60, 20.35</td><td>Arredonda para duas casas</td></tr>
+<tr><td><code>nome || ' (' || categoria || ')'</code></td><td>Pão francês (padaria)</td><td>Concatenação; nulo no meio zera tudo</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde o alias do SELECT vale</caption>
+<thead><tr><th>Parte da consulta</th><th>Aceita o alias?</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td><code>SELECT</code></td><td>É onde ele nasce</td><td>Definido pela própria lista de colunas</td></tr>
+<tr><td><code>WHERE</code></td><td>Não</td><td>Roda antes do <code>SELECT</code></td></tr>
+<tr><td><code>GROUP BY</code></td><td>Não deveria</td><td>Roda antes; o PostgreSQL até aceita em alguns casos, mas não conte com isso</td></tr>
+<tr><td><code>HAVING</code></td><td>Não</td><td>Roda antes do <code>SELECT</code>; repita a agregação</td></tr>
+<tr><td><code>ORDER BY</code></td><td>Sim</td><td>Roda depois do <code>SELECT</code></td></tr>
+<tr><td><code>FROM</code> (subconsulta)</td><td>Sim, e é obrigatório</td><td>Toda tabela derivada precisa de nome</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer a lista de produtos acima de cinco reais, com o preço já aumentado em dez por cento, do maior
+para o menor. A consulta está pronta menos uma palavra: o nome pelo qual o <code>ORDER BY</code> deve
+ordenar. Aqui o alias vale — é justamente o ponto da aula.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco * 1.1 as com_aumento
+from produtos
+where preco &gt; 5
+order by <input data-answer="com_aumento"> desc;</div>
+<p class="ex-dica">Dica: é o nome que a conta ganhou no <code>SELECT</code>, sem aspas.</p>
+</div>
+
+<p>Se você trocar o <code>order by</code> por <code>where</code>, a consulta quebra com
+<code>column "com_aumento" does not exist</code> — e agora você sabe exatamente por quê. Vale fazer o teste
+no painel: ver o erro acontecer uma vez, com a linha e o pontinho embaixo, é o jeito mais rápido de nunca
+mais esquecer a ordem de execução.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>O <code>SELECT</code> calcula expressões linha por linha: aritmética, funções, concatenação com
+<code>||</code>. O tipo manda no resultado — inteiro dividido por inteiro dá inteiro, e <code>numeric</code>
+carrega as casas que a operação produziu, então dinheiro se arredonda na saída com <code>round</code>. O
+<code>AS</code> dá nome à coluna calculada, com aspas duplas quando o nome tem espaços ou acentos, e sem
+<code>AS</code> o cabeçalho vira <code>?column?</code>. O alias nasce no <code>SELECT</code>, então não
+existe no <code>WHERE</code> nem no <code>HAVING</code> — repita a expressão ou use uma subconsulta com
+alias no <code>FROM</code>, que é obrigatório e deixa o filtro de fora enxergar as colunas calculadas. Na
+próxima aula a Ana começa a escrever dados: o <code>INSERT</code>, com a lista de colunas, o
+<code>default</code> e o que cada erro de constraint está tentando dizer.</p>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. Quanto devolve <code>select 7 / 2</code> no
+PostgreSQL?</p>
+<label><input type="radio" name="q1"> 3,5, porque o banco sempre guarda casas decimais</label>
+<label><input type="radio" name="q1"> 4, porque arredonda para cima</label>
+<label><input type="radio" name="q1"> 3, porque inteiro dividido por inteiro descarta a fração</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. Por que <code>where com_aumento &gt; 10</code> dá
+<code>column "com_aumento" does not exist</code>?</p>
+<label><input type="radio" name="q2"> porque o nome tem acento</label>
+<label><input type="radio" name="q2"> porque o <code>WHERE</code> roda antes do <code>SELECT</code>, e o alias ainda não existe</label>
+<label><input type="radio" name="q2"> porque faltou usar <code>round</code> na conta</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que <code>nome || null</code> devolve?</p>
+<label><input type="radio" name="q3"> nulo: a concatenação com desconhecido é desconhecida</label>
+<label><input type="radio" name="q3"> o nome, sem nada depois</label>
+<label><input type="radio" name="q3"> um erro de tipo</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O <code>SELECT</code> aceita expressões e as calcula linha por linha: <code>preco * 1.1</code>,
+<code>round(preco / 2, 2)</code>, <code>nome || ' (' || categoria || ')'</code>. A aritmética segue a
+precedência da matemática, e o tipo decide o resultado: <code>7 / 2</code> é 3 e <code>7.0 / 2</code> é
+3,5; <code>numeric</code> guarda casas decimais e o relatório de dinheiro precisa de
+<code>round</code>. O <code>AS</code> nomeia a coluna de saída — com aspas duplas se houver espaços ou
+acentos — e sem ele o cabeçalho é <code>?column?</code>. O nome nasce no <code>SELECT</code>, que roda
+depois do <code>WHERE</code> e do <code>HAVING</code>: por isso o filtro não o vê e o
+<code>ORDER BY</code> vê. Subconsulta no <code>FROM</code> precisa de alias e é a saída elegante quando a
+conta é grande. A próxima aula é o <code>INSERT</code>: escrever linhas novas com colunas explícitas,
+<code>default</code> e a leitura correta dos erros de tipo e de constraint.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

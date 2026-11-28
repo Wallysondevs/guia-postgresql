@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chave estrangeira | Guia PostgreSQL</title>
+<meta name="description" content="Chave estrangeira na prática: como ligar pedidos a clientes com REFERENCES, o que o PostgreSQL recusa, o que é um registro órfão e o efeito de cada ON DELETE.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Chave <span class="hl">estrangeira</span></h1>
+<p class="intro">No caderno de fiados da padaria, cada pedido tem o nome de quem comprou. Quando a Ana passa
+esse caderno para o banco, ela precisa de algo mais forte que um nome escrito à mão: precisa que o banco
+<em>impeça</em> um pedido de existir sem cliente, e que saiba o que fazer quando um cliente é apagado. É
+para isso que serve a chave estrangeira — o campo que aponta para a chave primária de outra tabela. Nesta
+aula a Ana liga <code>pedidos</code> a <code>clientes</code>, tenta gravar um pedido de um cliente que não
+existe, vê o banco recusar com o nome da constraint na mensagem e decide, com calma, o que deve acontecer com
+os pedidos quando o cliente some do cadastro.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma chave estrangeira e por que ela é diferente de uma etiqueta.</li>
+  <li>Como declarar <code>references</code> e o que o PostgreSQL passa a verificar.</li>
+  <li>Por que gravar um pedido de cliente inexistente dá erro — e como ler esse erro.</li>
+  <li>O que é um registro órfão e por que ele é pior que um erro.</li>
+  <li>As três respostas possíveis ao <code>delete</code> do pai: bloquear, apagar junto ou deixar nulo.</li>
+  <li>Que a chave estrangeira não cria índice sozinha, e por que isso importa.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o pedido do cliente que não existe</h2>
+
+<p>A tabela <code>pedidos</code> tem uma coluna chamada <code>cliente_id</code>, e ela guarda um número. Esse
+número, sozinho, é só um número — 1, 2, 3. O significado vem de um acordo: “o valor desta coluna é o
+<code>id</code> de uma linha da tabela <code>clientes</code>”. Um acordo entre pessoas, escrito num documento,
+funciona até alguém digitar 99 sem querer.</p>
+
+<p>A chave estrangeira transforma o acordo em regra do banco. Quando você declara que
+<code>cliente_id</code> referencia <code>clientes (id)</code>, o PostgreSQL passa a conferir, em cada
+<code>insert</code> e em cada <code>update</code>, se aquele número existe do outro lado. Se não existe, o
+comando inteiro é recusado. E não é uma recusa genérica: a mensagem diz qual tabela, qual coluna e qual valor
+faltou.</p>
+
+<p>Pense na chave estrangeira como o número do cadastro na ficha do fiado. A ficha pode ter um número que não
+corresponde a ninguém — papel aceita tudo. O banco, não: ele olha o número, confere no cadastro e devolve a
+ficha se o número não estiver lá. É a diferença entre uma anotação e um registro.</p>
+
+<h2>2. O que a chave estrangeira garante</h2>
+
+<p>A garantia tem nome técnico — <em>integridade referencial</em> — e três consequências práticas. A primeira:
+não entra filho sem pai. A segunda: não se apaga um pai que ainda tem filhos (ou se apaga junto, se você
+mandar). A terceira: o valor apontado tem de ser uma chave do outro lado, normalmente a chave primária, o que
+impede apontar para uma linha ambígua.</p>
+
+<p>O que ela <strong>não</strong> garante é igualmente importante. Não impede gravar nulo (a menos que a coluna
+seja <code>not null</code>), não cria índice na coluna do filho, não ordena nada e não traz os dados do
+cliente junto: para ver o nome, você continua precisando de <code>join</code>. A chave estrangeira é uma
+trava, não um atalho de consulta.</p>
+
+<dl class="anatomy">
+<dt>chave estrangeira</dt>
+<dd>Coluna (ou conjunto) que aponta para a chave de outra tabela. Também chamada de <code>foreign key</code>.</dd>
+<dt>references</dt>
+<dd>A palavra do SQL que declara o ponteiro: <code>references clientes (id)</code>.</dd>
+<dt>tabela pai</dt>
+<dd>A tabela apontada, que guarda a chave verdadeira. Aqui, <code>clientes</code>.</dd>
+<dt>tabela filha</dt>
+<dd>A tabela que aponta. Aqui, <code>pedidos</code>.</dd>
+<dt>órfão</dt>
+<dd>Linha filha cujo pai não existe mais. É o estado que a chave estrangeira existe para impedir.</dd>
+<dt>on delete</dt>
+<dd>A cláusula que decide o que acontece com os filhos quando o pai é apagado.</dd>
+</dl>
+
+<p>Repare na palavra “órfão”. Ela não é figura de linguagem: é o nome do problema. Um pedido órfão é uma linha
+com <code>cliente_id = 7</code> quando não existe mais nenhum cliente 7. Ele não aparece em nenhum
+<code>join</code> por cliente, some dos relatórios que juntam as duas tabelas e, pior, mente para quem olha a
+tela: o pedido está lá, o cliente não. Em banco sem chave estrangeira, esse lixo se acumula em silêncio.</p>
+
+<h2>3. Gravando um pedido de um cliente que não existe</h2>
+
+<p>A caixa abaixo é o teste mais direto do assunto. O comando tenta gravar um pedido para o cliente 99,
+escolhido de propósito porque não existe. Rode antes de mudar qualquer coisa e leia a mensagem inteira — ela
+tem duas linhas e as duas importam.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select count(*) from pedidos=5">
+  <p class="try-task">O cliente 99 não existe. Troque por um cliente de verdade (3) e rode de novo: o pedido
+  tem de entrar.</p>
+<pre class="sql">insert into pedidos
+  (cliente_id, status)
+values (99, 'aberto');</pre>
+<pre class="out">
+ERROR:  insert or update on table "pedidos" violates foreign key constraint "pedidos_cliente_id_fkey"
+DETAIL:  Key (cliente_id)=(99) is not present in table "clientes".
+</pre>
+<pre class="solucao">insert into pedidos
+  (cliente_id, status)
+values (3, 'aberto');</pre>
+</div>
+
+<p>A primeira linha diz o que aconteceu: <code>insert or update on table "pedidos" violates foreign key
+constraint "pedidos_cliente_id_fkey"</code>. A segunda é a parte que quase ninguém lê e que resolve o
+problema: <code>DETAIL: Key (cliente_id)=(99) is not present in table "clientes".</code> Traduzindo: o valor
+99 não está presente na tabela <code>clientes</code>. Não há dúvida sobre o que consertar.</p>
+
+<p>Note o nome da constraint: <code>pedidos_cliente_id_fkey</code>. O PostgreSQL segue a regra
+<code>tabela_coluna_fkey</code> quando você não escolhe um nome. É por esse nome que você vai procurar a regra
+no <code>\d pedidos</code> e é ele que aparece na mensagem — então vale a pena aprender a lê-lo em vez de
+decorá-lo.</p>
+
+<p>O comando não gravou nada. Um <code>insert</code> que viola a chave estrangeira é recusado inteiro, mesmo
+que tenha várias linhas de uma vez: se uma delas falhar, nenhuma entra. Isso é o mesmo comportamento de
+qualquer erro dentro de um comando — e é o que permite tentar de novo sem medo de duplicar o que já
+funcionou.</p>
+
+<h2>4. O tipo tem de combinar, e o índice não vem de graça</h2>
+
+<p>Duas armadilhas técnicas aparecem cedo. A primeira: o tipo da coluna filha precisa combinar com o tipo da
+coluna pai. Se <code>clientes.id</code> é <code>integer</code>, <code>pedidos.cliente_id</code> tem de ser
+<code>integer</code> também — <code>text</code> não serve, e o PostgreSQL recusa a criação da chave com
+<code>foreign key constraint cannot be implemented</code>. Tipos “parecidos” como <code>integer</code> e
+<code>bigint</code> até funcionam, mas obrigam uma conversão em cada verificação; o certo é copiar o tipo.</p>
+
+<p>A segunda armadilha é de desempenho, e morde depois. A chave estrangeira precisa consultar a tabela pai em
+cada <code>insert</code> e em cada <code>delete</code> do pai. A tabela pai tem índice (é a chave primária),
+então essa parte é rápida. Mas a coluna filha — <code>pedidos.cliente_id</code> — <strong>não ganha
+índice</strong> automaticamente. Sem índice ali, apagar um cliente obriga o banco a varrer a tabela de pedidos
+inteira, linha por linha, para ver se sobrou algum. Com quatro pedidos ninguém sente; com quatro milhões,
+travar.</p>
+
+<p>É por isso que todo esquema maduro cria índice nas colunas de chave estrangeira, na mão:
+<code>create index on pedidos (cliente_id);</code>. O nome gerado é <code>pedidos_cliente_id_idx</code>, e ele
+aparece no <code>\d pedidos</code> junto com a constraint. Vale a pena criar no mesmo dia em que a tabela
+nasce — depois é fácil esquecer.</p>
+
+<h2>5. Criando a ligação num esquema novo</h2>
+
+<p>Quando a tabela ainda não existe, a chave estrangeira entra na própria definição da coluna. A caixa abaixo
+cria um par de tabelas de fornecedor e produto: na primeira versão, sem nenhuma ligação, e o produto entra
+apontando para um fornecedor que não existe, sem ninguém reclamar.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="existe:constraint:produtos_f_fornecedor_id_fkey;;valor:select count(*) from produtos_f=2">
+  <p class="try-task">O produto aponta para o fornecedor 99, que não existe — e o banco aceita. Ligue as
+  tabelas com <code>references</code>, cadastre o fornecedor e grave dois produtos válidos.</p>
+<pre class="sql">create table fornecedores (
+  id serial primary key,
+  nome text not null
+);
+
+create table produtos_f (
+  id serial primary key,
+  nome text not null,
+  fornecedor_id int
+);
+
+insert into produtos_f
+  (nome, fornecedor_id)
+values ('Farinha', 99);</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+</pre>
+<pre class="solucao">create table fornecedores (
+  id serial primary key,
+  nome text not null
+);
+
+create table produtos_f (
+  id serial primary key,
+  nome text not null,
+  fornecedor_id int
+    references fornecedores (id)
+);
+
+insert into fornecedores (nome)
+values ('Moinho Central');
+
+insert into produtos_f
+  (nome, fornecedor_id)
+values
+  ('Farinha', 1),
+  ('Açúcar', 1);</pre>
+</div>
+
+<p>A versão corrigida tem duas linhas a mais no <code>create table</code> e uma ordem obrigatória nos
+<code>insert</code>: o fornecedor primeiro, o produto depois. Se você inverter, o produto 1 não encontra o
+fornecedor 1 e o banco recusa — mesmo erro da caixa anterior. Num script de carga, essa ordem é a diferença
+entre rodar e quebrar no meio.</p>
+
+<p>Quando a tabela já existe e você quer acrescentar a ligação, o caminho é <code>alter table</code>: a
+cláusula <code>add constraint ... foreign key (fornecedor_id) references fornecedores (id)</code>. É o mesmo
+recurso, só que aplicado depois — e ele falha se já houver linhas órfãs na tabela, com
+<code>violates foreign key constraint</code> na hora de validar o que já está lá. Antes de criar a chave numa
+tabela existente, procure os órfãos com um <code>left join ... where pai.id is null</code>.</p>
+
+<h2>6. Quando o pai é apagado</h2>
+
+<p>Aqui está a decisão que quase ninguém toma de propósito, e que define o comportamento do sistema em
+produção. Quando alguém apaga o cliente 1, o que acontece com os pedidos dele? O padrão do SQL é
+<strong>recusar</strong>: enquanto houver pedido apontando para o cliente, o <code>delete</code> falha com
+<code>violates foreign key constraint</code>. Isso protege os dados e pode irritar quem só queria limpar o
+cadastro.</p>
+
+<p>As três respostas possíveis ficam na cláusula <code>on delete</code>. <code>restrict</code> (o padrão)
+bloqueia o <code>delete</code>. <code>cascade</code> apaga os filhos junto, o que faz sentido em dados que só
+existem em função do pai — os itens de um pedido, por exemplo. E <code>set null</code> deixa o campo nulo, o
+que mantém a linha e perde a ligação, útil quando o filho é independente. A caixa abaixo mostra o
+<code>cascade</code> em ação.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:DELETE 1;;valor:select count(*) from produto=0">
+  <p class="try-task">A ligação não tem cláusula nenhuma, então apagar o fornecedor é bloqueado. Acrescente
+  <code>on delete cascade</code> e rode: o fornecedor sai e os dois produtos saem com ele.</p>
+<pre class="sql">create table fornecedor (
+  id serial primary key,
+  nome text not null
+);
+
+create table produto (
+  id serial primary key,
+  nome text not null,
+  fornecedor_id int
+    references fornecedor (id)
+);
+
+insert into fornecedor (nome)
+values ('Moinho Central');
+
+insert into produto
+  (nome, fornecedor_id)
+values
+  ('Farinha', 1),
+  ('Açúcar', 1);
+
+delete from fornecedor where id = 1;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+INSERT 0 2
+ERROR:  update or delete on table "fornecedor" violates foreign key constraint "produto_fornecedor_id_fkey" on table "produto"
+DETAIL:  Key (id)=(1) is still referenced from table "produto".
+</pre>
+<pre class="solucao">create table fornecedor (
+  id serial primary key,
+  nome text not null
+);
+
+create table produto (
+  id serial primary key,
+  nome text not null,
+  fornecedor_id int
+    references fornecedor (id)
+    on delete cascade
+);
+
+insert into fornecedor (nome)
+values ('Moinho Central');
+
+insert into produto
+  (nome, fornecedor_id)
+values
+  ('Farinha', 1),
+  ('Açúcar', 1);
+
+delete from fornecedor where id = 1;</pre>
+</div>
+
+<p>Na primeira versão, o <code>delete</code> falha e os dois produtos continuam lá: o banco fez o papel dele,
+que era não deixar órfão. Na segunda, o <code>DELETE 1</code> aparece e a contagem de produtos é zero — o
+<code>cascade</code> levou os dois. Note que o <code>DELETE 1</code> conta apenas a linha do fornecedor; os
+filhos apagados por cascata não entram na conta, o que confunde na hora de conferir.</p>
+
+<p>E sim: <code>cascade</code> é uma arma. Um <code>delete from clientes where id = 1</code> com cascata
+leva os pedidos, os itens dos pedidos (se a corrente toda tiver cascata) e o histórico financeiro. Por isso a
+regra prática da Ana: cascata só em dados que não têm vida própria — itens de um pedido, linhas de uma nota —
+e nunca em cadastro com histórico. Cliente apagado não deve apagar venda.</p>
+
+<p>Quando a cláusula é a padrão, o bloqueio tem uma mensagem própria, diferente da que você viu no
+<code>insert</code>. Vale conhecer as duas, porque elas apontam para lados opostos da mesma ligação:</p>
+
+<pre class="term">loja=# delete from clientes where id = 1;
+ERROR:  update or delete on table "clientes" violates foreign key constraint "pedidos_cliente_id_fkey" on table "pedidos"
+DETAIL:  Key (id)=(1) is still referenced from table "pedidos".</pre>
+
+<p>Compare com o erro do começo da aula. Lá o <code>DETAIL</code> dizia <code>is not present in table
+"clientes"</code> — o pai não existe. Aqui diz <code>is still referenced from table "pedidos"</code> — o pai
+existe, mas ainda tem filhos apontando para ele. Os dois erros são o mesmo código, <code>23503</code>, e o
+mesmo assunto visto de dois ângulos: um impede que o filho nasça sem pai, o outro impede que o pai suma
+deixando filhos para trás.</p>
+
+<p>Se você quer apagar o cliente de qualquer jeito, o caminho é explícito: apagar (ou transferir) os pedidos
+primeiro, e só depois o cliente. O banco não tem como adivinhar se o pedido deve sumir, virar nulo ou ser
+transferido para outro cliente — e é justamente por não adivinhar que ele pergunta, na forma de um erro, e
+espera você decidir na cláusula <code>on delete</code>.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A importação que entrou pela metade</p>
+<p>Um script carregou pedidos antigos antes dos clientes. Sem chave estrangeira, tudo entrou; o relatório de
+vendas por cliente ficou mudo para metade das linhas. Ao criar a chave depois, ela recusou a tabela inteira.
+O conserto foi achar os órfãos, cadastrar os clientes que faltavam e só então criar a constraint.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O delete que travou a tela</p>
+<p>A Ana apagou um cliente de teste e o sistema ficou dez segundos “pensando”. Sem índice em
+<code>pedidos.cliente_id</code>, o banco varria a tabela de pedidos inteira para conferir se sobrava algum
+filho. O conserto foi criar o índice — a constraint continuou igual, só parou de varrer.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O pedido que perdeu o dono</p>
+<p>Uma tabela usava <code>on delete set null</code> para “não perder histórico”. Depois de um ano, metade dos
+pedidos tinha <code>cliente_id</code> nulo e ninguém sabia de quem eram. A lição: se o filho não faz sentido
+sem o pai, o certo é <code>restrict</code> e um campo de “cliente inativo” no cadastro, não o nulo.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar</h2>
+
+<p>A primeira tabela mostra as formas de declarar a ligação; a segunda, o efeito de cada cláusula
+<code>on delete</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Como declarar a chave estrangeira</caption>
+<thead><tr><th>Onde</th><th>Como se escreve</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td>na coluna, ao criar</td><td><code>cliente_id int references clientes (id)</code></td><td>tabela nova, uma
+ligação só</td></tr>
+<tr><td>no fim do <code>create</code></td><td><code>foreign key (cliente_id) references clientes (id)</code></td><td>quando
+se quer nomear a constraint</td></tr>
+<tr><td>depois, com <code>alter</code></td><td><code>add constraint ... foreign key ...</code></td><td>tabela que
+já existe e precisa ganhar a regra</td></tr>
+<tr><td>em duas colunas</td><td><code>foreign key (a, b) references t (x, y)</code></td><td>quando o pai tem chave
+composta</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que acontece com os filhos quando o pai é apagado</caption>
+<thead><tr><th>Cláusula</th><th>Efeito</th><th>Use quando</th></tr></thead>
+<tbody>
+<tr><td>(nada) / <code>restrict</code></td><td>o <code>delete</code> do pai falha enquanto houver filhos</td><td>o
+filho tem valor próprio: pedidos de um cliente</td></tr>
+<tr><td><code>cascade</code></td><td>os filhos são apagados junto</td><td>o filho só existe por causa do pai: itens
+de um pedido</td></tr>
+<tr><td><code>set null</code></td><td>o campo do filho vira nulo</td><td>o filho continua fazendo sentido sem o
+pai</td></tr>
+<tr><td><code>set default</code></td><td>o campo do filho recebe o valor padrão</td><td>quando existe um “dono
+padrão” (raro)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um detalhe de leitura: no <code>\d</code> do cluster de verdade, a chave estrangeira aparece numa seção
+chamada <code>Foreign-key constraints</code>, e a tabela apontada ainda lista quem aponta para ela em
+<code>Referenced by</code>. É assim que você descobre, sem procurar no código, por que um
+<code>delete</code> está sendo bloqueado:</p>
+
+<pre class="term">loja=# \d pedidos
+                                     Table "public.pedidos"
+   Column   |           Type           | Collation | Nullable |         Default
+------------+--------------------------+-----------+----------+--------------------------
+ id         | integer                  |           | not null | nextval('pedidos_id_seq'::regclass)
+ cliente_id | integer                  |           | not null |
+ status     | text                     |           | not null | 'aberto'::text
+ total      | numeric(10,2)            |           | not null | 0
+Indexes:
+    "pedidos_pkey" PRIMARY KEY, btree (id)
+Foreign-key constraints:
+    "pedidos_cliente_id_fkey" FOREIGN KEY (cliente_id) REFERENCES clientes(id)
+Referenced by:
+    TABLE "itens_pedido" CONSTRAINT "itens_pedido_pedido_id_fkey" FOREIGN KEY (pedido_id) REFERENCES pedidos(id) ON DELETE CASCADE</pre>
+
+<p>Essa é a transcrição de um <code>psql</code> de verdade — no painel do guia o <code>\d</code> é resumido e
+mostra só a lista de constraints. Repare que <code>pedidos.cliente_id</code> não aparece em
+<code>Indexes</code>: é exatamente o caso da seção 4, a coluna filha sem índice. E repare também que os itens
+do pedido têm <code>ON DELETE CASCADE</code>, enquanto os pedidos de um cliente não têm cláusula nenhuma — a
+diferença de decisão está escrita ali.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>Antes de escrever, traduza o pedido em pedaços. “Um pedido pertence a um cliente” é a coluna
+<code>cliente_id</code>. “Não pode existir sem cliente” é <code>not null</code> mais a chave estrangeira. “O
+cliente apontado tem de existir” é o <code>references clientes (id)</code>. Cada pedaço da frase vira um
+pedaço de SQL, e o exercício abaixo é o que falta para a ligação funcionar.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a ligação</p>
+<div class="ex-code">create table pedido_novo (
+  id serial primary key,
+  cliente_id int not null
+    <input data-answer="references"> clientes (id)
+);</div>
+<p class="ex-dica">Dica: é a palavra que vem antes do nome da tabela pai. Sem ela, a coluna é só um número
+solto — e o banco aceita pedido de cliente inexistente, como na primeira caixa.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Chave estrangeira é o ponteiro que liga duas tabelas e a regra que impede órfãos. Declara-se com
+<code>references tabela (coluna)</code>, na criação da coluna, no fim do <code>create table</code> ou por
+<code>alter table</code>. O tipo da coluna filha precisa combinar com o da pai, e o índice na coluna filha
+você cria na mão — a chave não cria.</p>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. O que o PostgreSQL faz ao inserir um pedido cujo
+<code>cliente_id</code> não existe?</p>
+<label><input type="radio" name="q1"> recusa o comando e não grava nada</label>
+<label><input type="radio" name="q1"> grava a linha e avisa no log</label>
+<label><input type="radio" name="q1"> grava com <code>cliente_id</code> nulo</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que a chave estrangeira <strong>não</strong> faz?</p>
+<label><input type="radio" name="q2"> impedir órfãos</label>
+<label><input type="radio" name="q2"> bloquear o <code>delete</code> do pai com filhos</label>
+<label><input type="radio" name="q2"> criar índice na coluna filha</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Itens de um pedido devem sumir quando o pedido for
+apagado. Qual cláusula?</p>
+<label><input type="radio" name="q3"> <code>on delete restrict</code></label>
+<label><input type="radio" name="q3"> <code>on delete cascade</code></label>
+<label><input type="radio" name="q3"> <code>on delete set null</code></label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>A chave estrangeira liga a coluna de uma tabela à chave de outra e obriga o banco a conferir, em cada
+escrita, se o valor apontado existe. Gravar um filho sem pai produz
+<code>violates foreign key constraint</code>, com um <code>DETAIL</code> que mostra o valor e a tabela que
+faltou. Sem essa regra, o banco aceita órfãos — linhas que não aparecem em nenhum <code>join</code> e que
+sujam relatório e confiança.</p>
+
+<p>O tipo da coluna filha tem de combinar com o da pai, e o índice na coluna filha é trabalho seu. Na hora de
+apagar o pai, o padrão é bloquear; <code>cascade</code> apaga os filhos junto e <code>set null</code> solta a
+ligação. Cascata é para dado que não existe sem o pai; cadastro com histórico pede <code>restrict</code> e um
+campo de status.</p>
+
+<p>Na próxima aula o assunto muda de regra para forma: os tipos de dados do PostgreSQL, o que cada um guarda
+de verdade, o que ocupa espaço e por que escolher <code>numeric</code> em vez de <code>real</code> decide se o
+caixa fecha no centavo.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

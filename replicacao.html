@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Replicação | Guia PostgreSQL</title>
+<meta name="description" content="Primário e réplica no PostgreSQL: como o WAL viaja pelo streaming, o que a réplica pode e não pode fazer, como medir o atraso com LSN e com replay_lag.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Replicação</span></h1>
+<p class="intro">A padaria da Ana cresceu: agora existe o servidor do balcão, que recebe os pedidos, e
+uma segunda máquina que fica só para os relatórios e para o site. As duas precisam ter os mesmos dados,
+o tempo todo. Nesta aula a Ana entende como o PostgreSQL mantém duas cópias iguais de um banco — o
+primário e a réplica —, o que a réplica pode responder, o que ela recusa e como saber se ela está
+atrasada antes que alguém reclame do preço errado no site.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que são primário e réplica, e por que a segunda cópia existe.</li>
+  <li>Como o WAL chega à réplica pelo <em>streaming</em> e por que isso é diferente do arquivamento.</li>
+  <li>Por que a réplica aceita <code>SELECT</code> e recusa <code>INSERT</code>.</li>
+  <li>O que é atraso de replicação e como medi-lo em bytes e em tempo.</li>
+  <li>Como ler <code>pg_stat_replication</code> no primário e <code>pg_is_in_recovery()</code> em qualquer um.</li>
+  <li>Replicação síncrona e assíncrona: o que muda na hora do <code>COMMIT</code>.</li>
+  <li>O que a réplica pode e o que ela não pode fazer.</li>
+</ul>
+</div>
+
+<h2>1. A cena: duas máquinas, um banco</h2>
+
+<p>Até a semana passada tudo rodava numa máquina só. O caixa da padaria gravava pedidos, e o site
+consultava os preços no mesmo banco. Quando a Ana abria um relatório pesado, o caixa ficava lento;
+quando ela fazia uma atualização de versão, o site saía do ar. Duas coisas diferentes disputando o mesmo
+lugar.</p>
+
+<p>A solução tem nome e é antiga: uma máquina manda, a outra copia. A que manda recebe as escritas
+(<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>) e se chama <strong>primário</strong>. A
+que copia se chama <strong>réplica</strong> ou <em>standby</em>, e serve para ler. O site e os
+relatórios vão para a réplica; o caixa continua no primário. Se o primário cair, a réplica está ali,
+com quase tudo — e é o assunto da aula de alta disponibilidade.</p>
+
+<p>O detalhe que faz a mágica é que a réplica não recebe comandos SQL. Ela recebe o <strong>WAL</strong>,
+o diário que você conheceu na aula de point-in-time, e o aplica página por página. É replicação
+<em>física</em>: a réplica é uma cópia byte a byte do primário, no mesmo formato, na mesma versão. Não
+há tradução de comandos no caminho, e é por isso que ela é tão fiel.</p>
+
+<h2>2. O WAL viajando: streaming e arquivamento</h2>
+
+<p>Há duas formas de levar o diário para outro lugar, e elas não competem. O <strong>arquivamento</strong>
+copia cada segmento fechado para um diretório, e serve para restauração point-in-time. O
+<strong>streaming</strong> mantém uma conexão aberta: o primário envia cada registro de WAL assim que ele
+é escrito, e a réplica aplica em seguida. Um é lote, o outro é torneira.</p>
+
+<p>No primário, quem empurra é um processo chamado <em>walsender</em>; na réplica, quem recebe e aplica é
+o <em>walreceiver</em>. Para ligar a torneira, três configurações importam:
+<code>wal_level = replica</code> (o padrão), permissão para os processos de envio e o
+<code>hot_standby = on</code> na réplica, que permite consultá-la enquanto ela aplica o diário. Depois
+disso, a réplica nasce de uma base backup e sobe em modo de recuperação contínua.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Streaming, arquivamento e replicação lógica</caption>
+<thead><tr><th>Pergunta</th><th>Streaming</th><th>Arquivamento</th><th>Lógica</th></tr></thead>
+<tbody>
+<tr><td>O que viaja</td><td>o WAL, em tempo real</td><td>segmentos fechados, de 16 MB</td><td>as mudanças de tabelas escolhidas</td></tr>
+<tr><td>Atraso típico</td><td>milissegundos</td><td>minutos</td><td>segundos</td></tr>
+<tr><td>Dá para consultar o destino?</td><td>sim, com <code>hot_standby</code></td><td>só depois de restaurar</td><td>sim, e até escrever</td></tr>
+<tr><td>Serve para</td><td>alta disponibilidade e leitura</td><td>point-in-time recovery</td><td>migrar entre versões e integrar sistemas</td></tr>
+<tr><td>Versões iguais?</td><td>obrigatório</td><td>obrigatório</td><td>pode diferir</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A replicação lógica é a terceira coluna e merece uma frase: em vez de copiar páginas, ela copia
+<em>linhas</em> — o resultado dos comandos — e por isso pode ir para outra versão do PostgreSQL e para
+uma tabela só. É útil para migração e integração, mas não substitui a física quando o assunto é ter uma
+cópia idêntica do banco inteiro pronta para assumir.</p>
+
+<h2>3. A réplica responde leitura, não escrita</h2>
+
+<p>Quem entra numa réplica precisa saber disto antes de qualquer coisa: ela está em
+<em>recuperação contínua</em>. O banco está sempre aplicando registros do diário, e nesse estado o
+PostgreSQL não aceita escrita — nem <code>INSERT</code>, nem <code>UPDATE</code>, nem
+<code>CREATE TABLE</code>. A mensagem é clara:</p>
+
+<pre class="term">loja=# insert into produtos (nome, categoria, preco)
+loja-# values ('Pão de mel', 'padaria', 5.00);
+ERROR:  cannot execute INSERT in a read-only transaction</pre>
+
+<p>A transcrição acima é de um servidor real. Repare que o erro não é de permissão: mesmo o superusuário
+leva essa mensagem, porque o modo somente-leitura não é uma regra de acesso, é o estado do banco. Se a
+sua aplicação caiu nesse erro, o problema não está no <code>GRANT</code>: alguém apontou uma escrita
+para a réplica.</p>
+
+<div class="trypg" data-goal="texto:em_recuperacao;;texto:replicas">
+  <p class="try-task">Descubra em que papel este servidor está e quantas réplicas estão conectadas a
+  ele. A consulta do editor só responde a primeira pergunta.</p>
+<pre class="sql">select pg_is_in_recovery()
+       as em_recuperacao;</pre>
+<pre class="out">
+em_recuperacao
+--------------
+f
+(1 row)
+</pre>
+<pre class="solucao">select pg_is_in_recovery()
+       as em_recuperacao;
+select count(*) as replicas
+from pg_stat_replication;</pre>
+</div>
+
+<p>A primeira resposta é <code>f</code>: falso, este não está em recuperação, logo é o primário. A
+segunda é <code>0</code>: nenhuma réplica conectada — o que faz sentido num servidor sozinho. Num
+primário de produção com uma réplica, esse número seria 1, e a visão <code>pg_stat_replication</code>
+teria uma linha por réplica, com o estado (<code>streaming</code>), os LSNs de envio e de aplicação e o
+tempo de atraso.</p>
+
+<h2>4. O atraso: bytes, segundos e a conta do LSN</h2>
+
+<p>Réplica não é sinônimo de instantâneo. O primário escreve, envia, a réplica recebe e aplica; entre
+uma coisa e outra existe distância, e essa distância se chama <strong>atraso</strong> (ou
+<em>lag</em>). Ele aparece de duas formas: em bytes de diário e em tempo. As duas têm a mesma origem e
+respondem a perguntas diferentes.</p>
+
+<p>Em bytes, o atraso é a diferença entre o LSN atual do primário e o último LSN que a réplica aplicou.
+A função <code>pg_wal_lsn_diff</code> faz essa conta e devolve o resultado em bytes; o valor é positivo
+quando o primeiro argumento está à frente do segundo. Em tempo, o campo <code>replay_lag</code> da
+visão <code>pg_stat_replication</code> já traz o intervalo pronto, medido entre o envio e a aplicação.</p>
+
+<div class="trypg" data-goal="texto:104">
+  <p class="try-task">O primário está no LSN <code>0/0175C238</code> e a réplica aplicou até
+  <code>0/0175C1D0</code>. Calcule o atraso em bytes — a consulta do editor está comparando o mesmo
+  ponto duas vezes e sempre devolve zero.</p>
+<pre class="sql">select pg_wal_lsn_diff(
+         '0/0175C1D0',
+         '0/0175C1D0') as atraso;</pre>
+<pre class="out">
+atraso
+------
+     0
+(1 row)
+</pre>
+<pre class="solucao">select pg_wal_lsn_diff(
+         '0/0175C238',
+         '0/0175C1D0') as atraso;</pre>
+</div>
+
+<p>O resultado é <code>104</code>. Parece pouco, e é: 104 bytes de diário são menos de um segundo de
+trabalho. Mas o número sozinho não diz se está tudo bem. Cem bytes num site de consulta são normais;
+cem megabytes significam que a réplica está com minutos de atraso, e que quem lê nela está vendo o
+passado. Por isso o atraso em bytes é sempre lido junto com o tempo e com o volume de escrita do
+momento.</p>
+
+<p>Há duas causas comuns para o atraso crescer. A primeira é rede ou disco lento entre os dois. A
+segunda é mais sutil: numa réplica que aceita consultas, o replay às vezes <em>espera</em> uma consulta
+longa terminar para poder aplicar uma mudança que a afetaria. Esse comportamento é controlado por
+parâmetros como <code>max_standby_streaming_delay</code>, e é o motivo de relatório pesado na réplica
+virar atraso para todo mundo.</p>
+
+<h2>5. O inventário e a conta por réplica</h2>
+
+<p>Com uma réplica, dá para olhar a visão. Com cinco, o plantão precisa de uma consulta só. Uma prática
+comum é guardar o último LSN de cada réplica numa tabela — o coletor de monitoramento atualiza a cada
+minuto — e calcular o atraso de todas de uma vez. É o mesmo cálculo de antes, agora em linha.</p>
+
+<div class="trypg" data-goal="existe:tabela:replicas;;conta:select * from replicas=2;;valor:select pg_wal_lsn_diff('0/0175C238', ultimo_lsn) from replicas where nome = 'padaria-2'=104;;texto:atraso">
+  <p class="try-task">A tabela <code>replicas</code> já tem as duas cópias e o LSN de cada uma, mas a
+  consulta só mostra os nomes. Mostre também o atraso em bytes de cada réplica, comparando com o LSN
+  atual do primário, <code>0/0175C238</code>.</p>
+<pre class="sql">create table replicas (
+  nome text primary key,
+  ultimo_lsn pg_lsn not null
+);
+insert into replicas values
+  ('padaria-2', '0/0175C1D0'),
+  ('padaria-3', '0/0175C1A0');
+select nome from replicas
+order by nome;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+nome
+---------
+padaria-2
+padaria-3
+(2 rows)
+</pre>
+<pre class="solucao">create table replicas (
+  nome text primary key,
+  ultimo_lsn pg_lsn not null
+);
+insert into replicas values
+  ('padaria-2', '0/0175C1D0'),
+  ('padaria-3', '0/0175C1A0');
+select nome,
+       pg_wal_lsn_diff(
+         '0/0175C238',
+         ultimo_lsn) as atraso
+from replicas
+order by nome;</pre>
+</div>
+
+<p>A resposta tem duas linhas: <code>padaria-2</code> com 104 bytes e <code>padaria-3</code> com 152.
+A segunda está mais atrasada. Com essa tabela e um alerta simples — “avise se o atraso passar de 10 MB”
+—, o plantão vê o problema antes de o site mostrar preço velho.</p>
+
+<p>Duas variações aparecem em produção e vale reconhecer. A primeira é a <strong>replicação em
+cascata</strong>: uma réplica repassa o diário para outra, o que economiza banda do primário quando há
+muitas cópias. A segunda é o <strong>slot de replicação</strong>, um marcador que diz ao primário “não
+jogue fora o WAL antes de a réplica confirmar”. Ele evita o buraco no diário, mas transfere o risco para
+o disco: se a réplica sumir, o primário guarda WAL para sempre e enche. Slot é remédio com bula.</p>
+
+<h2>6. Síncrono ou assíncrono</h2>
+
+<p>Por padrão, a replicação é <strong>assíncrona</strong>: o <code>COMMIT</code> termina quando o
+primário gravou o WAL no próprio disco, sem esperar a réplica. É rápido e tem um risco claro — se o
+primário pegar fogo um milissegundo depois do commit, a transação pode não ter chegado à réplica, e
+alguém perde um pedido.</p>
+
+<p>A replicação <strong>síncrona</strong> inverte a espera: o commit só termina depois que a réplica
+confirmou que recebeu (e, conforme a configuração, aplicou) o registro. Ela é ligada com
+<code>synchronous_standby_names</code> apontando para uma ou mais réplicas. O preço é o tempo: cada
+commit passa a incluir a ida e a volta pela rede, e se a réplica sumir, o primário fica esperando — a
+menos que você configure um quórum, assunto da próxima aula.</p>
+
+<pre class="file" data-file="postgresql.conf"># no primário
+synchronous_standby_names = 'replica-padaria'
+synchronous_commit = 'on'
+
+# no primário, quando a espera não pode travar tudo
+synchronous_commit = 'local'</pre>
+
+<p>O valor <code>local</code> é um meio-termo útil: o commit espera o disco local, mas não a réplica.
+Com ele, a latência não depende da rede e o risco volta a existir — é uma escolha de negócio, não de
+tecnologia. O que não dá é querer durabilidade garantida e latência de milissegundo sem pagar por
+quórum.</p>
+
+<p>Quando há mais de uma réplica, o <code>synchronous_standby_names</code> aceita uma lista e uma regra
+de quórum: <code>ANY 1 (replica-1, replica-2)</code> quer dizer “pelo menos uma dessas duas confirme”.
+É o que impede que a queda de uma réplica trave as escritas do primário. A conta é sempre a mesma:
+quantas cópias precisam confirmar para o dado estar seguro, e quantas podem cair sem parar o caixa.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O site começou a mostrar preço de ontem</p>
+<p>A réplica estava 40 minutos atrás e o site lia dela. A causa não era rede: um relatório de fechamento
+rodava na réplica e segurava o replay, porque uma das consultas usava uma tabela que o diário precisava
+alterar. O conserto tem duas partes: limitar o tempo das consultas na réplica
+(<code>statement_timeout</code>) e monitorar o atraso para saber antes do cliente. Em casos assim,
+<code>hot_standby_feedback</code> também entra na conversa: ele evita que o primário remova versões que
+a réplica ainda está usando, ao custo de segurar o vacuum.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A aplicação tentou escrever na réplica</p>
+<p>Depois de separar leitura e escrita, alguém apontou a importação de produtos para a réplica “só para
+testar” e recebeu <code>cannot execute INSERT in a read-only transaction</code>. O erro é bom: ele
+impede dados divergentes. O conserto é de arquitetura — no código, a conexão de escrita aponta para o
+primário; o balanceador só manda <code>SELECT</code> para a réplica. Vale conferir também se o pool de
+conexões não está misturando os dois papéis.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O WAL acumulou no disco do primário</p>
+<p>A réplica caiu na sexta e ninguém percebeu. O primário continuou escrevendo, e o WAL que era para ser
+enviado ficou retido. No domingo, o disco encheu. É por isso que o monitoramento olha o
+<code>pg_stat_replication</code> e o espaço em disco juntos: uma réplica parada é um problema de disco
+no primário, e não apenas de leitura. Um <em>slot</em> de replicação pode segurar o WAL de propósito;
+sem slot, o primário recicla o que não foi enviado — e a réplica, ao voltar, precisa de base backup nova.</p>
+</div>
+
+<h2>8. O que a réplica pode e o que não pode</h2>
+
+<p>A lista é curta e vale colar no monitor. Do lado do que pode: consultas, relatórios, leitura para o
+site, índices já criados e funções que só leem. Do lado do que não pode: qualquer escrita, sequência
+avançando por <code>nextval</code>, <code>CREATE INDEX</code>, <code>VACUUM</code> e comandos de
+manutenção. O banco inteiro está em recuperação — qualquer coisa que mude uma página é recusada.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que a réplica aceita e o que ela recusa</caption>
+<thead><tr><th>Comando</th><th>Na réplica</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td><code>SELECT</code></td><td>aceita</td><td>é para isso que ela existe</td></tr>
+<tr><td><code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code></td><td>recusa</td><td>o banco está aplicando o diário do primário</td></tr>
+<tr><td><code>CREATE TABLE</code>, <code>ALTER</code></td><td>recusa</td><td>mudança de estrutura vem do primário</td></tr>
+<tr><td><code>nextval()</code></td><td>recusa</td><td>sequência é escrita</td></tr>
+<tr><td><code>CREATE INDEX</code>, <code>VACUUM</code></td><td>recusa</td><td>manutenção acontece no primário</td></tr>
+<tr><td>Transação só de leitura</td><td>aceita</td><td><code>BEGIN</code> com <code>SELECT</code> funciona</td></tr>
+<tr><td><code>pg_stat_replication</code></td><td>vazia</td><td>quem tem réplicas é o primário</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Para saber onde você está, um comando só: <code>select pg_is_in_recovery();</code>. <code>f</code>
+significa primário; <code>t</code>, réplica. Num primário, a visão <code>pg_stat_replication</code>
+mostra quem está conectado. A transcrição abaixo é de um servidor real, com uma réplica em streaming:</p>
+
+<pre class="term">loja=# select application_name, state,
+loja-#        replay_lag
+loja-# from pg_stat_replication;
+ application_name | state     | replay_lag
+------------------+-----------+------------
+ replica-padaria  | streaming | 00:00:00.02
+(1 row)</pre>
+
+<p>Três colunas e três leituras. <code>application_name</code> é o nome que a réplica se deu ao
+conectar; <code>state</code> igual a <code>streaming</code> quer dizer que a torneira está aberta;
+<code>replay_lag</code> de 20 milissegundos é o atraso entre o envio e a aplicação. Se o estado mudar
+para <code>catchup</code>, a réplica está correndo atrás do prejuízo; se a linha desaparecer, ela
+desconectou.</p>
+
+<dl class="anatomy">
+<dt>primário</dt>
+<dd>O servidor que aceita escrita. É a fonte da verdade do cluster.</dd>
+<dt>réplica</dt>
+<dd>A cópia que aplica o WAL do primário e responde leitura.</dd>
+<dt>walsender</dt>
+<dd>O processo do primário que envia o diário para cada réplica conectada.</dd>
+<dt>walreceiver</dt>
+<dd>O processo da réplica que recebe o diário e o entrega para o replay.</dd>
+<dt>LSN</dt>
+<dd>O endereço dentro do WAL. Comparar LSNs é como se mede o atraso em bytes.</dd>
+<dt>replay_lag</dt>
+<dd>O atraso em tempo entre o envio e a aplicação, já calculado pela visão de replicação.</dd>
+</dl>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana vai escrever a consulta que o monitoramento dela chama a cada minuto. Ela quer uma linha por
+réplica, com o nome e o atraso em bytes em relação ao primário. A parte fácil é a função
+<code>pg_wal_lsn_diff</code>; a parte que ela precisa lembrar é qual coluna da visão representa “até
+onde a réplica aplicou”.</p>
+
+<p>São três colunas parecidas, e a diferença entre elas é justamente o que se está medindo:
+<code>sent_lsn</code> é o que o primário já mandou, <code>flush_lsn</code> é o que a réplica já gravou
+no disco dela e <code>replay_lsn</code> é o que já foi aplicado nas páginas. Para o site, o que importa
+é o último: é ele que diz o que a consulta vai enxergar.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta de atraso</p>
+<div class="ex-code">select application_name,
+       pg_wal_lsn_diff(
+         pg_current_wal_lsn(),
+         <input data-answer="replay_lsn">) as atraso
+from pg_stat_replication;</div>
+<p class="ex-dica">Dica: é a coluna do que já foi <em>aplicado</em>, e não a do que foi enviado. O nome
+tem “replay” no começo e “lsn” no fim.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Replicação física é uma cópia contínua do banco, alimentada pelo WAL. O primário recebe as escritas e
+envia; a réplica recebe, aplica e responde leitura. O atraso existe sempre e é medido em bytes
+(<code>pg_wal_lsn_diff</code>) e em tempo (<code>replay_lag</code>). A réplica não aceita escrita, e isso
+é proteção, não defeito.</p>
+
+<p>Uma última ideia que fecha o assunto: a réplica não é uma máquina de reserva parada esperando a
+tragédia. Ela trabalha — atende relatório, painel, consulta de conferência — e é esse uso que paga o
+segundo servidor. Só que ela atende o que lê, nunca o que escreve, e vive alguns milissegundos atrás do
+primário por desenho. Quem entende isso para de pedir escrita na réplica e começa a perguntar, em vez
+disso, quanto atraso é aceitável para o relatório de amanhã.</p>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. O que a réplica faz com um <code>INSERT</code>?</p>
+<label><input type="radio" name="q1"> recusa, com <code>cannot execute INSERT in a read-only transaction</code></label>
+<label><input type="radio" name="q1"> aceita e envia a mudança para o primário</label>
+<label><input type="radio" name="q1"> aceita, mas só se o usuário for superusuário</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Onde se vê o atraso das réplicas?</p>
+<label><input type="radio" name="q2"> em <code>pg_stat_activity</code>, na coluna <code>state</code></label>
+<label><input type="radio" name="q2"> em <code>pg_stat_user_tables</code>, na coluna <code>n_live_tup</code></label>
+<label><input type="radio" name="q2"> no primário, em <code>pg_stat_replication</code>, comparando LSNs ou lendo <code>replay_lag</code></label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Qual é o efeito da replicação síncrona?</p>
+<label><input type="radio" name="q3"> o primário deixa de escrever WAL, e só a réplica escreve</label>
+<label><input type="radio" name="q3"> o <code>COMMIT</code> espera a réplica confirmar, ao custo de latência</label>
+<label><input type="radio" name="q3"> a réplica passa a aceitar escrita para dividir a carga</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Replicação no PostgreSQL é uma cópia física contínua: o primário gera WAL, o <em>walsender</em> envia,
+o <em>walreceiver</em> recebe e aplica. A réplica fica em recuperação contínua, responde leitura e recusa
+qualquer escrita — o que mantém as duas cópias idênticas. O <code>wal_level = replica</code> e o
+<code>hot_standby = on</code> são as chaves de configuração; o streaming é a torneira e o arquivamento é
+o lote, e os dois convivem.</p>
+
+<p>O atraso é a distância entre o primário e a réplica, medida em bytes com
+<code>pg_wal_lsn_diff</code> e em tempo com <code>replay_lag</code>. Monitorar as duas coisas, e não só
+o “está conectada?”, é o que evita o site mostrar preço velho. E <code>select
+pg_is_in_recovery();</code> é o primeiro comando a rodar quando você não sabe em qual servidor está: ele
+responde em uma letra.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

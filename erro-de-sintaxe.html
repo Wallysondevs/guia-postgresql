@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Erro de sintaxe | Guia PostgreSQL</title>
+<meta name="description" content="Erro de sintaxe no PostgreSQL: ler o LINE e o caret, o token anterior ao caret, os erros de vírgula, aspas e parênteses, e um método para consertar sem chutar.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Erro de <span class="hl">sintaxe</span></h1>
+<p class="intro">A Ana já escreve <code>SELECT</code>, <code>WHERE</code> e <code>ORDER BY</code> sem pensar.
+Mas nesta terça o terminal devolveu uma frase em inglês, duas linhas de código e um acento circunflexo
+apontando para o lugar exato do problema. O banco não estava com raiva: ele estava dizendo, com precisão de
+compilador, que não conseguiu entender a frase. Esta aula é sobre ler essa resposta — o
+<code>ERROR</code>, o <code>LINE</code> e o caret — e sobre os cinco ou seis erros de sintaxe que todo mundo
+comete pelo resto da vida.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Ler a mensagem inteira: <code>ERROR</code>, <code>LINE</code>, o caret e o <code>DETAIL</code>.</li>
+  <li>Por que o caret aponta para o token <em>seguinte</em> ao culpado.</li>
+  <li>Os erros de vírgula: faltando, sobrando e no lugar errado.</li>
+  <li>Aspas simples para texto, aspas duplas para nome de objeto.</li>
+  <li>O que <code>syntax error at end of input</code> quer dizer.</li>
+  <li>Um método de conserto que não depende de chutar até funcionar.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o pedido que não sai</h2>
+
+<p>O PostgreSQL não adivinha. Ele recebe o texto do comando, divide em pedaços (as palavras, os números, as
+aspas, as vírgulas), monta uma árvore e só então executa. Se algum pedaço não encaixa na gramática, ele para
+antes de tocar em qualquer dado e responde com um erro de sintaxe. Nada foi lido, nada foi escrito: o banco
+recusou a frase inteira.</p>
+
+<p>Isso é uma boa notícia, e vale dizer em voz alta: erro de sintaxe é o mais seguro de todos. Ele nunca
+deixou dado pela metade. Diferente de um <code>UPDATE</code> sem <code>WHERE</code> (que muda tudo) ou de um
+<code>INSERT</code> que viola uma regra no meio de uma carga (que pode deixar metade das linhas gravadas),
+aqui o servidor simplesmente não começou.</p>
+
+<p>O problema é que a mensagem vem em inglês, curta, e com uma setinha que parece apontar para o lugar
+errado. A Ana já perdeu meia hora discutindo com o caret antes de descobrir que ele estava certo — só não
+apontava para o que ela imaginava. Ler a mensagem com o método certo transforma meia hora em trinta
+segundos.</p>
+
+<h2>2. A anatomia da mensagem</h2>
+
+<p>Antes de consertar qualquer coisa, vale separar a mensagem em pedaços. Ela tem sempre a mesma forma, e
+cada pedaço responde a uma pergunta diferente: o que, onde, e às vezes por quê. O painel desta página mostra
+exatamente essa forma, porque ele roda o PostgreSQL de verdade.</p>
+
+<dl class="anatomy">
+<dt><code>ERROR:</code></dt>
+<dd>A gravidade. <code>ERROR</code> cancela o comando; <code>WARNING</code> só avisa e segue;
+<code>NOTICE</code> é conversa. Em 99% dos casos que você vai ver, é <code>ERROR</code>.</dd>
+<dt>a frase em inglês</dt>
+<dd>O diagnóstico, do parser ou do executor. <code>syntax error at or near "x"</code> quer dizer “parei de
+entender no <code>x</code>”; <code>column "y" does not exist</code> quer dizer “essa coluna não existe”.</dd>
+<dt><code>LINE n:</code></dt>
+<dd>Repete a linha <code>n</code> do comando que você enviou — e não a linha do arquivo. Num comando de cinco
+linhas, o erro pode estar na três.</dd>
+<dt>o caret (<code>^</code>)</dt>
+<dd>A coluna, dentro daquela linha, onde o parser parou. É o pedaço mais útil e o mais mal interpretado da
+mensagem.</dd>
+<dt><code>DETAIL:</code></dt>
+<dd>Um detalhe que só alguns erros trazem: qual linha da tabela, qual chave, qual valor. Em erro de sintaxe
+costuma não vir.</dd>
+<dt><code>HINT:</code></dt>
+<dd>A sugestão do servidor. Quando aparece, leia: ele costuma dizer o que fazer, como “you might need to add
+explicit type casts”.</dd>
+</dl>
+
+<p>A ordem importa. Primeiro você lê a frase e descobre a <em>família</em> do erro. Depois olha o
+<code>LINE</code> e o caret para descobrir <em>onde</em>. Só então mexe no texto. Quem faz o contrário —
+mexe primeiro, roda de novo, mexe outra vez — passa a tarde trocando parafuso no lugar errado.</p>
+
+<h2>3. O caret e o token anterior</h2>
+
+<p>Aqui está o mal-entendido número um. O caret não aponta para o culpado: ele aponta para o primeiro token
+que o parser não conseguiu encaixar na gramática. Quando sobra uma palavra, o problema costuma estar
+<strong>antes</strong> dela. A caixa abaixo tem um exemplo clássico: falta uma vírgula na lista de
+colunas.</p>
+
+<div class="trypg" data-goal="texto:(4 rows);;texto:padaria">
+  <p class="try-task">Rode como está e leia a mensagem. O caret aponta para <code>from</code>, mas o que falta
+  é uma vírgula. Conserte a lista de colunas e rode de novo: têm de aparecer quatro linhas.</p>
+<pre class="sql">select nome, from produtos;</pre>
+<pre class="out">
+ERROR:  syntax error at or near "from"
+LINE 1: select nome, from produtos
+                     ^
+</pre>
+<pre class="solucao">select nome, categoria from produtos;</pre>
+</div>
+
+<p>O parser leu <code>select nome</code>, viu a vírgula, entendeu “agora vem outra coluna” e encontrou
+<code>from</code>. Uma palavra que nunca pode ser o nome de uma coluna. Então ele parou ali e reclamou dali.
+O culpado, porém, é a vírgula que sobrou: com ela, a frase ficou prometendo uma segunda coluna que não
+existe.</p>
+
+<p>A regra prática, que resolve a maioria dos casos: <strong>olhe um token para trás do caret</strong>. Se
+embaixo do caret está <code>from</code>, suspeite da vírgula antes. Se está <code>values</code>, suspeite do
+parêntese antes. Se está um número, suspeite da palavra antes dele. E quando o caret aponta para algo que
+parece perfeitamente válido, é quase certo que o problema é o vizinho da esquerda.</p>
+
+<p>O contrário também acontece: vírgula sobrando. Duas vírgulas seguidas produzem
+<code>syntax error at or near ","</code> com o caret exatamente no segundo sinal. Nesse caso o caret acerta o
+culpado — e o conserto é apagar um dos dois.</p>
+
+<h2>4. Aspas: texto entre simples, nome entre duplas</h2>
+
+<p>O SQL tem dois tipos de aspas e eles não são intercambiáveis. As <strong>simples</strong> delimitam texto:
+<code>'Pão francês'</code> é um valor. As <strong>duplas</strong> delimitam o nome de um objeto — tabela,
+coluna, schema — e são raramente necessárias, porque nomes sem espaço e sem maiúscula funcionam sem elas.
+Trocar uma pela outra produz um erro que assusta, porque a mensagem fala de coluna e você jurou que escreveu
+um valor.</p>
+
+<div class="trypg" data-goal="texto:0.90;;texto:(1 row)">
+  <p class="try-task">A consulta procura o pão usando aspas duplas. Rode, leia o erro e troque pelas aspas
+  certas para texto: o resultado tem de trazer o preço 0.90.</p>
+<pre class="sql">select nome, preco
+from produtos
+where nome = "Pão francês";</pre>
+<pre class="out">
+ERROR:  column "Pão francês" does not exist
+LINE 3: where nome = "Pão francês"
+                     ^
+</pre>
+<pre class="solucao">select nome, preco
+from produtos
+where nome = 'Pão francês';</pre>
+</div>
+
+<p>A mensagem é <code>column "Pão francês" does not exist</code>. Repare: o servidor não reclamou de aspas,
+reclamou de coluna. Para ele, você pediu “compare a coluna <code>nome</code> com a coluna
+<code>Pão francês</code>” — e essa segunda coluna não existe. Faz sentido: aspas duplas são nome de coisa,
+não valor de coisa.</p>
+
+<p>Há um terceiro caso, que é quando o texto contém uma aspa simples: o nome <em>D'Ávila</em>, por exemplo.
+Aí você duplica a aspa dentro do texto — <code>'D''Ávila'</code> — e o banco entende que é uma aspa literal,
+não o fim do valor. Esquecer isso produz uma mensagem diferente e mais confusa, a de string não terminada,
+que a próxima seção mostra.</p>
+
+<h2>5. O fim do comando: <code>at end of input</code></h2>
+
+<p>Existe uma família de erros que não aponta para um token, e sim para o vazio: o comando terminou antes de
+a frase ficar completa. A mensagem é <code>syntax error at end of input</code>, e o caret aparece no fim da
+linha, depois do último caractere. Quem lê “end of input” e procura um erro no fim do texto perde tempo: o
+que falta está no meio, e o fim é só onde a falta foi notada.</p>
+
+<p>Os casos mais comuns são três. Uma condição sem valor: <code>where preco &gt; ;</code> — falta o número.
+Uma cláusula sem argumento: <code>order by ;</code> ou <code>group by ;</code> — falta a coluna. E uma
+expressão cortada no meio: <code>where id = ;</code>. Nos três, o conserto é completar a frase, não mexer no
+ponto e vírgula.</p>
+
+<p>Quem digita no psql vê essa história acontecer antes do erro. Quando falta a aspa de fechamento, o
+cliente muda o prompt e continua esperando — o servidor ainda não recebeu nada, porque o comando não
+terminou. A transcrição abaixo é de uma sessão real, com a aspa faltando de propósito:</p>
+
+<pre class="term">loja=# select nome from produtos where nome = 'Pão francês;
+loja'# ;
+loja'# ^C
+loja=#</pre>
+
+<p>O <code>'</code> que aparece no prompt (<code>loja'#</code>) é o psql avisando “estou dentro de um texto”.
+O ponto e vírgula digitado na segunda linha não resolveu, porque dentro de um texto ele é só um caractere
+comum. O <code>^C</code> é o <kbd>Ctrl</kbd>+<kbd>C</kbd>, que cancela o que está no buffer e devolve o
+prompt sem enviar nada ao servidor. É a saída de emergência mais útil do psql.</p>
+
+<p>Um quarto caso, que confunde muito, é a aspa simples que não fecha. O comando
+<code>select 'Pão from produtos;</code> produz <code>unterminated quoted string at or near
+"'Pão from produtos;"</code> — e o caret fica embaixo da aspa de abertura. O servidor leu tudo o que veio
+depois como se fosse parte do texto, porque para ele o texto ainda não tinha acabado. É por isso que a
+mensagem cita a linha inteira entre aspas: ela é toda “o texto” na visão do parser.</p>
+
+<h2>6. Parênteses, listas e o <code>LINE 5</code></h2>
+
+<p>Comando de várias linhas é onde o <code>LINE</code> ganha o salário. O psql envia o bloco inteiro, o
+servidor conta as linhas e devolve o número da que quebrou — que pode ser a quinta, quando você estava
+olhando a primeira. A caixa abaixo tem um <code>INSERT</code> com quatro valores e uma lista de três
+colunas.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select estoque from produtos where nome = 'Pão de queijo'=30">
+  <p class="try-task">Rode e leia: o erro está na linha 5. Conserte a lista de colunas para casar com os
+  quatro valores e cadastre o pão de queijo com 30 unidades.</p>
+<pre class="sql">insert into produtos
+  (nome, categoria, preco)
+values
+  ('Pão de queijo', 'padaria',
+   4.50, 30);</pre>
+<pre class="out">
+ERROR:  INSERT has more expressions than target columns
+LINE 5:    4.50, 30)
+                 ^
+</pre>
+<pre class="solucao">insert into produtos
+  (nome, categoria, preco, estoque)
+values
+  ('Pão de queijo', 'padaria',
+   4.50, 30);</pre>
+</div>
+
+<p>A mensagem foi <code>INSERT has more expressions than target columns</code>, com o caret embaixo do
+<code>30</code> e <code>LINE 5</code> — porque o <code>30</code> está na quinta linha do comando. Repare que
+a mensagem nem fala em sintaxe: é uma checagem de contagem que o parser faz depois de montar a lista. Quatro
+valores, três colunas. O conserto pode ser acrescentar a coluna que falta ou tirar o valor que sobra; qual
+dos dois está certo depende do que você queria fazer.</p>
+
+<p>O inverso tem mensagem espelhada: <code>INSERT has more target columns than expressions</code>, quando a
+lista de colunas é maior que a de valores. E o caso mais comum de todos, o parêntese que não fecha, dá
+<code>syntax error at or near "values"</code> — porque o parser ainda está dentro do parêntese quando
+encontra a palavra <code>values</code>, e ali ela não podia estar.</p>
+
+<p>Um método barato para esse tipo de erro: conte os parênteses da linha. Se abriu dois e fechou um, o
+problema está antes do caret. Se a lista de colunas tem três nomes, os valores têm de ter três itens na
+mesma ordem — e é essa conferência, item por item, que o servidor faz por você e devolve em uma frase.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<p>Antes dos três cenários, uma diferença que confunde na hora do aperto: quando o comando vem de um arquivo,
+o psql acrescenta o próprio prefixo à mensagem. A transcrição abaixo é de um servidor real, com
+<code>relatorio.sql</code> guardando duas linhas:</p>
+
+<pre class="term">ana@notebook:~$ psql -d loja -f relatorio.sql
+psql:relatorio.sql:2: ERROR:  syntax error at or near "from"
+LINE 1: select nome, from produtos
+                     ^</pre>
+
+<p>Repare nos dois números: <code>relatorio.sql:2</code> é a linha <em>do arquivo</em> (a segunda, onde está o
+comando quebrado), e <code>LINE 1</code> é a linha <em>do comando</em> — o comando tem uma linha só, mesmo
+estando na linha 2 do arquivo. É por isso que os dois discordam com tanta frequência em arquivos com
+comentários e espaços em branco.</p>
+
+<div class="cenario">
+<p class="cen-titulo">O comando que “não faz nada”</p>
+<p>A Ana digitou o <code>SELECT</code>, apertou Enter e o cursor só desceu uma linha. Não houve erro nem
+resposta. O prompt tinha mudado de <code>loja=#</code> para <code>loja-#</code>: falta o ponto e vírgula. O
+servidor não recebeu nada ainda — não é lentidão, é o psql esperando o fim da frase. Digitar
+<code>;</code> e Enter resolve.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O erro que só aparece no arquivo</p>
+<p>Rodando na mão, a consulta funcionava. Salva em <code>relatorio.sql</code> e executada com
+<code>\i</code>, deu erro. O motivo quase sempre é o mesmo: uma linha que termina em
+<code>--</code> comentário e engole a continuação, ou uma quebra de linha no meio de um texto entre aspas. O
+psql mostra <code>psql:relatorio.sql:7: ERROR:</code> e aí você sabe que o problema é a linha 7 do arquivo —
+não do seu comando.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Colou do site e veio com aspas “bonitas”</p>
+<p>Copiar de um blog, de um PDF ou do Word traz aspas curvas (<code>“assim”</code>), travessão e espaço
+inseparável. O parser não conhece nada disso: para ele, <code>“</code> é um caractere comum. O erro aparece
+como <code>syntax error at or near "“"</code>, e a solução é reescrever o trecho no teclado, não “arrumar”
+no olho.</p>
+</div>
+
+<h2>8. Como consertar sem chutar</h2>
+
+<p>Existe um método, e ele é chato de propósito. Primeiro: leia a família do erro na frase. Segundo: vá para
+a linha que o <code>LINE</code> indica. Terceiro: conte a partir do caret, olhando o token anterior. Quarto:
+olhe <em>apenas</em> aquele trecho — não reescreva a consulta inteira. Quinto: rode de novo. Se o erro mudou
+de lugar, você avançou; se ficou igual, você mexeu no lugar errado.</p>
+
+<p>Esse último ponto é o mais útil e o menos óbvio. O erro é um indicador de progresso: quando ele muda, seu
+conserto fez efeito, mesmo que ainda não tenha resolvido. Quando ele não muda nem de coluna, desfaça — a
+mudança não tocou no problema. E quando ele muda para outra família (de sintaxe para tipo, por exemplo),
+você terminou uma etapa e começou a seguinte.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As mensagens de sintaxe mais comuns e o que fazer com cada uma</caption>
+<thead><tr><th>Cenário</th><th>Mensagem</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td>vírgula sobrando na lista</td><td><code>syntax error at or near "from"</code></td><td>tirar a vírgula
+antes do <code>from</code></td></tr>
+<tr><td>vírgula duplicada</td><td><code>syntax error at or near ","</code></td><td>apagar uma das
+duas</td></tr>
+<tr><td>parêntese da lista não fechou</td><td><code>syntax error at or near "values"</code></td><td>contar os
+parênteses e fechar</td></tr>
+<tr><td>condição ou cláusula cortada</td><td><code>syntax error at end of input</code></td><td>completar o
+valor ou a coluna que falta</td></tr>
+<tr><td>aspas duplas no lugar de texto</td><td><code>column "x" does not exist</code></td><td>trocar por aspas
+simples</td></tr>
+<tr><td>aspa simples sem par</td><td><code>unterminated quoted string</code></td><td>fechar a aspa (ou
+duplicar a interna)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma nota sobre o <code>LINE</code> que economiza confusão: ele conta as linhas do <em>comando</em>, não do
+arquivo. Se você mandou cinco linhas de uma vez, o <code>LINE 3</code> é a terceira dessas cinco. Se o
+comando veio de um arquivo, o psql acrescenta o prefixo <code>psql:arquivo.sql:</code> com a linha do arquivo
+— e aí existem dois números, que às vezes não coincidem. Quando não coincidem, o do psql é o do arquivo e o
+do <code>LINE</code> é o do comando: confie no do arquivo para achar o lugar e no do <code>LINE</code> para
+entender a frase.</p>
+
+<h2>9. O mapa rápido e o exercício</h2>
+
+<p>Com o tempo, você decora meia dúzia de mensagens. Enquanto não decora, vale consultar. A tabela abaixo
+tem o que procurar em cada pedaço da resposta — é o mesmo mapa da seção 2, agora em forma de consulta
+rápida.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde olhar em cada pedaço da mensagem</caption>
+<thead><tr><th>Pedaço</th><th>O que você descobre</th><th>O que fazer com isso</th></tr></thead>
+<tbody>
+<tr><td>a frase depois de <code>ERROR:</code></td><td>a família: sintaxe, tipo, constraint, permissão</td><td>
+decidir se o problema é de escrita (sintaxe) ou de dado (as outras)</td></tr>
+<tr><td><code>LINE n:</code></td><td>qual linha do comando quebrou</td><td>ir direto para ela, sem reler o
+resto</td></tr>
+<tr><td>o caret</td><td>onde o parser parou</td><td>olhar o token anterior antes de mexer no que está
+embaixo</td></tr>
+<tr><td><code>DETAIL:</code></td><td>o valor ou a chave envolvida</td><td>conferir o dado que o banco
+recusou</td></tr>
+<tr><td><code>HINT:</code></td><td>a sugestão do servidor</td><td>seguir quando fizer sentido; ignorar quando
+não fizer</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício é o de sempre: completar a frase que o banco recusou. Aqui, a consulta que lista nome e preço
+perdeu uma palavra. Descubra qual é pelo formato do erro que você já viu — o caret cairia justamente nela.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco
+<input data-answer="from"> produtos
+order by preco;</div>
+<p class="ex-dica">Dica: é a palavra que diz de qual tabela os dados vêm. Sem ela, o parser para exatamente
+ali, com <code>syntax error at or near "produtos"</code>.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>A mensagem de sintaxe tem três partes e uma ordem de leitura. <code>ERROR</code> e a frase dizem a
+família; <code>LINE</code> diz a linha do comando; o caret diz a coluna onde o parser parou. Ler nessa ordem
+evita o impulso de reescrever tudo — e o hábito de olhar o token anterior ao caret resolve a maioria dos
+casos em um minuto.</p>
+
+<p>Os erros desta aula têm todos a mesma natureza: são de <em>escrita</em>, não de dado. O banco não olhou
+uma linha da tabela. Isso muda quando o comando está sintaticamente correto mas o valor não serve — um texto
+onde se espera número, por exemplo. Aí a mensagem deixa de ser <code>syntax error</code> e passa a falar de
+tipo, e é o assunto da próxima aula.</p>
+
+<p>Duas coisas para levar. A primeira: erro que muda de lugar é progresso. A segunda: quando a mensagem citar
+um nome, compare letra por letra com o que está no banco — acento, maiúscula e espaço contam, e o olho
+humano corrige o que quer ver. O servidor não corrige.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O caret embaixo de <code>from</code>, em
+<code>select nome, from produtos</code>, significa que…</p>
+<label><input type="radio" name="q1"> a tabela <code>from</code> não existe</label>
+<label><input type="radio" name="q1"> o parser parou ali; o culpado costuma ser o token
+anterior</label>
+<label><input type="radio" name="q1"> a coluna <code>nome</code> está com o tipo errado</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. <code>where nome = "Pão francês"</code> produz
+<code>column "Pão francês" does not exist</code> porque…</p>
+<label><input type="radio" name="q2"> o nome do produto está sem acento no banco</label>
+<label><input type="radio" name="q2"> falta ponto e vírgula no fim do comando</label>
+<label><input type="radio" name="q2"> aspas duplas são nome de objeto, não texto</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. <code>syntax error at end of input</code> quer
+dizer que…</p>
+<label><input type="radio" name="q3"> o comando acabou antes de a frase ficar completa</label>
+<label><input type="radio" name="q3"> o servidor ficou sem espaço em disco no fim da carga</label>
+<label><input type="radio" name="q3"> a última linha do arquivo tem um comentário</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Erro de sintaxe é o banco dizendo que não entendeu a frase, antes de tocar em qualquer dado.
+<code>ERROR:</code> traz a família e a frase; <code>LINE n:</code> repete a linha do comando;
+<code>^</code> marca a coluna onde o parser parou; <code>DETAIL</code> e <code>HINT</code> aparecem quando há
+algo mais a dizer.</p>
+
+<p>O caret aponta para onde a leitura travou, não necessariamente para o culpado: com
+<code>select nome, from produtos</code> ele fica embaixo de <code>from</code>, e o problema é a vírgula
+antes. Olhar o token anterior ao caret é o hábito que mais rende. Vírgula sobrando dá
+<code>at or near ","</code>; parêntese aberto dá <code>at or near "values"</code>; cláusula cortada dá
+<code>at end of input</code>.</p>
+
+<p>As duas aspas não se misturam: simples para texto, duplas para nome de objeto. Usar duplas onde se espera
+texto produz <code>column "…" does not exist</code>, uma mensagem que fala de coluna e faz você procurar no
+lugar errado. Aspa simples sem par dá <code>unterminated quoted string</code>, com o caret na abertura.</p>
+
+<p>O método: leia a família, vá para a linha, conte a partir do caret olhando o token anterior, mexa só
+naquele trecho e rode de novo. Erro que muda de lugar é progresso; erro que não muda pede desfazer. Na
+próxima aula o comando estará bem escrito e o problema passa a ser o valor: erro de tipo.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

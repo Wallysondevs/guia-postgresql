@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Point-in-time | Guia PostgreSQL</title>
+<meta name="description" content="Como voltar o banco ao minuto exato de um acidente: o WAL como diário, o arquivamento, o ponto de restauração, o recovery_target_time e o que o dump não salva.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Point-in-<span class="hl">time</span></h1>
+<p class="intro">A Ana faz backup do banco da padaria toda madrugada, às três da manhã, com
+<code>pg_dump</code>. Numa terça-feira, às 14h32, alguém roda um <code>UPDATE</code> sem
+<code>WHERE</code> e o preço de todos os produtos cai dez por cento. A cópia das três existe — mas
+voltar para ela significa perder as vendas do dia inteiro, e o problema aconteceu onze horas depois.
+Nesta aula a Ana descobre o <em>point-in-time recovery</em>: a possibilidade de voltar o banco ao
+minuto anterior ao estrago, sem perder o que veio antes.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é o WAL, o diário que o PostgreSQL escreve antes de mudar qualquer página.</li>
+  <li>Por que o dump das três da manhã não resolve um acidente das duas da tarde.</li>
+  <li>Como funciona o arquivamento (<code>archive_mode</code>, <code>archive_command</code>) e como
+  saber se ele está de pé.</li>
+  <li>O que é uma <em>base backup</em> e por que ela é diferente do <code>pg_dump</code>.</li>
+  <li>Como marcar um ponto com nome usando <code>pg_create_restore_point</code>.</li>
+  <li>Os alvos de recuperação: hora, LSN, nome da transação.</li>
+  <li>O ensaio geral: restaurar num servidor separado antes de precisar de verdade.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o preço de tudo caiu dez por cento</h2>
+
+<p>O comando foi curto e parecia inofensivo. A Ana queria dar desconto só no pão francês e escreveu
+isto no <code>psql</code>:</p>
+
+<pre class="syntax">update produtos
+set preco = round(preco * 0.9, 2);</pre>
+
+<p>Sem o <code>WHERE</code>, o banco fez exatamente o que foi pedido: aplicou o desconto nos quatro
+produtos. O pão foi de 0,90 para 0,81; o café, de 6,00 para 5,40; o bolo, de 18,50 para 16,65; o suco,
+de 9,90 para 8,91. A resposta na tela foi <code>UPDATE 4</code>, e é justamente esse número que
+denuncia o erro: se fosse só o pão, seria <code>UPDATE 1</code>.</p>
+
+<p>O backup existe. Toda madrugada, às 3h, um script roda <code>pg_dump</code> e grava o banco inteiro
+num arquivo. Se a padaria precisar voltar para a cópia, volta para as 3h da manhã — e perde os pedidos
+da Bia, o pedido 4 do Caio e onze horas de movimento. A cópia tem os preços de ontem, não os de hoje;
+e o estrago das 14h32 também não está lá, porque ele aconteceu depois.</p>
+
+<p>O que a Ana quer é outra coisa: <em>voltar exatamente para 14h31:59</em>. Um banco que estava
+íntegro naquele segundo, com tudo o que foi feito até ali, e nada do que veio depois. Isso tem nome —
+<strong>point-in-time recovery</strong>, ou PITR — e é o assunto desta aula. Ele não substitui o dump;
+ele cobre o buraco que o dump deixa.</p>
+
+<h2>2. O WAL é o diário do banco</h2>
+
+<p>Antes de gravar qualquer mudança na página do disco, o PostgreSQL anota a intenção num arquivo
+sequencial chamado <strong>WAL</strong> (<em>write-ahead log</em>, o diário que vem antes). Só depois
+de a anotação estar no disco é que a mudança pode ser aplicada na tabela. Se o servidor cair no meio,
+ele relê o diário na próxima subida e termina o serviço — nada fica pela metade.</p>
+
+<p>A analogia da padaria: o caderno de ocorrências do balcão. Quando a Ana vende um pão, ela anota
+“saiu um pão francês, 0,90” antes de mexer na gaveta. Se a luz acabar no meio da venda, o caderno diz
+o que estava acontecendo e a gaveta pode ser acertada. O WAL é esse caderno, só que escrito pelo banco
+e em ordem rigorosa.</p>
+
+<p>Duas consequências importam aqui. A primeira: o diário é <strong>sequencial e completo</strong>. Se
+você tem o diário desde o começo, pode reproduzir o banco inteiro, passo a passo, até qualquer ponto
+dele. A segunda: o diário é dividido em <strong>segmentos</strong> de 16 MB, com nomes compridos que
+codificam a linha do tempo e a posição. Um nome como
+<code>000000010000000000000001</code> quer dizer: linha do tempo 1, parte 0, segmento 1.</p>
+
+<p>Para se localizar dentro do diário, o PostgreSQL usa o <strong>LSN</strong> (<em>log sequence
+number</em>), escrito como dois números em hexadecimal separados por barra:
+<code>0/0175C238</code>. Cada vírgula que o banco escreve tem um LSN. É esse endereço que aparece nas
+ferramentas de backup e nos relatórios de replicação — e é ele que você vai usar como alvo quando
+quiser parar a recuperação num ponto exato.</p>
+
+<dl class="anatomy">
+<dt>WAL</dt>
+<dd>O diário de mudanças. Toda alteração passa por ele antes de chegar à tabela.</dd>
+<dt>segmento</dt>
+<dd>Um pedaço do diário, de 16 MB por padrão, com nome próprio. O arquivamento copia segmento por
+segmento.</dd>
+<dt>LSN</dt>
+<dd>O endereço de uma posição no diário, no formato <code>0/0175C238</code>.</dd>
+<dt>base backup</dt>
+<dd>Cópia física do diretório de dados inteiro, feita com <code>pg_basebackup</code>. É o ponto de
+partida de qualquer restauração point-in-time.</dd>
+<dt>arquivamento</dt>
+<dd>O ato de copiar cada segmento fechado para fora do servidor, para um lugar onde ele sobreviva à
+perda da máquina.</dd>
+<dt>restore point</dt>
+<dd>Um nome gravado dentro do diário, para você não precisar decorar LSN nem horário.</dd>
+</dl>
+
+<h2>3. Arquivar: o diário não pode ficar só no servidor</h2>
+
+<p>O WAL é reciclado. Quando um segmento já foi aplicado e não é mais necessário, o PostgreSQL
+sobrescreve o arquivo com as próximas mudanças. Isso é bom para o disco e péssimo para quem quer voltar
+no tempo: se o segmento das 14h foi reaproveitado, o acidente das 14h32 ficou sem testemunha.</p>
+
+<p>A solução é o <strong>arquivamento</strong>: a cada segmento fechado, o servidor chama um comando
+que copia o arquivo para outro lugar — um diretório em outra máquina, um balde de objetos, uma fita.
+Ligam-se duas coisas no <code>postgresql.conf</code>: <code>archive_mode = on</code> e
+<code>archive_command</code> com o comando de cópia. O <code>%p</code> é o caminho do arquivo fechado e
+o <code>%f</code> é o nome dele.</p>
+
+<div class="trypg" data-goal="texto:wal_level;;texto:archive_mode">
+  <p class="try-task">Pergunte ao servidor como ele está configurado: o nível de WAL
+  (<code>show wal_level</code>), o modo de arquivamento (<code>show archive_mode</code>) e se ele está
+  em recuperação. As duas primeiras respostas não aparecem na consulta que está no editor.</p>
+<pre class="sql">select pg_is_in_recovery()
+       as em_recuperacao;</pre>
+<pre class="out">
+em_recuperacao
+--------------
+f
+(1 row)
+</pre>
+<pre class="solucao">show wal_level;
+show archive_mode;
+select pg_is_in_recovery()
+       as em_recuperacao;</pre>
+</div>
+
+<p>A resposta tem três pedaços. <code>wal_level</code> é <code>replica</code>, o padrão moderno que já
+permite arquivamento e réplicas. <code>archive_mode</code> é <code>off</code> — e é isso que dói: o
+diário existe, mas ninguém o guarda. E <code>pg_is_in_recovery()</code> devolve <code>f</code>, ou
+seja, este é o servidor principal, não uma cópia em recuperação.</p>
+
+<p>Com o arquivamento ligado, quem conta se ele está funcionando é a visão
+<code>pg_stat_archiver</code>. Ela mostra quantos segmentos foram copiados, quantas tentativas
+falharam e qual foi o último arquivo. A transcrição abaixo é de um servidor de verdade, recém-ligado —
+por isso os contadores estão zerados:</p>
+
+<pre class="term">loja=# select archived_count,
+loja-#        failed_count
+loja-# from pg_stat_archiver;
+ archived_count | failed_count
+----------------+--------------
+              0 |            0
+(1 row)</pre>
+
+<p>Num servidor de produção esses números sobem a cada 16 MB escritos. E o campo que você precisa
+olhar não é o primeiro, é o segundo: <code>failed_count</code>. Um <code>archive_command</code> que
+falha (disco cheio, permissão, rede) não interrompe o banco — ele só para de guardar testemunho. Se
+ninguém olha, você descobre no dia do acidente que o diário tem um buraco de três dias.</p>
+
+<h2>4. O que o dump salva e o que o PITR salva</h2>
+
+<p>As duas ferramentas parecem fazer a mesma coisa e não fazem. O <code>pg_dump</code> produz um
+arquivo com <code>CREATE TABLE</code> e <code>INSERT</code> — uma fotografia lógica do banco no
+instante em que rodou. A base backup + arquivamento produzem uma fotografia física mais um filme
+inteiro do que aconteceu depois. Na hora do acidente, a diferença é o tamanho do prejuízo.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Dump contra point-in-time: o que cada um devolve</caption>
+<thead><tr><th>Pergunta</th><th><code>pg_dump</code></th><th>Base backup + WAL</th></tr></thead>
+<tbody>
+<tr><td>O que é copiado</td><td>tabelas, dados e índices, em texto</td><td>os arquivos do banco, byte por byte</td></tr>
+<tr><td>A que momento volta</td><td>ao instante do dump</td><td>ao instante que você escolher</td></tr>
+<tr><td>Perda num acidente às 14h32</td><td>tudo desde as 3h</td><td>nada até 14h31</td></tr>
+<tr><td>Tamanho no disco</td><td>menor, só o essencial</td><td>maior, o banco inteiro mais o diário</td></tr>
+<tr><td>Tempo para restaurar</td><td>reinsere tudo; cresce com o volume</td><td>copia os arquivos e reaplica o diário</td></tr>
+<tr><td>Precisa de quê</td><td>acesso ao banco</td><td>uma base backup e o arquivo contínuo</td></tr>
+<tr><td>Serve para</td><td>migrar, guardar versão, copiar um banco</td><td>voltar no tempo depois de um erro humano</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare na última linha: os dois convivem. Uma padaria séria tem o dump semanal (para migração e
+para guardar uma versão antiga) <em>e</em> a base backup diária com arquivamento (para o acidente). O
+dump sozinho deixa um buraco de horas; o PITR sozinho não resolve “quero uma cópia do banco na minha
+máquina para testar”.</p>
+
+<p>A base backup é feita com <code>pg_basebackup</code>, uma ferramenta que conversa com o servidor e
+copia o diretório de dados inteiro, já consistente. A transcrição abaixo é de um servidor real, com o
+prompt do notebook da Ana:</p>
+
+<pre class="term">ana@notebook:~$ pg_basebackup -h 192.0.2.10 \
+&gt;   -U ana -D /home/ana/backup/base \
+&gt;   -Ft -z -P
+Password:
+ 72451/72451 kB (100%), 1/1 tablespace
+
+ana@notebook:~$ ls -lh /home/ana/backup
+total 200M
+-rw-r--r-- 1 ana ana 183M base.tar.gz
+-rw-r--r-- 1 ana ana  17M pg_wal.tar.gz</pre>
+
+<p>O <code>-Ft</code> pede um tar, o <code>-z</code> comprime, o <code>-P</code> mostra o progresso e o
+<code>-D</code> diz onde gravar. Os dois arquivos são o começo de tudo: o <code>base.tar.gz</code> é o
+banco no instante da cópia, e o <code>pg_wal.tar.gz</code> é o pedaço de diário que ainda estava em uso
+naquele momento. O resto do diário vem do arquivo.</p>
+
+<h2>5. Um bilhete no diário: o ponto de restauração</h2>
+
+<p>Na hora do aperto, ninguém quer calcular LSN de cabeça. O PostgreSQL aceita que você escreva um
+nome dentro do diário, num instante escolhido, com
+<code>select pg_create_restore_point('marco_padaria');</code>. A função devolve o LSN em que o bilhete
+foi colado, e a partir daí esse nome pode ser usado como alvo de recuperação.</p>
+
+<p>Para que serve, na prática? Antes de uma migração arriscada, antes de rodar aquele script de
+correção de dados, antes de uma importação grande: você marca. Se der errado, o alvo é o nome, não uma
+hora que você tenta adivinhar. É o equivalente a tirar uma foto do caderno com um bilhete dizendo
+“aqui estava tudo bem”.</p>
+
+<div class="trypg" data-goal="existe:tabela:marcos;;conta:select * from marcos=1;;valor:select nome from marcos=marco_padaria">
+  <p class="try-task">A tabela <code>marcos</code> está criada, mas o marco não foi registrado. Grave o
+  ponto de restauração <code>marco_padaria</code> na tabela, junto com o LSN que a função devolve, e
+  confira que a linha aparece.</p>
+<pre class="sql">create table marcos (
+  nome text primary key,
+  lsn pg_lsn not null
+);
+select nome from marcos;</pre>
+<pre class="out">
+CREATE TABLE
+nome
+----
+(0 rows)
+</pre>
+<pre class="solucao">create table marcos (
+  nome text primary key,
+  lsn pg_lsn not null
+);
+insert into marcos
+values ('marco_padaria',
+  pg_create_restore_point(
+    'marco_padaria'));
+select nome from marcos;</pre>
+</div>
+
+<p>O comando devolve <code>INSERT 0 1</code> e a consulta mostra uma linha com o nome do marco. O tipo
+da coluna é <code>pg_lsn</code>, um tipo próprio do PostgreSQL para endereços do diário — ele entende
+a notação <code>0/0175C238</code> e sabe calcular distância entre dois pontos. Guardar o LSN junto com
+o nome é o que permite, meses depois, dizer “quero voltar exatamente ao marco da migração de
+novembro”.</p>
+
+<p>Um aviso: o ponto de restauração só existe se o WAL que o contém for arquivado. Marcar e não
+arquivar é como escrever o bilhete e jogar o caderno fora. Na ordem das coisas, o arquivamento vem
+primeiro; o marco é o enfeite útil em cima dele.</p>
+
+<h2>6. O alvo da recuperação: hora, LSN ou nome</h2>
+
+<p>Restaurar não é apertar um botão “desfazer”. O procedimento é sempre o mesmo: você para o servidor,
+esvazia o diretório de dados, restaura a base backup, aponta o <code>restore_command</code> para o
+arquivo de WAL e diz <em>onde parar</em>. Esse “onde parar” é uma linha no
+<code>postgresql.conf</code>, e há quatro jeitos de escrevê-la.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os alvos de recuperação e quando usar cada um</caption>
+<thead><tr><th>Alvo</th><th>Exemplo</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>recovery_target_time</code></td><td><code>'2026-11-25 14:30:00-03'</code></td><td>o caso clássico: “um minuto antes do estrago”</td></tr>
+<tr><td><code>recovery_target_lsn</code></td><td><code>'0/0175C238'</code></td><td>quando alguém anotou a posição exata no diário</td></tr>
+<tr><td><code>recovery_target_name</code></td><td><code>'marco_padaria'</code></td><td>quando você marcou com <code>pg_create_restore_point</code></td></tr>
+<tr><td><code>recovery_target_xid</code></td><td><code>'4821'</code></td><td>quando se sabe o número da transação que estragou</td></tr>
+<tr><td><code>recovery_target = 'immediate'</code></td><td>—</td><td>parar assim que a base backup ficar consistente</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Além do alvo, o servidor precisa saber onde buscar os arquivos que faltam. É o
+<code>restore_command</code>, e ele usa os mesmos dois marcadores do arquivamento: <code>%f</code> é o
+nome do arquivo pedido, <code>%p</code> é o caminho onde ele deve ser gravado. O arquivo
+<code>postgresql.conf</code> fica assim:</p>
+
+<pre class="file" data-file="postgresql.conf"># no servidor que vai receber a restauração
+restore_command = 'cp /var/lib/pgsql/arquivo/%f %p'
+recovery_target_time = '2026-11-25 14:30:00-03'
+recovery_target_action = 'promote'</pre>
+
+<p>Duas coisas que ninguém conta e fazem diferença. A primeira: desde a versão 12 não existe mais o
+arquivo <code>recovery.conf</code>; o que liga o modo de recuperação é um arquivo vazio chamado
+<code>recovery.signal</code> dentro do diretório de dados. Sem ele, o servidor sobe normal e ignora as
+linhas de recuperação. A segunda: o horário do <code>recovery_target_time</code> precisa de fuso
+explícito. Escrever <code>'2026-11-25 14:30:00'</code> faz o banco usar o fuso do servidor — e um
+servidor em UTC vai parar três horas depois do que você queria.</p>
+
+<p>Agora, o LSN. Se você tem o endereço do ponto e quer saber em qual arquivo do arquivo ele mora, a
+função <code>pg_walfile_name</code> responde. É útil para conferir se aquele segmento chegou ao
+diretório de backup antes de começar a restauração.</p>
+
+<div class="trypg" data-goal="texto:000000010000000000000001">
+  <p class="try-task">O bilhete do plantão diz que o incidente foi no LSN <code>0/0175C238</code>.
+  Descubra em qual arquivo de WAL esse endereço mora — a consulta do editor está apontando para o
+  começo do diário.</p>
+<pre class="sql">select pg_walfile_name('0/0')
+       as arquivo;</pre>
+<pre class="out">
+arquivo
+------------------------
+000000010000000000000000
+(1 row)
+</pre>
+<pre class="solucao">select pg_walfile_name(
+         '0/0175C238') as arquivo;</pre>
+</div>
+
+<p>A resposta, <code>000000010000000000000001</code>, tem três partes de oito dígitos: a linha do tempo
+(1), o número do trecho (0) e o número do segmento (1). O arquivo existe no diretório de arquivo com
+esse nome exato — e é por isso que o <code>archive_command</code> copia mantendo o nome. Se você
+encontrar esse arquivo no backup, o diário daquele momento está em casa; se não encontrar, não adianta
+apontar o alvo para ele.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O arquivamento parou na sexta e ninguém viu</p>
+<p>O <code>archive_command</code> apontava para um diretório NFS que ficou cheio. O banco continuou
+funcionando por uma semana, os backups “rodaram”, e só no acidente alguém descobriu que o último
+segmento arquivado era de sexta. O conserto é monitorar: <code>failed_count</code> subindo em
+<code>pg_stat_archiver</code>, ou a diferença entre o WAL atual e o último arquivado, precisa virar
+alerta. Arquivo de WAL não é enfeite de configuração — é o que define até onde você consegue voltar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Restaurei e o preço errado continuava lá</p>
+<p>Acontece por dois motivos. O primeiro é o alvo: quem escreve <code>14:32:00</code> inclui a
+transação das 14h32, porque o padrão é <code>recovery_target_inclusive = on</code>. Voltar “para antes
+do estrago” é <code>14:31:59</code> ou um minuto antes. O segundo é o fuso: sem o
+<code>-03</code> no fim, o banco interpreta o horário no fuso do sistema, e a restauração para no
+lugar errado. Confira o resultado abrindo o banco restaurado e olhando os dados antes de promover.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A restauração levou seis horas</p>
+<p>A base backup levou vinte minutos, e o replay do diário levou o resto. Reaplicar WAL é sequencial:
+o banco lê o diário em ordem, um registro por vez. Quanto mais tempo desde a base backup, mais diário
+para reaplicar. É por isso que existe o ensaio: fazer a restauração num servidor separado, de tempos
+em tempos, e cronometrar. Se o ensaio leva seis horas, o plano de recuperação precisa dizer seis
+horas — e talvez valha uma base backup mais frequente.</p>
+</div>
+
+<h2>8. O ensaio geral: restaurar antes de precisar</h2>
+
+<p>Backup que nunca foi restaurado não é backup, é esperança. O PITR tem tantas peças — base backup,
+arquivo, <code>restore_command</code>, alvo, <code>recovery.signal</code> — que a chance de uma delas
+estar errada é grande. O único jeito de saber é fazer o caminho inteiro, num servidor que não é o de
+produção, e conferir o resultado com os próprios olhos.</p>
+
+<p>O ensaio tem um roteiro curto. Primeiro, escolha um alvo no passado e anote por quê. Segundo,
+restaure a base backup num diretório vazio, numa porta diferente (5433, por exemplo), para não
+disputar com o banco de verdade. Terceiro, ligue o servidor e acompanhe o log: ele vai dizer quantos
+segmentos faltam e quando parou. Quarto, entre no banco restaurado e rode as consultas que provam que
+o ponto é o certo — no caso da Ana, <code>select nome, preco from produtos order by id;</code> com os
+preços antigos de volta.</p>
+
+<p>O passo que quase todo mundo esquece é o último: medir o tempo. Anote quanto levou do início da
+restauração até o banco aceitar conexões. Esse número é o seu RTO — o tempo que a padaria fica sem
+sistema. Sem ele, a conversa na hora do acidente é no escuro.</p>
+
+<p>E vale um hábito de plantão: depois de cada restauração bem-sucedida, o servidor recuperado cria
+uma <strong>nova linha do tempo</strong>. O nome do primeiro arquivo passa a começar com
+<code>00000002</code>, e os arquivos antigos continuam válidos, mas pertencem à linha anterior. Isso
+existe para que dois servidores recuperados do mesmo ponto não escrevam diários que se confundem. Se
+você guarda o arquivo por meses, os dois conjuntos convivem no mesmo diretório sem colidir.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana vai montar o <code>postgresql.conf</code> do servidor de ensaio. Ela já restaurou o
+<code>base.tar.gz</code> em <code>/home/ana/ensaio</code>, já colou o arquivo de WAL em
+<code>/var/lib/pgsql/arquivo</code> e agora precisa dizer duas coisas: de onde vêm os arquivos que
+faltam e onde a recuperação para.</p>
+
+<p>O primeiro marcador é o nome do arquivo que o servidor está pedindo; o segundo é o caminho de
+destino, ou seja, onde ele deve ser gravado dentro do diretório de dados. Trocar os dois é o erro mais
+comum: a cópia “funciona” e o servidor reclama que não achou o arquivo seguinte.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o arquivo de configuração</p>
+<div class="ex-code">restore_command = 'cp /var/lib/pgsql/arquivo/<input data-answer="%f"> <input data-answer="%p">'
+recovery_target_time = '2026-11-25 14:30:00-03'
+recovery_target_action = 'promote'</div>
+<p class="ex-dica">Dica: os dois marcadores são de duas letras cada. Um é <em>file</em> (o arquivo
+pedido) e o outro é <em>path</em> (o destino). O horário com <code>-03</code> no fim não é enfeite: é
+o fuso.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>O PITR é a resposta para o erro humano — o <code>UPDATE</code> sem <code>WHERE</code>, o
+<code>DELETE</code> na tabela errada, a migração que deu errado. Ele não é um recurso que se liga no
+dia do acidente: depende de uma base backup e de um arquivo de WAL contínuo, montados com meses de
+antecedência. O ensaio é o que transforma a configuração em confiança.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>pg_dump</code> das 3h <em>não</em> consegue devolver?</p>
+<label><input type="radio" name="q1"> a estrutura das tabelas</label>
+<label><input type="radio" name="q1"> as vendas e alterações feitas entre as 3h e o acidente</label>
+<label><input type="radio" name="q1"> os índices e as constraints</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Para que serve <code>pg_create_restore_point('marco_padaria')</code>?</p>
+<label><input type="radio" name="q2"> para apagar o diário até aquele ponto</label>
+<label><input type="radio" name="q2"> para criar uma cópia completa do banco naquele instante</label>
+<label><input type="radio" name="q2"> para gravar um nome no WAL, que depois serve de alvo com <code>recovery_target_name</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O servidor está com <code>archive_mode = off</code>. O que isso significa na hora do acidente?</p>
+<label><input type="radio" name="q3"> não existe diário guardado fora do servidor; só dá para voltar até onde o disco atual ainda tem</label>
+<label><input type="radio" name="q3"> o banco não escreve WAL, então não há como recuperar nada</label>
+<label><input type="radio" name="q3"> o <code>pg_dump</code> para de funcionar até religar o modo</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O PostgreSQL escreve no WAL antes de mudar qualquer página. Se esse diário for copiado para fora do
+servidor continuamente — o <strong>arquivamento</strong> —, você pode restaurar uma base backup e
+reaplicar o diário até um instante escolhido. É o point-in-time recovery, e ele resolve o que o dump
+não resolve: o erro humano das duas da tarde, com o dump das três da manhã.</p>
+
+<p>Na prática, você liga <code>archive_mode</code>, aponta o <code>archive_command</code> com
+<code>%p</code> e <code>%f</code>, acompanha <code>pg_stat_archiver</code> e faz base backup com
+<code>pg_basebackup</code>. Na hora de voltar, restaura a base, cria o <code>recovery.signal</code>,
+aponta o <code>restore_command</code> e escolhe o alvo: <code>recovery_target_time</code>,
+<code>recovery_target_lsn</code>, <code>recovery_target_name</code> ou
+<code>recovery_target_xid</code>. O fuso do horário precisa estar escrito, e o ensaio precisa ser
+feito antes de precisar.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

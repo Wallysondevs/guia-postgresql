@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AND, OR, NOT | Guia PostgreSQL</title>
+<meta name="description" content="Como o banco lê uma frase com AND, OR e NOT: precedência, parênteses, a tabela-verdade e o erro clássico do OR sem parênteses, com a Ana da padaria.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>AND, <span class="hl">OR</span>, NOT</h1>
+<p class="intro">A promoção da tarde era simples: “padaria ou bebidas, mas só o que custa menos de dez reais”. A Ana
+escreveu a condição na ordem em que falou e o bolo de fubá, de 18.50, entrou na lista. Nesta aula ela descobre que o
+banco lê <code>AND</code> e <code>OR</code> com precedência, que parênteses mandam em tudo e que o
+<code>NOT</code> tem lugar certo — e aprende a montar a tabela-verdade na mão para não errar mais.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Que <code>AND</code> tem precedência sobre <code>OR</code>, como a multiplicação sobre a soma.</li>
+  <li>Como o banco lê uma condição composta, passo a passo.</li>
+  <li>Por que parênteses resolvem o erro mais comum de quem começa.</li>
+  <li>A tabela-verdade de <code>AND</code>, <code>OR</code> e <code>NOT</code>.</li>
+  <li>Onde o <code>NOT</code> fica — e por que ele não cola no valor.</li>
+  <li>Como conferir uma condição contando linhas antes de confiar no resultado.</li>
+  <li>O que acontece quando entra um <code>NULL</code> no meio.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a promoção que entrou no bolo</h2>
+
+<p>Na quarta-feira a Ana montou uma promoção: pão e café da tarde com desconto, e para isso queria a lista dos
+produtos que fossem <em>da padaria</em> ou <em>bebidas baratas</em> — as duas coisas, desde que o preço ficasse
+abaixo de dez reais. Ela escreveu a condição na ordem em que pensou: categoria igual a padaria, ou categoria igual a
+bebidas e preço menor que dez. Rodou. A lista veio com quatro linhas, e o bolo de fubá, de 18.50, estava lá.</p>
+
+<p>A Ana leu a consulta de novo e não achou erro nenhum: estava tudo escrito. O problema não é de digitação, é de
+<strong>leitura</strong>. O banco não lê a frase da esquerda para a direita como um humano lê uma receita. Ele tem
+regras de precedência, como a matemática tem: na escola, <code>2 + 3 * 4</code> é 14 porque a multiplicação vem
+antes. Em SQL, o <code>AND</code> vem antes do <code>OR</code> — e é por isso que o bolo entrou.</p>
+
+<p>Esta aula é sobre essas regras e sobre o único remédio que funciona sempre: parênteses. Você vai ver a versão da
+Ana, com quatro linhas, virar três com dois caracteres a mais; vai ver o <code>NOT</code> aplicado no lugar errado
+produzir um erro de tipo; e vai sair sabendo ler qualquer condição composta que encontrar pela frente.</p>
+
+<h2>2. A ordem em que o banco lê</h2>
+
+<p>São três operadores lógicos e uma ordem fixa entre eles. O <code>NOT</code> vem primeiro, depois o
+<code>AND</code>, depois o <code>OR</code>. Entre operadores iguais, o banco avalia da esquerda para a direita. E os
+parênteses vêm antes de tudo: o que está entre eles é resolvido como uma condição só. É a mesma ideia da
+matemática, com nomes diferentes.</p>
+
+<p>Traduzindo para a frase da Ana: <code>categoria = 'padaria' or categoria = 'bebidas' and preco &lt; 10</code>.
+Primeiro o banco resolve o <code>AND</code> — <code>categoria = 'bebidas' and preco &lt; 10</code> —, que é uma
+condição só. Depois o <code>OR</code>. O resultado é: “da padaria (qualquer preço) <em>ou</em> bebidas baratas”. O
+bolo de 18.50 é da padaria, então entra. Não é bug: é a regra aplicada com precisão.</p>
+
+<p>Por que essa ordem e não a outra? Porque é a convenção de quase toda linguagem e da matemática: o operador mais
+“restritivo” gruda primeiro. Em <code>a and b or c</code>, o <code>AND</code> forma um bloco e o <code>OR</code>
+junta os blocos. Isso é conveniente para escrever “todas as condições obrigatórias, mais as alternativas”, que é a
+forma mais comum de filtro no dia a dia. E é perigoso justamente quando você quer o contrário — daí os
+parênteses.</p>
+
+<p>O caso do <code>NOT</code> é o que mais surpreende. Ele vem antes de tudo, então em <code>not a = 'x'</code> o
+banco tenta resolver <code>not a</code> primeiro — e <code>a</code> é texto, não é booleano. Parênteses em volta da
+comparação consertam a leitura: <code>not (a = 'x')</code>. A ordem de precedência não é um detalhe acadêmico: ela
+decide o que a sua consulta significa, e o banco não avisa quando você quis dizer outra coisa.</p>
+
+<p>O que a Ana queria era outra coisa: “(padaria ou bebidas) <em>e</em> barato”. Os parênteses mudam o agrupamento e,
+com ele, o resultado. É a diferença entre “pão ou café e leite” (que pode ser só pão, ou café com leite) e “(pão ou
+café) e leite” (que exige leite em qualquer caso). A língua falada é ambígua; o SQL não é. Ele sempre escolhe uma
+leitura — e a sua obrigação é escrever a que você quer.</p>
+
+<dl class="anatomy">
+<dt>and</dt>
+<dd>Verdadeiro só quando os dois lados são verdadeiros. Tem precedência sobre o <code>OR</code>.</dd>
+<dt>or</dt>
+<dd>Verdadeiro quando pelo menos um dos lados é verdadeiro. É o último a ser resolvido.</dd>
+<dt>not</dt>
+<dd>Inverte o valor de uma condição. O primeiro a ser resolvido — e o que mais precisa de parênteses.</dd>
+<dt>precedência</dt>
+<dd>A ordem fixa de avaliação: <code>NOT</code>, depois <code>AND</code>, depois <code>OR</code>. Entre iguais, da
+esquerda para a direita.</dd>
+<dt>parênteses</dt>
+<dd>O que está dentro deles vira uma condição só, resolvida antes de tudo. É como você escreve a leitura que
+quer.</dd>
+</dl>
+
+<h2>3. A caixa: o OR sem parênteses</h2>
+
+<p>O editor começa com a consulta da Ana, quebrada em linhas para caber na tela. Rode e conte as linhas: quatro. O
+bolo de 18.50 está ali, e ele não deveria. Depois ponha os parênteses em volta das duas categorias e rode de novo —
+a resposta certa tem três linhas.</p>
+
+<div class="trypg" data-goal="texto:(3 rows)">
+  <p class="try-task">A condição precisa ser “(padaria ou bebidas) e abaixo de dez reais”. Agrupe as duas categorias
+  entre parênteses e rode: a lista tem de ficar com três linhas, sem o bolo.</p>
+<pre class="sql">select nome, categoria, preco
+from produtos
+where categoria = 'padaria'
+   or categoria = 'bebidas'
+  and preco &lt; 10;</pre>
+<pre class="out">
+nome            | categoria | preco
+----------------+-----------+------
+Pão francês     | padaria   |  0.90
+Café coado      | bebidas   |  6.00
+Bolo de fubá    | padaria   | 18.50
+Suco de laranja | bebidas   |  9.90
+(4 rows)
+</pre>
+<pre class="solucao">select nome, categoria, preco
+from produtos
+where (categoria = 'padaria'
+    or categoria = 'bebidas')
+  and preco &lt; 10;</pre>
+</div>
+
+<p>Compare as duas saídas com calma. A primeira tem quatro linhas: pão e bolo (padaria, sem olhar preço), café e suco
+(bebidas e baratas). A segunda tem três: pão, café e suco. O bolo saiu porque agora o preço vale para as duas
+categorias, e não só para a segunda. Dois caracteres mudaram a resposta — e nenhum deles é um dado.</p>
+
+<p>Repare também na indentação da solução: o <code>OR</code> recuado dentro dos parênteses e o <code>AND</code>
+alinhado com o <code>WHERE</code>. O banco ignora o espaço; quem lê o código, não. Uma condição composta mal
+indentada é a mesma coisa que um parêntese faltando: ninguém vê o erro até alguém rodar.</p>
+
+<h2>4. A tabela-verdade, na mão</h2>
+
+<p>Quem nunca programou pode treinar a leitura com a tabela-verdade: todas as combinações possíveis de duas
+condições e o resultado de cada operador. São quatro linhas e valem para qualquer condição, por mais complicada que
+seja — porque o banco resolve uma de cada vez.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Tabela-verdade: o que cada operador devolve</caption>
+<thead><tr><th>A</th><th>B</th><th><code>A AND B</code></th><th><code>A OR B</code></th><th><code>NOT A</code></th></tr></thead>
+<tbody>
+<tr><td>verdadeiro</td><td>verdadeiro</td><td>verdadeiro</td><td>verdadeiro</td><td>falso</td></tr>
+<tr><td>verdadeiro</td><td>falso</td><td>falso</td><td>verdadeiro</td><td>falso</td></tr>
+<tr><td>falso</td><td>verdadeiro</td><td>falso</td><td>verdadeiro</td><td>verdadeiro</td></tr>
+<tr><td>falso</td><td>falso</td><td>falso</td><td>falso</td><td>verdadeiro</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas leituras úteis da tabela. O <code>AND</code> é exigente: basta um lado falso para tudo ser falso — é o
+operador do “e também”. O <code>OR</code> é generoso: basta um lado verdadeiro — é o operador do “ou então”. O
+<code>NOT</code> é o único que olha um lado só, e é por isso que ele precisa de parênteses quando o lado é uma
+condição composta.</p>
+
+<p>Repare no tamanho: duas condições dão quatro combinações; três dão oito; quatro dão dezesseis. Testar na mão só
+funciona para condições curtas — em condição composta, o parêntese escrito vale mais que a intuição. Você não
+precisa decorar a tabela; precisa saber que ela existe e que o banco a aplica linha por linha, sem olhar para o
+significado das suas palavras.</p>
+
+<p>Dá para testar a precedência sem tabela nenhuma, com valores literais. A transcrição abaixo é de um servidor de
+verdade, e mostra por que o <code>AND</code> vem primeiro: sem parênteses, o resultado é verdadeiro; com parênteses,
+falso.</p>
+
+<pre class="term">loja=# select true or false and false;
+ ?column?
+----------
+ t
+(1 row)
+
+loja=# select (true or false) and false;
+ ?column?
+----------
+ f
+(1 row)</pre>
+
+<p>Leia a primeira linha assim: <code>false and false</code> dá falso, e <code>true or falso</code> dá verdadeiro.
+Na segunda, os parênteses resolvem <code>true or false</code> primeiro (verdadeiro) e depois <code>verdadeiro and
+false</code> (falso). A mesma dupla de valores, dois resultados — a diferença é só o agrupamento.</p>
+
+<h2>5. A caixa: o NOT no lugar errado</h2>
+
+<p>O <code>NOT</code> é um operador de condição: ele vem antes de uma condição inteira, não antes de um valor. Quem
+escreve <code>categoria = not 'padaria'</code> está dizendo “categoria é igual a um não-texto”, e o banco tenta
+interpretar <code>not 'padaria'</code> como valor booleano. Rode para ver a mensagem e conserte — o objetivo é a
+lista dos produtos que <em>não</em> são da padaria.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:Café coado">
+  <p class="try-task">O <code>NOT</code> está colado no valor, e o banco não entende. Ponha o <code>NOT</code> na
+  frente da condição inteira e rode: a lista tem de trazer os dois produtos de bebidas.</p>
+<pre class="sql">select nome, categoria
+from produtos
+where categoria = not 'padaria';</pre>
+<pre class="out">
+ERROR:  invalid input syntax for type boolean: "padaria"
+LINE 3: where categoria = not 'padaria'
+                              ^
+</pre>
+<pre class="solucao">select nome, categoria
+from produtos
+where not (categoria = 'padaria');</pre>
+</div>
+
+<p>A mensagem é <code>ERROR: invalid input syntax for type boolean: "padaria"</code> — “entrada inválida para o tipo
+booleano”. Ela faz sentido quando você olha a precedência: o <code>NOT</code> vem primeiro, então o banco tenta
+calcular <code>not 'padaria'</code> antes de qualquer comparação. Texto não é booleano, e aí está o erro.</p>
+
+<p>Há uma forma mais curta e mais comum de escrever a mesma coisa: <code>categoria &lt;&gt; 'padaria'</code>. Ela
+devolve exatamente as mesmas duas linhas, sem <code>NOT</code> nenhum. O <code>NOT</code> brilha quando a condição
+tem <code>AND</code> ou <code>OR</code> dentro, porque aí os parênteses deixam claro o que está sendo
+invertido.</p>
+
+<p>E aí entra uma regra de ouro do <code>NOT</code> com grupos: negar “os dois” não é negar cada um. <code>not (a and
+b)</code> é o mesmo que <code>not a or not b</code>; <code>not (a or b)</code> é o mesmo que <code>not a and not
+b</code>. Se você for decorar uma coisa desta aula, decore essa troca — ela é a origem de metade dos filtros que
+“devolvem linha a mais”. Na prática, o mais seguro é escrever <code>not (...)</code> com o grupo inteiro dentro dos
+parênteses e deixar o banco fazer a conta.</p>
+
+<h2>6. A caixa: duas de duas condições</h2>
+
+<p>Agora o caso em que a precedência aparece com dinheiro: o cliente 1 quer saber quais pedidos dele estão abertos ou
+pagos. A consulta começa sem parênteses e devolve dois pedidos — um deles é do cliente 3, que não tem nada a ver com
+a história. Rode, veja, e conserte.</p>
+
+<div class="trypg" data-goal="texto:(1 row);;texto:pago">
+  <p class="try-task">A condição precisa ser “status aberto ou pago <em>e</em> do cliente 1”. Agrupe os dois status
+  entre parênteses e rode: a lista tem de trazer um pedido só.</p>
+<pre class="sql">select id, cliente_id, status
+from pedidos
+where status = 'aberto'
+   or status = 'pago'
+  and cliente_id = 1;</pre>
+<pre class="out">
+id | cliente_id | status
+---+------------+-------
+ 2 |          1 | pago
+ 4 |          3 | aberto
+(2 rows)
+</pre>
+<pre class="solucao">select id, cliente_id, status
+from pedidos
+where (status = 'aberto'
+    or status = 'pago')
+  and cliente_id = 1;</pre>
+</div>
+
+<p>Sem parênteses, o <code>AND</code> gruda no <code>status = 'pago'</code> e a condição vira “aberto (de qualquer
+um) ou pago do cliente 1”. O pedido 4, aberto e do cliente 3, passa pela primeira parte. Com parênteses, o filtro de
+cliente vale para os dois status, e sobra um pedido: o 2, pago, do cliente 1.</p>
+
+<p>Antes de rodar uma condição composta em produção, existe um hábito que salva: <strong>conte</strong>. Trocar a
+lista de colunas por <code>count(*)</code> devolve um número só, e comparar os números das duas versões mostra na
+hora se os parênteses fizeram diferença. A transcrição é de um servidor real:</p>
+
+<pre class="term">loja=# select count(*) from produtos
+loja-#  where categoria = 'padaria' or categoria = 'bebidas' and preco &lt; 10;
+ count
+-------
+     4
+(1 row)
+
+loja=# select count(*) from produtos
+loja-#  where (categoria = 'padaria' or categoria = 'bebidas') and preco &lt; 10;
+ count
+-------
+     3
+(1 row)</pre>
+
+<p>Repare no prompt: quando o comando continua na linha seguinte, o <code>psql</code> troca <code>=#</code> por
+<code>-#</code>. É o mesmo aviso de “falta ponto e vírgula” da primeira aula, agora com uma consulta grande. E
+repare que o <code>count(*)</code> não pede coluna nenhuma: ele conta linhas, que é exatamente o que a condição
+decide.</p>
+
+<h2>7. Como escrever isso sem sofrer</h2>
+
+<p>Três regras práticas resolvem noventa por cento dos casos. Primeira: sempre que houver <code>AND</code> e
+<code>OR</code> na mesma condição, use parênteses — mesmo quando a precedência já faria o que você quer. Parêntese
+explícito não muda o resultado e economiza a leitura de quem chega depois. Segunda: uma condição por linha, com o
+operador no começo da linha seguinte; o olho enxerga os grupos. Terceira: quando a condição ficar com mais de três
+partes, pergunte se não é hora de separar em duas consultas ou de usar um recurso mais expressivo — <code>IN</code>
+e <code>BETWEEN</code> existem justamente para encurtar listas e intervalos.</p>
+
+<p>E cuidado com o <code>NULL</code> no meio da festa. Uma comparação com <code>NULL</code> não dá verdadeiro nem
+falso: dá <code>NULL</code>. O <code>AND</code> e o <code>OR</code> até que se viram — <code>true or NULL</code> é
+verdadeiro, <code>false and NULL</code> é falso —, mas <code>NULL or false</code> continua sendo <code>NULL</code>,
+e a linha não passa. Se a condição pode envolver valor ausente, ela precisa de <code>is null</code> explícito; a
+aula de <code>NULL</code> nas consultas trata disso.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Como o banco lê — e o que fazer</caption>
+<thead><tr><th>Você escreveu</th><th>O banco lê</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>a or b and c</code></td><td><code>a or (b and c)</code></td><td>ponha os parênteses que você
+quer</td></tr>
+<tr><td><code>not a = 'x'</code></td><td>erro: texto não é booleano</td><td><code>not (a = 'x')</code> ou
+<code>a &lt;&gt; 'x'</code></td></tr>
+<tr><td><code>a and b or c</code></td><td><code>(a and b) or c</code></td><td>agrupe o que anda junto</td></tr>
+<tr><td><code>not (a and b)</code></td><td>o contrário de “os dois”</td><td>equivale a <code>not a or not
+b</code></td></tr>
+<tr><td><code>a = 'x' and b = 'y'</code></td><td>as duas precisam valer</td><td>é o “e também” do dia a dia</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. Ler a condição em voz alta</h2>
+
+<p>O teste mais barato para uma condição composta é ler em voz alta, com “e” e “ou” no lugar dos operadores, e
+perguntar se a frase é a que você queria. “Da padaria ou de bebidas e abaixo de dez” é ambígua na fala e precisa de
+vírgula na escrita; em SQL, precisa de parênteses. “(Da padaria ou de bebidas) e abaixo de dez” não deixa dúvida em
+lugar nenhum.</p>
+
+<p>Outro teste é o caso extremo: pense numa linha que <em>deve</em> passar e em outra que <em>não deve</em>, e
+verifique as duas na mão, aplicando as regras de precedência. Se a linha que não devia passar passar, o problema está
+no agrupamento. Foi exatamente o que aconteceu com o bolo de fubá: ele era o contraexemplo perfeito, e a Ana só
+descobriu porque conhecia o preço do próprio bolo.</p>
+
+<p>Por fim, lembre que o banco pode reorganizar as condições por dentro para achar um caminho mais rápido — isso é
+trabalho do planejador e não muda o resultado. A ordem em que você escreve as condições importa para quem lê o
+código, não para o que o banco devolve. O que muda o resultado é o agrupamento, e o agrupamento é seu.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que somou o mês errado</p>
+<p>Um relatório de vendas filtrava <code>status = 'pago' or status = 'entregue' and total &gt; 100</code> querendo
+“pagos ou entregues acima de cem”. O <code>AND</code> grudou no segundo status: pagos de qualquer valor entravam,
+entregues só acima de cem. A diferença apareceu no fechamento, com o total maior que o esperado. O conserto foi um
+par de parênteses e uma revisão de todos os relatórios com <code>OR</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O NOT que virou erro de tipo</p>
+<p>Alguém escreveu <code>where ativo = not false</code> achando que estava negando o valor. O banco aceitou — porque
+<code>not false</code> é um booleano válido —, mas a consulta passou a significar “ativo é verdadeiro”, e não “ativo
+não é falso”. Com texto, o mesmo padrão vira erro na hora. A lição: <code>NOT</code> é operador de condição; para
+inverter valor, use o contrário certo (<code>false</code> vira <code>true</code>, e texto vira
+<code>&lt;&gt;</code>).</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A condição de três linhas que ninguém revisava</p>
+<p>Uma consulta de clientes tinha cinco condições misturadas em duas linhas, sem parênteses. Funcionava — pela
+precedência, não por intenção. Quando alguém acrescentou a sexta condição, o resultado mudou sem que a linha nova
+tivesse relação com as antigas. A equipe reescreveu com um grupo por linha e comentários curtos. O código ficou
+maior e as mudanças ficaram seguras.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual é a ordem de precedência dos operadores lógicos?</p>
+<label><input type="radio" name="q1"> <code>OR</code>, depois <code>AND</code>, depois <code>NOT</code></label>
+<label><input type="radio" name="q1"> <code>NOT</code>, depois <code>AND</code>, depois <code>OR</code></label>
+<label><input type="radio" name="q1"> todos têm a mesma precedência, da esquerda para a direita</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>a or b and c</code> significa para o banco?</p>
+<label><input type="radio" name="q2"> <code>(a or b) and c</code></label>
+<label><input type="radio" name="q2"> <code>a or (b or c)</code></label>
+<label><input type="radio" name="q2"> <code>a or (b and c)</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>where categoria = not 'padaria'</code> dá erro?</p>
+<label><input type="radio" name="q3"> o <code>NOT</code> é resolvido antes e tenta transformar o texto em
+booleano</label>
+<label><input type="radio" name="q3"> porque a coluna categoria é do tipo texto</label>
+<label><input type="radio" name="q3"> porque falta um ponto e vírgula no fim</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco from produtos
+ where (categoria = 'padaria' or categoria = 'bebidas')
+   and preco &lt; <input data-answer="10">
+ order by preco;</div>
+<p class="ex-dica">Dica: é o limite da promoção, o mesmo número que aparece na aula — sem aspas, porque é
+número.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O banco resolve <code>NOT</code> antes de <code>AND</code>, e <code>AND</code> antes de <code>OR</code>; entre
+iguais, da esquerda para a direita; e os parênteses vêm antes de tudo. Por isso <code>a or b and c</code> é
+<code>a or (b and c)</code> — e por isso o bolo de fubá entrou na promoção da Ana. Sempre que houver
+<code>AND</code> e <code>OR</code> juntos, escreva os parênteses, mesmo que a precedência já fizesse o que você
+quer: eles documentam a intenção.</p>
+
+<p><code>AND</code> exige os dois lados verdadeiros, <code>OR</code> aceita um, <code>NOT</code> inverte uma
+condição inteira — e é por isso que ele não cola no valor: <code>categoria = not 'padaria'</code> tenta transformar
+texto em booleano e termina em <code>invalid input syntax for type boolean</code>. Para negar uma igualdade simples,
+<code>&lt;&gt;</code> resolve.</p>
+
+<p>E o hábito que fecha a aula: antes de confiar numa condição composta, conte as linhas com <code>count(*)</code> nas
+duas versões. Na próxima aula a Ana põe ordem na resposta com o <code>ORDER BY</code> — e descobre que, sem ele, a
+ordem das linhas não é promessa de ninguém.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

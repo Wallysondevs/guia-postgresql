@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FILTER | Guia PostgreSQL</title>
+<meta name="description" content="FILTER no PostgreSQL: contar e somar recortes na mesma linha, comparar com CASE WHEN, o que a agregação devolve quando não há linha e o cuidado com a divisão inteira.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">FILTER</span></h1>
+<p class="intro">A Ana quer um resumo de uma linha só: quantos pedidos existem, quantos foram entregues, quanto
+foi pago e quanto foi cancelado. São quatro números, cada um com o seu recorte. Dá para fazer com quatro
+consultas, com <code>case when</code> dentro das agregações ou com uma cláusula de três letras que existe
+justamente para isso: <code>filter</code>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que a cláusula <code>filter (where …)</code> acrescenta a uma agregação.</li>
+  <li>Por que ela é mais segura e mais legível do que <code>case when</code> dentro do <code>count</code>.</li>
+  <li>O que <code>count</code> e <code>sum</code> devolvem quando o recorte não tem nenhuma linha.</li>
+  <li>Como combinar <code>filter</code> com <code>count(distinct …)</code>, <code>having</code> e funções de
+  janela.</li>
+  <li>O erro de sintaxe que aparece quando o <code>filter</code> vai no lugar errado.</li>
+</ul>
+</div>
+
+<h2>1. A cena: quatro números, uma consulta</h2>
+
+<p>O painel da padaria mostra o resumo do mês em quatro colunas: pedidos, entregues, recebido e cancelado. Cada
+coluna olha para um recorte diferente da mesma tabela <code>pedidos</code>. O recorte é uma condição
+<code>where</code>, mas ela não pode ir no <code>where</code> da consulta — se fosse, filtraria as linhas e todos
+os números sairiam iguais.</p>
+
+<p>A diferença é a de sempre: o <code>where</code> da consulta escolhe <em>quais linhas entram</em> na conta; o
+recorte de uma coluna escolhe <em>quais linhas cada agregação conta</em>. São decisões em níveis diferentes, e o
+SQL resolve isso de dois jeitos: o antigo, com <code>case when</code> dentro da agregação, e o direto, com a
+cláusula <code>filter</code>.</p>
+
+<p>Vale saber os dois. O <code>case</code> funciona em qualquer banco e aparece em todo código antigo; o
+<code>filter</code> é mais curto, mais difícil de errar e — detalhe importante — deixa claro para quem lê que
+aquilo é um recorte, não um valor calculado.</p>
+
+<p>Tem também uma diferença de desempenho que vale entender cedo: os dois jeitos leem a mesma tabela uma vez só.
+O banco faz uma passada e, para cada linha, alimenta todas as agregações daquela consulta. Não é “quatro
+consultas” disfarçadas — é uma leitura só com quatro contadores. É por isso que um painel com dez colunas de
+recorte ainda é rápido, e por isso que quatro consultas separadas, cada uma lendo a tabela inteira, são bem mais
+caras.</p>
+
+<h2>2. O jeito antigo: <code>case</code> dentro da agregação</h2>
+
+<p>A receita antiga é transformar a condição em valor. <code>count(case when status = 'entregue' then 1 end)</code>
+conta as linhas em que a condição vale, porque o <code>case</code> devolve <code>1</code> nesses casos e
+<code>NULL</code> nos outros — e a agregação ignora o <code>NULL</code>.</p>
+
+<p>O erro clássico está a uma palavra de distância: escrever <code>else 0</code>. Aí o <code>case</code> devolve
+<code>0</code> em vez de <code>NULL</code>, o <code>count</code> conta todos os zeros, e o número sai igual ao
+total de pedidos. Quem nunca caiu nisso vai cair: é a pegadinha mais comum de relatório feito com
+<code>case</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os dois jeitos, lado a lado</caption>
+<thead><tr><th>Objetivo</th><th>Com <code>case</code></th><th>Com <code>filter</code></th></tr></thead>
+<tbody>
+<tr><td>contar entregues</td><td><code>count(case when status = 'entregue' then 1 end)</code></td><td><code>count(*) filter (where status = 'entregue')</code></td></tr>
+<tr><td>somar o pago</td><td><code>sum(case when status = 'pago' then total end)</code></td><td><code>sum(total) filter (where status = 'pago')</code></td></tr>
+<tr><td>média dos entregues</td><td><code>avg(case when status = 'entregue' then total end)</code></td><td><code>avg(total) filter (where status = 'entregue')</code></td></tr>
+<tr><td>o que acontece com o resto</td><td>vira <code>NULL</code> e a agregação ignora</td><td>a linha nem entra na conta</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que o <code>then 1 end</code> sem <code>else</code> é obrigatório: é o <code>NULL</code> implícito que
+faz a contagem funcionar. E repare também que o <code>filter</code> não muda o valor agregado — ele muda quais
+linhas chegam até ele. A diferença parece filosófica e é bem prática: com <code>filter</code> não existe
+“valor neutro” para escolher, então não existe o <code>else 0</code> para errar.</p>
+
+<h2>3. <code>filter</code>: a cláusula que acompanha a agregação</h2>
+
+<p>O <code>filter</code> vem logo depois do parênteses da função de agregação, com a condição entre parênteses.
+Ele pertence àquela agregação específica: numa mesma consulta, cada coluna pode ter o seu recorte, e o
+<code>where</code> geral continua valendo para todas.</p>
+
+<dl class="anatomy">
+<dt><code>count(*)</code></dt>
+<dd>A agregação em si, com o seu argumento. Pode ser <code>count(*)</code>, <code>sum(total)</code>,
+<code>avg(total)</code>, <code>count(distinct cliente_id)</code>.</dd>
+<dt><code>filter</code></dt>
+<dd>A palavra que abre o recorte. Vem depois da agregação fechada, nunca antes nem no meio dos
+argumentos.</dd>
+<dt><code>(where status = 'entregue')</code></dt>
+<dd>A condição, entre parênteses, com a palavra <code>where</code> obrigatória dentro. É a mesma expressão que
+você escreveria no <code>where</code> da consulta.</dd>
+<dt><code>as entregues</code></dt>
+<dd>O alias da coluna. Vale dar nome: a coluna sem nome sai como <code>count</code> e o relatório fica
+ilegível.</dd>
+<dt>o <code>where</code> da consulta</dt>
+<dd>Continua tendo o seu papel: filtra as linhas antes de qualquer agregação. Os dois convivem — o
+<code>where</code> escolhe o universo, o <code>filter</code> escolhe o recorte de cada coluna.</dd>
+<dt>o <code>case</code></dt>
+<dd>Não é obrigatório, mas continua válido. Só lembre do <code>else 0</code>: ele transforma a contagem em
+contagem de tudo.</dd>
+</dl>
+
+<div class="trypg" data-goal="texto:30.95">
+  <p class="try-task">A consulta traz a média de todos os pedidos, que é 20,95. O relatório precisa da média
+  dos pedidos <em>entregues</em>: use <code>filter</code> na agregação.</p>
+<pre class="sql">select round(avg(total), 2) as media
+from pedidos;</pre>
+<pre class="out">
+media
+-----
+20.95
+(1 row)
+</pre>
+  <pre class="solucao">select round(avg(total) filter (where
+               status = 'entregue'), 2)
+         as media
+from pedidos;</pre>
+</div>
+
+<p>A média sobe de 20,95 para 30,95 porque o pedido aberto de 9,90 sai da conta. A média de todos mistura o que
+já foi entregue com o que ainda está em aberto — é o tipo de número que parece certo e leva a decisão errada.</p>
+
+<p>No terminal, o resumo completo fica assim, com quatro recortes na mesma linha:</p>
+
+<pre class="term">loja=# select count(*) as pedidos,
+loja-#        count(*) filter (where status = 'entregue') as entregues,
+loja-#        sum(total) filter (where status = 'pago') as pago,
+loja-#        sum(total) filter (where status = 'cancelado') as cancelado
+loja-# from pedidos;
+ pedidos | entregues |  pago | cancelado
+---------+-----------+-------+-----------
+       4 |         2 | 12.00 |
+(1 row)</pre>
+
+<p>A coluna <code>cancelado</code> veio vazia, não zero. Isso não é um bug: nenhum pedido foi cancelado, então
+não há linha para somar, e a soma de nenhuma linha é <code>NULL</code>. A coluna <code>entregues</code>, que é
+uma contagem, veio <code>2</code> — e se não houvesse nenhum entregue, viria <code>0</code>. Guarde essa
+diferença: <code>count</code> conta zero, <code>sum</code> não soma nada.</p>
+
+<h2>4. Uma linha, vários recortes — por cliente</h2>
+
+<p>O uso mais frequente é o relatório por cliente: quantos pedidos entregues, quantos pagos, quantos no total. O
+jeito antigo usava um <code>where</code> para escolher um status e perdia os outros; o jeito com
+<code>filter</code> mantém todas as linhas no <code>from</code> e recorta dentro de cada coluna.</p>
+
+<div class="trypg" data-goal="texto:Caio;;texto:pagos">
+  <p class="try-task">O relatório por cliente só mostra quem tem pedido entregue, porque o status está no
+  <code>where</code>. Traga todo mundo com <code>left join</code> e conte entregues e pagos com
+  <code>filter</code>.</p>
+<pre class="sql">select c.nome, count(*) as entregues
+from clientes c
+  join pedidos p
+    on p.cliente_id = c.id
+where p.status = 'entregue'
+group by c.nome
+order by c.nome;</pre>
+<pre class="out">
+nome | entregues
+-----+----------
+Ana  |         1
+Bia  |         1
+(2 rows)
+</pre>
+  <pre class="solucao">select c.nome,
+       count(*) filter
+         (where p.status = 'entregue')
+         as entregues,
+       count(*) filter
+         (where p.status = 'pago')
+         as pagos
+from clientes c
+  left join pedidos p
+    on p.cliente_id = c.id
+group by c.nome
+order by c.nome;</pre>
+</div>
+
+<p>O resultado tem três linhas: Ana com 1 entregue e 1 pago, Bia com 1 entregue e 0 pagos, Caio com 0 e 0. O
+<code>left join</code> é o que mantém o Caio, que só tem um pedido em aberto — com <code>join</code> comum ele
+desapareceria, e o relatório diria que a loja tem dois clientes.</p>
+
+<p>Repare que <code>count(*)</code> conta a linha do <code>left join</code>, inclusive quando o lado direito vem
+vazio. Se você quiser contar só pedidos de verdade, use <code>count(p.id)</code>: a contagem de uma coluna ignora
+o <code>NULL</code>, e aí quem não tem pedido aparece com <code>0</code> em vez de <code>1</code>.</p>
+
+<p>Essa diferença entre <code>count(*)</code> e <code>count(coluna)</code> é a mesma que existe entre “contar
+linhas” e “contar valores”. Com <code>filter</code> no meio, a soma das duas regras pode confundir: o
+<code>filter</code> decide quais linhas chegam; a escolha do argumento decide o que é contado dentro delas. Quando
+o relatório é por cliente com <code>left join</code>, o hábito saudável é usar <code>count(p.id)</code> em todas
+as colunas de contagem — assim ninguém precisa lembrar da linha fantasma do cliente sem pedido.</p>
+
+<h2>5. Quando o recorte não tem nenhuma linha</h2>
+
+<p>Essa é a parte que mais confunde quem está começando, e ela vale uma tabela. Cada agregação tem um “vazio”
+próprio, e ele não é sempre zero.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada agregação devolve quando o recorte não tem linha</caption>
+<thead><tr><th>Agregação</th><th>Com recorte vazio</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td><code>count(*)</code></td><td><code>0</code></td><td>contar nenhuma linha dá zero</td></tr>
+<tr><td><code>count(coluna)</code></td><td><code>0</code></td><td>idem; só não conta os <code>NULL</code> da coluna</td></tr>
+<tr><td><code>sum(total)</code></td><td><code>NULL</code></td><td>somar nenhum valor não dá zero: não dá nada</td></tr>
+<tr><td><code>avg(total)</code></td><td><code>NULL</code></td><td>média de nenhum valor</td></tr>
+<tr><td><code>max</code>/<code>min</code></td><td><code>NULL</code></td><td>não há maior nem menor de nada</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Para o relatório, o comum é querer <code>0.00</code> no lugar do vazio:
+<code>coalesce(sum(total) filter (where status = 'pago'), 0)</code>. O <code>coalesce</code> troca o
+<code>NULL</code> por zero na hora de exibir, sem mexer na regra — e é a única forma de distinguir “não vendi
+nada” de “não sei quanto vendi”.</p>
+
+<p>Cuidado com o sinal contrário: <code>coalesce</code> em cima de uma contagem que já devolve <code>0</code> é
+inofensivo, mas em cima de uma soma que devia ser <code>NULL</code> ele esconde a diferença. Se o relatório precisa
+saber que não houve linha, não use <code>coalesce</code> na consulta: trate na apresentação.</p>
+
+<h2>6. A porcentagem e a divisão inteira</h2>
+
+<p>Com dois recortes na mesma linha, o passo seguinte é a proporção: “qual porcentagem dos pedidos foi
+entregue?”. A conta é simples, e o resultado costuma sair errado por um motivo que não tem nada a ver com o
+<code>filter</code>: a divisão entre inteiros.</p>
+
+<div class="trypg" data-goal="texto:50.0">
+  <p class="try-task">A porcentagem sai <code>50</code>, sem casa decimal, porque a conta é feita com inteiros.
+  Faça a divisão acontecer no mundo dos números com casas, com <code>100.0</code> e <code>round</code>.</p>
+<pre class="sql">select count(*) as pedidos,
+       100 * count(*) filter (where
+         status = 'entregue') / count(*)
+         as pct
+from pedidos;</pre>
+<pre class="out">
+pedidos | pct
+--------+----
+      4 |  50
+(1 row)
+</pre>
+  <pre class="solucao">select count(*) as pedidos,
+       round(100.0 * count(*) filter
+         (where status = 'entregue')
+         / count(*), 1) as pct
+from pedidos;</pre>
+</div>
+
+<p>O resultado correto é <code>50.0</code>: dois pedidos entregues de quatro. Com inteiros, a divisão
+<code>200 / 4</code> daria <code>50</code>, e o relatório mostraria <code>50</code> — que parece igual e não é:
+perde as casas e, numa conta como <code>1 / 3</code>, mostraria <code>0</code>. O <code>100.0</code> força o
+cálculo com casas decimais, e o <code>round(…, 1)</code> decide quantas aparecem.</p>
+
+<p>Esse é um erro que o <code>filter</code> não causa e não conserta: ele está na aritmética. Mas aparece sempre
+junto, porque relatório de recorte quase sempre termina em porcentagem. Vale desconfiar de qualquer
+<code>0</code> ou <code>50</code> redondo demais.</p>
+
+<p>Há uma segunda armadilha na mesma conta: dividir por zero. Se o denominador for uma contagem, ele nunca é zero
+— <code>count(*)</code> de nenhuma linha é <code>0</code>, mas a consulta ainda devolve uma linha, e a divisão por
+zero estoura com <code>division by zero</code>. Nesse caso, proteja a conta com
+<code>nullif(count(*), 0)</code> no denominador: em vez de erro, a coluna sai <code>NULL</code>, que é honesto
+(“não há base para calcular”) e não derruba o relatório.</p>
+
+<h2>7. Onde mais o <code>filter</code> funciona</h2>
+
+<p>O <code>filter</code> não é exclusivo do <code>count</code>. Ele acompanha qualquer função de agregação,
+inclusive as que recebem <code>distinct</code>, e também as funções de janela. Alguns usos que aparecem no dia a
+dia:</p>
+
+<p><strong>Contar valores distintos num recorte.</strong>
+<code>count(distinct cliente_id) filter (where status = 'entregue')</code> conta quantos clientes diferentes
+compraram e receberam — e a mesma consulta pode trazer o total de clientes distintos ao lado, sem subconsulta.</p>
+
+<p><strong>Filtrar grupos inteiros no <code>having</code>.</strong> O <code>having</code> aceita a agregação com
+<code>filter</code> como qualquer outra: <code>having count(*) filter (where status = 'pago') &gt; 0</code>
+devolve só os clientes que têm pelo menos um pedido pago.</p>
+
+<p><strong>Dentro de uma função de janela.</strong> A forma é
+<code>count(*) filter (where status = 'entregue') over ()</code>: a janela soma o recorte em todas as linhas do
+conjunto e repete o valor em cada uma. É o caminho para mostrar o número do recorte ao lado de cada pedido, sem
+<code>group by</code> — assunto das aulas de janela, mas vale saber que a cláusula acompanha.</p>
+
+<p><strong>Com <code>order by</code> na própria agregação.</strong> <code>string_agg(nome, ', ')</code> aceita
+<code>filter</code> do mesmo jeito, o que permite montar listas recortadas sem subconsulta: os nomes dos produtos
+de uma categoria, os e-mails de quem comprou no mês.</p>
+
+<p>Vale reparar em uma coisa que o <code>filter</code> não faz: ele não muda o <code>group by</code> nem cria
+grupos. Os recortes acontecem dentro de cada grupo, depois que as linhas foram separadas. Se você agrupa por
+cliente e filtra por status dentro da agregação, cada cliente continua com uma linha só — o que muda é o que cada
+coluna conta. Quem espera “um grupo por status” está pensando em <code>group by</code>, não em recorte.</p>
+
+<p>Também não dá para usar o recorte como se fosse uma coluna comum: <code>filter</code> não aparece no
+<code>select</code>, não aceita alias e não vai para o <code>order by</code>. Para ordenar por um número
+recortado, repita a expressão no <code>order by</code> ou envolva a consulta em uma subconsulta — a segunda
+alternativa costuma ser mais legível.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que dizia 4 entregues</p>
+<p>Um painel mostrava “entregues: 4” com quatro pedidos na base, sendo dois entregues. A consulta era
+<code>count(case when status = 'entregue' then 1 else 0 end)</code>: o <code>else 0</code> fazia o
+<code>count</code> contar todos os pedidos. O conserto foi trocar por
+<code>count(*) filter (where status = 'entregue')</code> — três palavras a menos e o número certo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A coluna “cancelado” que sumia do CSV</p>
+<p>A exportação trazia a coluna de cancelados vazia, e a planilha tratava célula vazia como zero — o que era
+verdade naquele mês e virou problema quando um pedido foi cancelado e o valor não apareceu. A causa era um
+<code>sum</code> sem <code>coalesce</code> em uma base sem cancelamentos: a soma de nenhuma linha é
+<code>NULL</code>, e o CSV exporta <code>NULL</code> como vazio.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A porcentagem que dava 0%</p>
+<p>Um relatório de conversão mostrava <code>0%</code> em todos os meses, mesmo com vendas. A conta era
+<code>100 * vendas / visitas</code>, toda em inteiros: com 3 vendas e 400 visitas, a divisão dava
+<code>0</code>. O <code>100.0</code> resolveu. O curioso é que o número certo era 0,75% — pequeno o bastante
+para o zero passar despercebido por semanas.</p>
+</div>
+
+<h2>9. As duas tabelas para consultar com pressa</h2>
+
+<p>A primeira é das armadilhas; a segunda, dos recortes que valem decorar. As duas servem para consulta rápida no
+meio do trabalho, não para leitura seguida.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Armadilhas comuns com recortes</caption>
+<thead><tr><th>Sintoma</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td>o número sai igual ao total</td><td><code>else 0</code> dentro do <code>count</code></td><td>tirar o <code>else</code> ou usar <code>filter</code></td></tr>
+<tr><td><code>syntax error at or near "filter"</code></td><td><code>filter</code> depois de uma coluna, não de uma agregação</td><td>colocar logo após o parênteses da agregação</td></tr>
+<tr><td>a soma vem vazia</td><td>o recorte não tem linha e <code>sum</code> devolve <code>NULL</code></td><td><code>coalesce(…, 0)</code></td></tr>
+<tr><td>a porcentagem vem <code>0</code></td><td>divisão entre inteiros</td><td><code>100.0 *</code> e <code>round</code></td></tr>
+<tr><td>o cliente sem pedido desapareceu</td><td><code>join</code> comum em vez de <code>left join</code></td><td><code>left join</code> + <code>count(p.id)</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Recortes que aparecem todo dia</caption>
+<thead><tr><th>Pergunta</th><th>Expressão</th></tr></thead>
+<tbody>
+<tr><td>quantos entregues</td><td><code>count(*) filter (where status = 'entregue')</code></td></tr>
+<tr><td>quanto entrou de pago</td><td><code>sum(total) filter (where status = 'pago')</code></td></tr>
+<tr><td>ticket médio dos entregues</td><td><code>avg(total) filter (where status = 'entregue')</code></td></tr>
+<tr><td>quantos clientes distintos compraram</td><td><code>count(distinct cliente_id) filter (where status &lt;&gt; 'cancelado')</code></td></tr>
+<tr><td>o mês passado</td><td><code>sum(total) filter (where feito_em &gt;= date '2026-11-01')</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. O erro que ensina onde o <code>filter</code> mora</h2>
+
+<p>Quando o <code>filter</code> aparece no lugar errado, a mensagem é de sintaxe — e a seta aponta exatamente para
+a palavra. É o caso de quem tenta filtrar uma coluna em vez de uma agregação:</p>
+
+<pre class="term">loja=# select total filter (where true) from pedidos;
+ERROR:  syntax error at or near "filter"
+LINE 1: select total filter (where true) from pedidos
+                     ^</pre>
+
+<p>O banco não tem como adivinhar o que você queria: <code>total</code> é uma coluna, e coluna não aceita
+recorte. O conserto é colocar uma agregação em volta (<code>sum(total) filter (…)</code>) ou levar a condição para
+o <code>where</code> da consulta. A regra de bolso: <code>filter</code> é sempre filho de uma
+agregação.</p>
+
+<p>Vale notar o que a mensagem <em>não</em> diz: ela não fala de parênteses nem de <code>where</code> faltando,
+porque a palavra chegou cedo demais para o banco entender a intenção. Erros de sintaxe apontam o lugar; o
+significado quem completa é você.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select count(*) as pedidos,
+       count(*) <input data-answer="filter"> (where status = 'entregue')
+         as entregues
+from pedidos;</div>
+<p class="ex-dica">Dica: é a palavra que abre o recorte de uma agregação — a que vem logo depois do parênteses
+fechado, com o <code>where</code> dentro dos seus próprios parênteses.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>count(*) filter (where status = 'pago')</code>
+faz?</p>
+<label><input type="radio" name="q1"> filtra as linhas da consulta e conta só as pagas</label>
+<label><input type="radio" name="q1"> conta as linhas que satisfazem a condição, sem mexer nas outras
+colunas</label>
+<label><input type="radio" name="q1"> devolve <code>NULL</code> quando não há pedido pago</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que <code>else 0</code> dentro do <code>case</code>
+atrapalha a contagem?</p>
+<label><input type="radio" name="q2"> porque o zero é somado ao total</label>
+<label><input type="radio" name="q2"> porque muda o tipo da coluna</label>
+<label><input type="radio" name="q2"> porque o <code>count</code> passa a contar os zeros, e o número vira o
+total de linhas</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O recorte não traz nenhuma linha. O que
+<code>sum(total) filter (…)</code> devolve?</p>
+<label><input type="radio" name="q3"> <code>NULL</code></label>
+<label><input type="radio" name="q3"> <code>0</code></label>
+<label><input type="radio" name="q3"> um erro de agregação vazia</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>filter (where …)</code> é o recorte de uma agregação: fica logo depois do parênteses da função e vale
+só para aquela coluna. Na mesma consulta, cada agregação pode ter o seu recorte, e o <code>where</code> geral
+continua escolhendo o universo de linhas.</p>
+
+<p>Ele substitui o <code>case when</code> dentro da agregação e elimina a pegadinha do <code>else 0</code>, que
+faz o <code>count</code> contar todas as linhas. Funciona com <code>count</code>, <code>sum</code>,
+<code>avg</code>, <code>count(distinct …)</code>, no <code>having</code> e nas funções de janela.</p>
+
+<p>Duas armadilhas não vêm do <code>filter</code> e aparecem sempre: <code>sum</code> de recorte vazio é
+<code>NULL</code> (não zero), e divisão entre inteiros perde as casas — use <code>100.0</code> e
+<code>round</code>. Na próxima aula, os percentis e a moda: a mediana que a média esconde.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

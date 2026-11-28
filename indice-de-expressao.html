@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Índice de expressão | Guia PostgreSQL</title>
+<meta name="description" content="Como indexar uma expressão no PostgreSQL: o índice em lower(nome), por que ele só serve quando a consulta usa a mesma expressão e quando vale a pena pagar esse preço.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Índice de <span class="hl">expressão</span></h1>
+<p class="intro">A Ana passou a anotar os contatos da padaria numa tabela: quem quer receber o aviso do
+pão quentinho, quem encomenda bolo, quem já comprou uma vez. O problema apareceu na primeira busca: a
+lista foi digitada por três pessoas diferentes, e o mesmo cliente virou <code>ANA 42</code> num dia e
+<code>Ana 42</code> no outro. Procurar por <code>ana 42</code> não acha nada. Nesta aula a Ana cria um
+índice sobre uma <em>expressão</em> — o resultado de uma função, não a coluna crua — e aprende a única
+regra que faz esse índice funcionar: a consulta precisa usar exatamente a mesma expressão.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um índice de expressão e por que ele existe.</li>
+  <li>Por que um índice comum em <code>nome</code> não resolve a busca por <code>lower(nome)</code>.</li>
+  <li>Como criar o índice com <code>create index … on tabela (expressão)</code>.</li>
+  <li>A regra de ouro: a expressão da consulta tem de casar com a do índice.</li>
+  <li>Quando vale a pena (busca seletiva) e quando não vale (quase toda a tabela).</li>
+  <li>Por que <code>now()</code> não pode ser indexado e o que é uma função imutável.</li>
+  <li>Como conferir a expressão de um índice que já existe.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a lista de contatos da padaria</h2>
+
+<p>A lista de contatos da Ana nasceu de um caderno e virou tabela quando ela percebeu que precisava
+buscar nomes. São mil e poucas linhas, cada uma com um número no fim do nome para diferenciar as pessoas
+que têm o mesmo primeiro nome: <code>Ana 42</code>, <code>ANA 43</code>, <code>Ana 44</code>. Quem
+digitou não combinou nada com ninguém: às vezes o nome veio todo em maiúscula, às vezes só a primeira
+letra. Do ponto de vista do banco, <strong>são textos diferentes</strong>. <code>ANA 42</code> e
+<code>Ana 42</code> não são “o mesmo nome com outra roupa”: são duas sequências de caracteres distintas,
+como <code>casa</code> e <code>Casa</code>.</p>
+
+<p>Isso não é implicância do PostgreSQL; é o que significa comparar texto. A comparação é feita
+caractere por caractere, e a maiúscula tem um código diferente da minúscula. Quando a Ana pede
+<code>where nome = 'ana 42'</code>, o banco procura a sequência exata <code>a-n-a-espaço-4-2</code> e não
+encontra, porque na tabela está <code>A-n-a-espaço-4-2</code>. A saída mais comum de quem está começando
+é usar <code>ilike</code>, que ignora maiúsculas — e funciona — mas tem um preço que a aula vai mostrar
+adiante.</p>
+
+<p>A solução que a Ana quer é outra: guardar a tabela como está (o nome como a pessoa digitou, porque é
+assim que ela reconhece o cliente na tela) e manter, ao lado, uma estrutura ordenada pelo nome
+<em>normalizado</em>. Essa estrutura é um índice de expressão. A ideia é a mesma de uma lista telefônica
+que tivesse uma segunda edição, ordenada pelo nome escrito só com minúsculas, só para facilitar a busca —
+mantendo a edição original para imprimir na etiqueta.</p>
+
+<h2>2. O que é um índice de expressão</h2>
+
+<p>Um índice comum guarda o valor de uma coluna, em ordem, com um ponteiro para a linha. O índice em
+<code>nome</code> guarda <code>ANA 42</code>, <code>ANA 43</code>, <code>Ana 44</code>… e é ótimo para
+buscar pelo texto exato. Um índice de expressão guarda o <strong>resultado de um cálculo</strong> feito
+a partir da coluna: <code>lower(nome)</code> vira <code>ana 42</code>, <code>lower(email)</code> vira o
+e-mail em minúsculas, <code>date_trunc('day', criado_em)</code> vira o dia sem a hora. O banco calcula a
+expressão uma vez, na hora de criar o índice, e guarda o resultado em ordem.</p>
+
+<p>A analogia que ajuda: o índice comum é um fichário ordenado pelo nome do cliente como está no
+cadastro. O índice de expressão é um segundo fichário, ordenado pelo nome <em>passado pelo normalizador
+de texto</em> — o mesmo que a telefonista usa quando não quer saber se você gritou ou sussurrou o nome.
+Os dois fichários convivem. A tabela continua com o dado original; o índice só acrescenta um caminho mais
+curto até ele.</p>
+
+<p>Como todo índice, esse também é um objeto separado: ocupa espaço, é atualizado a cada
+<code>insert</code>, <code>update</code> e <code>delete</code>, e pode ser apagado com
+<code>drop index</code> sem tocar nos dados. Ele não muda o resultado de nenhuma consulta — muda só a
+velocidade. Se você apagar o índice, as consultas continuam corretas e ficam mais lentas; é por isso que
+“criar índice” nunca é obrigatório para acertar, só para andar rápido.</p>
+
+<h2>3. Por que o índice comum não serve</h2>
+
+<p>O detalhe que trava quase todo mundo: um índice em <code>nome</code> não serve para
+<code>where lower(nome) = 'ana 42'</code>. O motivo é de ordem. O índice está ordenado pelo texto cru:
+primeiro todas as linhas que começam com maiúscula, depois as que começam com minúscula, conforme a
+ordem de comparação. Procurar <code>ana 42</code> nessa ordem é como procurar uma palavra num dicionário
+que foi ordenado de trás para frente: a informação pode estar lá, mas o caminho de busca não existe.</p>
+
+<p>O banco não tem como “adivinhar” que <code>lower(nome)</code> é uma versão do que está no índice; ele
+compara o que a consulta pediu com o que o índice oferece. Se a consulta pede
+<code>lower(nome)</code> e o índice oferece <code>nome</code>, não há casamento, e o plano vira uma
+varredura completa. É por isso que a primeira caixa desta aula começa com a palavra <code>Seq Scan</code>,
+e não com o índice.</p>
+
+<p>Ler esse plano ensina três coisas de uma vez. <code>Seq Scan</code> quer dizer “leu a tabela inteira,
+linha por linha”; <code>Filter</code> quer dizer “e testou a condição em cada uma”. O <code>cost</code> é
+o preço estimado da brincadeira, e <code>rows</code> é a aposta do planejador sobre quantas linhas passam
+no filtro. Note que o filtro mostra <code>lower(nome)</code>: o banco entendeu a consulta, calculou a
+função em cada linha e comparou. Funciona — só custa caro.</p>
+
+<h2>4. Criando o índice da expressão</h2>
+
+<p>A sintaxe é a mesma do índice comum, com um parêntese a mais. O nome do índice é escolha sua (a
+convenção é <code>tabela_coluna_idx</code>, e aqui vale registrar a expressão:
+<code>contatos_nome_lower_idx</code>). O que muda é o que vai entre parênteses: não a coluna, mas a
+expressão <em>inteira</em>, com a função e o argumento.</p>
+
+<div class="trypg" data-goal="texto:Index Scan using contatos_nome_lower_idx;;existe:indice:contatos_nome_lower_idx" data-seed="vazio">
+  <p class="try-task">Crie a tabela de contatos com mil linhas de nomes em maiúscula e minúscula, rode o
+  <code>explain</code> e veja a varredura completa. Depois crie o índice em <code>lower(nome)</code> e
+  rode o <code>explain</code> de novo: o plano tem de trocar de <code>Seq Scan</code> para
+  <code>Index Scan</code>.</p>
+<pre class="sql">create table contatos (id int primary key, nome text);
+
+insert into contatos
+select g, (case when g % 2 = 0 then 'Ana' else 'ANA' end) || ' ' || g
+from generate_series(1, 1000) g;
+
+analyze contatos;
+
+explain select * from contatos where lower(nome) = 'ana 42';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1000
+ANALYZE
+QUERY PLAN
+--------------------------------------------------------
+Seq Scan on contatos  (cost=0.00..21.00 rows=5 width=11)
+  Filter: (lower(nome) = 'ana 42'::text)
+(2 rows)
+</pre>
+<pre class="solucao">create table contatos (id int primary key, nome text);
+
+insert into contatos
+select g, (case when g % 2 = 0 then 'Ana' else 'ANA' end) || ' ' || g
+from generate_series(1, 1000) g;
+
+analyze contatos;
+
+create index contatos_nome_lower_idx on contatos (lower(nome));
+
+analyze contatos;
+
+explain select * from contatos where lower(nome) = 'ana 42';</pre>
+</div>
+
+<p>A resposta do motor para a segunda metade é curta e vale ler devagar:</p>
+
+<pre class="term">QUERY PLAN
+---------------------------------------------------------------------------------------
+Index Scan using contatos_nome_lower_idx on contatos  (cost=0.28..8.29 rows=1 width=11)
+  Index Cond: (lower(nome) = 'ana 42'::text)
+(2 rows)</pre>
+
+<p>Três coisas mudaram. O nó virou <code>Index Scan using contatos_nome_lower_idx</code>, isto é, “usando
+o índice que você criou”. O <code>Filter</code> virou <code>Index Cond</code>, a condição que o índice
+resolve sozinho, sem olhar linha por linha. E o custo caiu de <code>21.00</code> para <code>8.29</code>.
+Repare também na estimativa: antes o planejador chutava cinco linhas, porque não tinha estatística sobre
+a expressão; depois do <code>analyze</code> ele aposta uma — e é uma mesmo, porque o nome 42 existe uma
+vez só.</p>
+
+<dl class="anatomy">
+<dt>create index</dt>
+<dd>O comando que cria o índice. Ele lê a tabela inteira uma vez e monta a estrutura ordenada.</dd>
+<dt>contatos_nome_lower_idx</dt>
+<dd>O nome do índice. Precisa ser único no schema e é por ele que você o apaga depois.</dd>
+<dt>on contatos</dt>
+<dd>A tabela indexada. O índice pertence a uma tabela e morre com ela.</dd>
+<dt>(lower(nome))</dt>
+<dd>A expressão, entre parênteses. Tem de ser idêntica à que a consulta usa — mesma função, mesmo
+argumento, mesma ordem.</dd>
+<dt>using btree</dt>
+<dd>O tipo de índice (opcional na escrita). B-tree é o padrão e serve para igualdade, ordem e
+intervalos.</dd>
+<dt>analyze contatos</dt>
+<dd>Recolhe as estatísticas da tabela. Sem elas o planejador estima no escuro e pode escolher mal.</dd>
+</dl>
+
+<h2>5. A regra de ouro: a expressão tem de casar</h2>
+
+<p>Aqui está o motivo de tanta gente criar o índice e não ver diferença nenhuma. O banco não compara
+“intenções”, compara texto de expressão. Se o índice guarda <code>lower(nome)</code>, a consulta tem de
+escrever <code>lower(nome)</code>. Se ela escrever <code>upper(nome)</code>, ou <code>nome</code> puro,
+ou <code>lower(trim(nome))</code>, o índice não serve — mesmo que, para uma pessoa, tudo isso seja “buscar
+o nome sem diferenciar maiúsculas”.</p>
+
+<div class="trypg" data-goal="texto:Index Cond: (lower(nome) = 'ana 42'::text)" data-seed="vazio">
+  <p class="try-task">A tabela já tem o índice em <code>lower(nome)</code>, mas a consulta abaixo usa
+  <code>upper(nome)</code> e por isso varre tudo. Troque a expressão da consulta para ela casar com o
+  índice e o plano tem de mostrar <code>Index Cond</code>.</p>
+<pre class="sql">create table contatos (id int primary key, nome text);
+
+insert into contatos
+select g, (case when g % 2 = 0 then 'Ana' else 'ANA' end) || ' ' || g
+from generate_series(1, 1000) g;
+
+create index contatos_nome_lower_idx on contatos (lower(nome));
+
+analyze contatos;
+
+explain select * from contatos where upper(nome) = 'ANA 42';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1000
+CREATE INDEX
+ANALYZE
+QUERY PLAN
+--------------------------------------------------------
+Seq Scan on contatos  (cost=0.00..21.00 rows=5 width=11)
+  Filter: (upper(nome) = 'ANA 42'::text)
+(2 rows)
+</pre>
+<pre class="solucao">create table contatos (id int primary key, nome text);
+
+insert into contatos
+select g, (case when g % 2 = 0 then 'Ana' else 'ANA' end) || ' ' || g
+from generate_series(1, 1000) g;
+
+create index contatos_nome_lower_idx on contatos (lower(nome));
+
+analyze contatos;
+
+explain select * from contatos where lower(nome) = 'ana 42';</pre>
+</div>
+
+<p>Vale decorar a lista curta do que casa e do que não casa, porque o erro não dá mensagem nenhuma: a
+consulta continua devolvendo o resultado certo, só devagar. Com o índice em <code>lower(nome)</code>:</p>
+
+<ul>
+  <li><code>where lower(nome) = 'ana 42'</code> — casa, e o índice é usado.</li>
+  <li><code>where nome = 'ana 42'</code> — não casa: a coluna crua não é a expressão indexada.</li>
+  <li><code>where upper(nome) = 'ANA 42'</code> — não casa: outra função, outro valor guardado.</li>
+  <li><code>where lower(nome) like 'ana 4%'</code> — costuma casar, porque prefixo vira intervalo; o
+  padrão com <code>%</code> no começo não casa, porque não há como saber onde ele começa.</li>
+  <li><code>where nome ilike 'ana 42'</code> — não casa: <code>ilike</code> é outra forma de comparação,
+  sem relação com o índice em <code>lower</code>.</li>
+</ul>
+
+<p>Essa última linha explica por que <code>ilike</code> é tão tentador e tão caro. Ele resolve o problema
+de verdade — acha <code>ANA 42</code> digitando <code>ana 42</code> — mas não tem jeito de usar um índice
+B-tree comum: o banco precisa testar linha por linha. Para uma tabela de mil linhas ninguém nota; para
+uma de um milhão, nota-se muito.</p>
+
+<h2>6. Quando vale a pena</h2>
+
+<p>Índice de expressão não é “melhor” que índice comum: é uma ferramenta para um caso específico, o de
+quem precisa filtrar por um valor calculado. A pergunta certa não é “posso indexar?”, e sim “a consulta
+que eu rodo todo dia devolve poucas linhas e sempre com a mesma expressão?”. Se a resposta é sim nas duas
+partes, vale.</p>
+
+<p>O “poucas linhas” é o que decide. Um índice serve para chegar rápido a um punhado de linhas; se a
+consulta devolve metade da tabela, ler a tabela inteira é mais barato do que passear pelo índice. Com a
+mesma tabela de mil contatos e o mesmo índice em <code>lower(nome)</code>, a consulta ampla volta para a
+varredura completa — e isso é o planejador trabalhando a seu favor, não um defeito. Rodando <code>where lower(nome) &gt;= 'a'</code>, o plano é
+<code>Seq Scan on contatos</code>, com <code>cost=0.00..21.00</code> e <code>rows=1000</code>:
+mil de mil linhas passam no filtro. Nesse caso, mesmo com o índice disponível, o custo de ler o índice
+e depois voltar para a tabela seria maior do que ler a tabela de ponta a ponta. Compare com a busca por
+um contato específico, que devolve uma linha e custa <code>8.29</code>: a diferença entre os dois planos é
+a diferença entre procurar uma palavra no dicionário e ler o dicionário inteiro.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Expressões comuns e a consulta que casa com cada uma</caption>
+<thead><tr><th>Índice</th><th>Consulta que usa</th><th>Para quê</th></tr></thead>
+<tbody>
+<tr><td><code>(lower(nome))</code></td><td><code>where lower(nome) = …</code></td><td>Buscar nome sem
+diferenciar maiúsculas</td></tr>
+<tr><td><code>(lower(email))</code></td><td><code>where lower(email) = …</code></td><td>Login por e-mail,
+que as pessoas digitam de qualquer jeito</td></tr>
+<tr><td><code>(date_trunc('day', criado_em))</code></td><td><code>where date_trunc('day', criado_em) =
+…</code></td><td>Relatório por dia quando a coluna guarda data e hora</td></tr>
+<tr><td><code>(upper(codigo))</code></td><td><code>where upper(codigo) = …</code></td><td>Código de
+produto que vem em maiúscula na nota</td></tr>
+<tr><td><code>(preco * 1.1)</code></td><td><code>where preco * 1.1 = …</code></td><td>Valor já com
+acréscimo, quando a conta é fixa</td></tr>
+<tr><td><code>(lower(nome), cidade)</code></td><td><code>where lower(nome) = … and cidade = …</code></td>
+<td>Duas condições no mesmo índice (assunto da aula de índice composto)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um aviso sobre a tabela acima: a segunda coluna é a expressão que casa <em>literalmente</em> com a
+primeira. Qualquer criatividade — trocar a ordem dos argumentos, usar <code>trim</code> a mais, mudar a
+constante — quebra o casamento em silêncio. Quando a consulta não usa o índice e você não entende por quê,
+o primeiro reflexo deve ser comparar as duas expressões caractere por caractere.</p>
+
+<h2>7. O preço de manter</h2>
+
+<p>Todo índice é atualizado junto com a tabela. Cada <code>insert</code> na tabela de contatos grava
+também uma entrada no índice em <code>lower(nome)</code>: o banco precisa calcular a função e inserir o
+resultado na posição certa. Cada <code>update</code> que mexe no nome faz o mesmo. Em uma tabela que
+recebe muita escrita e é consultada pouco, índices demais atrapalham mais do que ajudam — é por isso que
+a regra prática é indexar o que dói, não o que parece bonito.</p>
+
+<p>Há também uma restrição de projeto que surpreende: a expressão do índice tem de ser <strong>imutável</strong>,
+isto é, tem de devolver sempre o mesmo resultado para a mesma linha. <code>lower(nome)</code> é imutável:
+para o mesmo texto, sempre a mesma minúscula. <code>now()</code>, não: o valor muda a cada segundo, e o
+índice ficaria errado no instante seguinte. O PostgreSQL recusa a criação com uma mensagem específica.</p>
+
+<div class="trypg" data-goal="existe:indice:contatos_nome_lower_idx" data-seed="vazio">
+  <p class="try-task">O primeiro palpite da Ana foi indexar a data de hoje, para achar os contatos do dia.
+  Rode e leia o erro: o banco recusa porque <code>now()</code> não é imutável. Depois crie o índice que
+  resolve a busca por nome sem diferenciar maiúsculas.</p>
+<pre class="sql">create table contatos (id int primary key, nome text);
+
+insert into contatos
+select g, (case when g % 2 = 0 then 'Ana' else 'ANA' end) || ' ' || g
+from generate_series(1, 1000) g;
+
+create index contatos_dia_idx on contatos ((now()::date));</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1000
+ERROR:  functions in index expression must be marked IMMUTABLE
+LINE 1: create index contatos_dia_idx on contatos ((now()::date))
+                                                   ^
+</pre>
+<pre class="solucao">create table contatos (id int primary key, nome text);
+
+insert into contatos
+select g, (case when g % 2 = 0 then 'Ana' else 'ANA' end) || ' ' || g
+from generate_series(1, 1000) g;
+
+create index contatos_nome_lower_idx on contatos (lower(nome));</pre>
+</div>
+
+<p>A mensagem é <code>functions in index expression must be marked IMMUTABLE</code> — “as funções na
+expressão do índice precisam ser marcadas como imutáveis”. O <code>LINE 1</code> aponta o trecho
+<code>(now()::date)</code> com o caret embaixo. Não há conserto de digitação: se o valor muda com o tempo,
+ele não pode morar num índice. O que se indexa é o dado que veio com a linha (o nome, o e-mail, o código);
+para “contatos do dia” usa-se um índice na coluna de data crua ou um índice parcial — assuntos das
+próximas aulas.</p>
+
+<p>E o índice criado precisa ser conferido. O <code>\d contatos</code> lista o <em>nome</em> dos índices,
+mas não a expressão:</p>
+
+<pre class="term">Table "public.contatos"
+Column | Type    | Nullable | Default
+-------+---------+----------+--------
+id     | integer | NO       |
+nome   | text    | YES      |
+(2 rows)
+Indexes:
+    "contatos_nome_lower_idx"
+    "contatos_pkey"
+Constraints:
+    contatos_pkey PRIMARY KEY (id)</pre>
+
+<p>Para ver a expressão, a fonte é o catálogo <code>pg_indexes</code>, que guarda a definição:
+<code>select indexname, indexdef from pg_indexes where tablename = 'contatos'</code> devolve
+<code>CREATE INDEX contatos_nome_lower_idx ON public.contatos USING btree (lower(nome))</code>. Essa
+linha é a prova de que o índice é o que você pensa que é — e o primeiro lugar para olhar quando a consulta
+não usa o índice que “existe”.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">“Criei o índice e ficou igual”</p>
+<p>Quase sempre a consulta não usa a expressão exata. Abra o <code>explain</code> e leia a linha do
+<code>Filter</code>: ela mostra a expressão que o banco está calculando. Compare com o
+<code>indexdef</code> do índice. Se uma tem <code>upper</code> e a outra tem <code>lower</code>, achou o
+problema. O conserto é escolher uma das duas formas e usar a mesma nos dois lugares.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Duas pessoas digitam o nome de dois jeitos</p>
+<p>A tentação é “arrumar” os dados antigos com um <code>update</code> e proibir maiúscula daqui para
+frente. Funciona até aparecer uma importação nova com outro jeito. Índice de expressão não briga com os
+dados: ele aceita a bagunça e cria um caminho ordenado por cima dela. Se depois a padaria quiser padronizar
+a digitação, ótimo — mas o índice continua válido, porque continua calculando a mesma função.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice ocupa espaço e ninguém usa</p>
+<p>Índice não usado é peso morto: ocupa disco e cobra pedágio em toda escrita. Confira com
+<code>select indexname, indexdef from pg_indexes where tablename = 'contatos'</code> e pergunte, para cada
+um, qual consulta ele serve. Se não houver resposta, <code>drop index</code> nele. Criar de novo é barato
+numa tabela pequena; manter índice inútil não é.</p>
+</div>
+
+<h2>9. Referência rápida e um exercício</h2>
+
+<p>Duas listas curtas para o dia em que algo der errado, e depois o exercício. Guarde a primeira coluna
+como “o que eu vejo” e a segunda como “o que eu faço”: no começo, o trabalho é quase todo tradução de
+mensagem.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que aparece e o que fazer</caption>
+<thead><tr><th>O que você vê</th><th>O que quer dizer</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>functions in index expression must be marked IMMUTABLE</code></td><td>A expressão muda de
+valor sozinha (data, hora, sorteio)</td><td>Indexar a coluna crua ou uma função imutável</td></tr>
+<tr><td><code>relation "contatos_nome_lower_idx" already exists</code></td><td>Já existe um índice com
+esse nome</td><td>Usar <code>if not exists</code> ou apagar o antigo antes</td></tr>
+<tr><td><code>syntax error at or near "("</code></td><td>Faltou parêntese na expressão composta</td>
+<td>Expressões com mais de uma coluna ou conta vão entre parênteses duplos</td></tr>
+<tr><td><code>Index Cond</code> ausente no <code>explain</code></td><td>A consulta não casou com o
+índice</td><td>Comparar a expressão da consulta com o <code>indexdef</code></td></tr>
+<tr><td><code>Seq Scan</code> com <code>Filter</code> e <code>rows</code> alto</td><td>A consulta devolve
+muita linha e a varredura é mais barata</td><td>Nada a consertar: é o plano certo para o caso</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício usa a mesma tabela das caixas. A ideia é completar a consulta de modo que ela case com um
+índice criado em <code>lower(nome)</code>, sem trocar o índice. Se você errar, nada quebra — só volta a
+varredura completa, e o <code>explain</code> mostra.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta que casa com o índice</p>
+<div class="ex-code">create index contatos_nome_lower_idx on contatos (lower(nome));
+
+select id, nome from contatos
+where <input data-answer="lower(nome)"> = 'ana 42';</div>
+<p class="ex-dica">Dica: a expressão vai igualzinha nos dois lugares, incluindo a função e a coluna. Se
+você escrever <code>upper</code>, ou deixar a coluna crua, o índice não é usado — e a consulta continua
+devolvendo a linha certa, o que torna o erro difícil de perceber.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Índice de expressão é a resposta para “eu filtro por um valor calculado e a tabela é grande”. Ele guarda
+o resultado da expressão em ordem, e por isso só serve quando a consulta pede exatamente aquela expressão.
+Criar é uma linha; o difícil é manter os dois lados iguais. E nem sempre ele deve ser usado: quando a
+consulta devolve quase tudo, a varredura completa é o plano correto.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual consulta usa um índice criado com
+<code>create index i on contatos (lower(nome))</code>?</p>
+<label><input type="radio" name="q1"> <code>where nome = 'ana 42'</code></label>
+<label><input type="radio" name="q1"> <code>where lower(nome) = 'ana 42'</code></label>
+<label><input type="radio" name="q1"> <code>where nome ilike 'ana 42'</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que acontece ao criar um índice com
+<code>(now()::date)</code>?</p>
+<label><input type="radio" name="q2"> o índice é criado e atualizado a cada segundo</label>
+<label><input type="radio" name="q2"> o banco cria o índice vazio e avisa depois</label>
+<label><input type="radio" name="q2"> o banco recusa, porque a função não é imutável</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O índice de expressão existe, a consulta casa com ele,
+mas o plano escolheu <code>Seq Scan</code>. O que provavelmente aconteceu?</p>
+<label><input type="radio" name="q3"> a consulta devolve tantas linhas que ler a tabela inteira sai mais
+barato</label>
+<label><input type="radio" name="q3"> o índice foi apagado pelo <code>analyze</code></label>
+<label><input type="radio" name="q3"> o PostgreSQL não usa índices em tabelas com mais de mil linhas</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Um índice de expressão guarda o resultado de uma função — <code>lower(nome)</code>,
+<code>date_trunc('day', criado_em)</code> — em ordem, com ponteiro para a linha. Ele é criado com
+<code>create index nome on tabela (expressão)</code> e só é usado quando a consulta escreve a
+<em>mesma</em> expressão: <code>upper</code> no lugar de <code>lower</code>, ou a coluna crua, derrubam o
+plano para <code>Seq Scan</code> sem nenhum aviso. Na tabela de mil contatos do guia, a busca por
+<code>lower(nome)</code> saiu de <code>cost=0.00..21.00</code> com <code>Filter</code> para
+<code>cost=0.28..8.29</code> com <code>Index Cond</code>. A expressão precisa ser imutável — <code>now()</code>
+não pode — porque o valor guardado tem de continuar verdadeiro. E, como todo índice, ele só compensa
+quando a consulta devolve poucas linhas: filtrar quase a tabela inteira continua sendo trabalho de
+varredura. Para ver a expressão de um índice que já existe, <code>pg_indexes.indexdef</code>; para saber
+se ele foi usado, o <code>explain</code> — que é exatamente o assunto da próxima aula.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

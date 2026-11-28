@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DELETE | Guia PostgreSQL</title>
+<meta name="description" content="O DELETE na prática: o WHERE e o DELETE 0, o cascade da chave estrangeira, o TRUNCATE, o erro que segura a exclusão e por que apagar não devolve espaço.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O <span class="hl">DELETE</span></h1>
+<p class="intro">O cliente desistiu do pedido, o pão venceu, a promoção de ontem não vale mais. Em algum
+momento a Ana precisa <em>tirar</em> linha do banco, e o comando para isso é o <code>DELETE</code>. É o
+comando mais perigoso dos três que mudam dado, porque apagar é a única operação que não tem “voltar o valor
+antigo”. Nesta aula ela apaga um pedido e vê os itens irem junto, tenta apagar um produto e é barrada pela
+chave estrangeira, esvazia uma tabela com <code>TRUNCATE</code> e descobre por que o disco não fica mais
+vazio depois de tudo isso.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>DELETE</code> faz e a diferença entre apagar linha e apagar tabela.</li>
+  <li>O papel do <code>WHERE</code> e o que <code>DELETE 0</code> está dizendo.</li>
+  <li>Como o <code>on delete cascade</code> apaga os filhos junto com o pai.</li>
+  <li>Por que a chave estrangeira às vezes impede a exclusão — e o que fazer.</li>
+  <li>Quando usar <code>TRUNCATE</code> em vez de <code>DELETE</code>.</li>
+  <li>Por que o espaço em disco não volta sozinho, e o que o <code>VACUUM</code> faz.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o pedido que não vai mais sair</h2>
+
+<p>Às onze da manhã o telefone tocou: o cliente do pedido 4 desistiu. O pedido estava com status
+<code>aberto</code>, total de 9,90, um suco de laranja. A Ana poderia marcar como <code>cancelado</code> e
+deixar o registro para a história — e, na maioria dos casos, é o que se faz. Mas ela combinou com o cliente
+de apagar de vez, e o banco permite: o comando é o <code>DELETE</code>.</p>
+
+<p>Aqui aparece a primeira decisão de desenho, e ela não é técnica: apagar ou marcar como cancelado? Quem
+apaga perde o histórico — não sabe mais que o pedido existiu, não consegue contar quantas desistências houve
+no mês, não tem como reverter um engano. Quem marca mantém a verdade inteira e esconde o que não interessa com
+um <code>WHERE status &lt;&gt; 'cancelado'</code> nas consultas. Durante muitos anos, a resposta madura é
+marcar; o <code>DELETE</code> fica para o que realmente não deve existir mais: dado de teste, linha duplicada,
+registro criado por engano.</p>
+
+<p>Nesta aula a Ana apaga de verdade, porque é assim que se aprende o comando — e porque o banco da padaria é
+pequeno e o estrago é reversível com a semente. Em produção, o hábito é o mesmo do <code>UPDATE</code>:
+<code>SELECT</code> com o filtro antes, contagem depois, e <code>begin</code> por perto quando a dúvida é
+grande.</p>
+
+<h2>2. O DELETE em uma frase</h2>
+
+<p><code>DELETE FROM tabela WHERE condição</code> remove as linhas em que a condição é verdadeira. Ele não
+apaga a tabela, não apaga a coluna e não muda o esquema: a tabela continua lá, com as mesmas colunas, apenas
+com menos linhas. Quem apaga a estrutura é o <code>DROP TABLE</code>, que é outro comando e outro assunto.</p>
+
+<dl class="anatomy">
+<dt>delete from pedidos</dt>
+<dd>A tabela de onde as linhas saem. Sempre com <code>FROM</code> — diferente do <code>SELECT</code>, aqui ele
+não é opcional.</dd>
+<dt>where id = 4</dt>
+<dd>O filtro. Sem ele, todas as linhas da tabela vão embora.</dd>
+<dt>using</dt>
+<dd>Permite usar outra tabela na condição do <code>DELETE</code>, como o <code>FROM</code> do
+<code>UPDATE</code>.</dd>
+<dt>returning</dt>
+<dd>Devolve as linhas apagadas como resultado. Tem aula própria, logo adiante.</dd>
+<dt>DELETE n</dt>
+<dd>A resposta: quantas linhas foram removidas. <code>DELETE 0</code> quer dizer que nada casou.</dd>
+<dt>truncate</dt>
+<dd>Outro comando: esvazia a tabela inteira de uma vez, sem passar linha por linha.</dd>
+</dl>
+
+<p>A transação vale aqui como vale no <code>UPDATE</code>: dentro de um <code>begin</code>, o
+<code>DELETE</code> pode ser desfeito com <code>rollback</code> até o <code>commit</code>. É a rede de
+segurança de quem está aprendendo e também a de quem tem pressa em produção. A diferença é que, depois do
+<code>commit</code>, não existe comando que traga a linha de volta — só backup.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As cláusulas do DELETE</caption>
+<thead><tr><th>Cláusula</th><th>O que faz</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>delete from</code></td><td>diz de qual tabela as linhas saem</td><td><code>delete from pedidos</code></td></tr>
+<tr><td><code>where</code></td><td>escolhe as linhas</td><td><code>where id = 4</code></td></tr>
+<tr><td><code>using</code></td><td>traz outra tabela para a condição</td><td><code>using clientes c</code></td></tr>
+<tr><td><code>returning</code></td><td>devolve o que foi apagado</td><td><code>returning id</code></td></tr>
+<tr><td><code>;</code></td><td>fecha o comando</td><td><code>;</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>3. O WHERE e o <code>DELETE 0</code></h2>
+
+<p>A conversa sobre o <code>WHERE</code> é a mesma do <code>UPDATE</code>, com uma diferença de gravidade.
+Errar um <code>UPDATE</code> sem filtro reescreve valores que você pode reconstruir; errar um
+<code>DELETE</code> sem filtro esvazia a tabela, e o que sumiu não tem valor antigo para consultar. É por
+isso que o comando mais temido do SQL é <code>delete from clientes;</code>, sem <code>WHERE</code>.</p>
+
+<p>Do outro lado está o <code>DELETE 0</code>, que assusta por parecer falha e quase nunca é. Zero linhas
+significa que o filtro não casou com nada: o id não existe, o status já mudou, a data está em outro fuso, a
+linha já foi apagada por outro processo. O banco obedeceu — não havia o que apagar. Quem não lê a contagem
+acha que apagou e segue em frente, deixando o registro lá.</p>
+
+<p>A caixa abaixo começa com o erro clássico de digitação: o pedido é o 4, mas o comando pede o 5. Rode,
+olhe a resposta e o estado das tabelas; depois corrija o número.</p>
+
+<div class="trypg" data-goal="texto:DELETE 1;;valor:select count(*) from pedidos=3;;valor:select count(*) from itens_pedido=5">
+  <p class="try-task">Apague o pedido 4 (o cliente desistiu). O painel tem de responder
+  <code>DELETE 1</code> e as contagens têm de ficar em 3 pedidos e 5 itens.</p>
+<pre class="sql">delete from pedidos
+where id = 5;</pre>
+<pre class="out">
+DELETE 0
+</pre>
+<pre class="solucao">delete from pedidos
+where id = 4;</pre>
+</div>
+
+<p>Com <code>id = 5</code> a resposta é <code>DELETE 0</code> e as contagens continuam em 4 pedidos e 6 itens.
+Com <code>id = 4</code> a resposta é <code>DELETE 1</code> — mas repare no segundo número: os itens foram de 6
+para 5, sem que você tivesse pedido. O pedido levou o item dele junto. É o assunto da próxima seção.</p>
+
+<h2>4. O cascade: apagar o pai leva o filho</h2>
+
+<p>O banco da padaria tem uma regra escrita no esquema: a chave estrangeira de <code>itens_pedido</code> para
+<code>pedidos</code> foi criada com <code>on delete cascade</code>. Isso quer dizer: quando o pedido é
+apagado, todo item que aponta para ele é apagado na mesma hora, dentro da mesma transação. Ou os dois somem,
+ou nenhum some.</p>
+
+<p>A analogia é a da comanda. O pedido é a comanda presa no balcão; os itens são as linhas escritas nela.
+Jogar a comanda no lixo sem rasgar as linhas deixaria papéis soltos apontando para uma comanda que não
+existe — e é exatamente esse absurdo que a chave estrangeira impede. O <code>cascade</code> é a decisão de que
+as linhas não fazem sentido sozinhas, então vão embora com o pai.</p>
+
+<p>Nem toda relação é assim. O item aponta para o produto com uma chave estrangeira <em>sem</em>
+<code>cascade</code> — porque apagar um produto não deve apagar o histórico de vendas dele. As duas escolhas
+são legítimas e foram tomadas na criação da tabela, não na hora do <code>DELETE</code>. Quem escreve o
+comando precisa saber qual é qual; quem cria a tabela precisa pensar nisso antes.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As ações possíveis de uma chave estrangeira no delete</caption>
+<thead><tr><th>Ação</th><th>O que acontece com o filho</th><th>Quando faz sentido</th></tr></thead>
+<tbody>
+<tr><td><code>no action</code> (padrão)</td><td>a exclusão do pai é recusada se houver filho</td><td>quando o filho é história que não pode sumir</td></tr>
+<tr><td><code>restrict</code></td><td>igual ao padrão, checado na hora</td><td>mesma ideia, checagem imediata</td></tr>
+<tr><td><code>cascade</code></td><td>o filho é apagado junto</td><td>quando o filho não existe sem o pai</td></tr>
+<tr><td><code>set null</code></td><td>o filho fica, com a referência vazia</td><td>quando o vínculo é opcional</td></tr>
+<tr><td><code>set default</code></td><td>o filho volta para um valor padrão</td><td>raro; útil em migração de dados</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>5. A chave estrangeira que segura</h2>
+
+<p>O outro lado do <code>cascade</code> é o bloqueio. O café coado aparece num item de pedido; se você tentar
+apagar o produto, o banco recusa, porque o item passaria a apontar para um produto inexistente. A mensagem é
+longa e específica, e vale ler até o fim: ela diz qual tabela segura, qual constraint barrou e qual chave está
+em uso.</p>
+
+<p>A caixa abaixo tenta apagar o café direto. Vai dar erro. O jeito certo é apagar primeiro o que aponta para
+ele — o item do pedido — e só então o produto. Essa ordem não é capricho: é a ordem em que o banco consegue
+manter a coerência em cada passo.</p>
+
+<div class="trypg" data-goal="texto:DELETE 1;;valor:select count(*) from produtos=3;;valor:select count(*) from itens_pedido=5">
+  <p class="try-task">O café coado saiu de linha. Apague o produto de id 2 — lembrando que existe um item de
+  pedido apontando para ele. O painel tem de responder <code>DELETE 1</code> e deixar 3 produtos.</p>
+<pre class="sql">delete from produtos
+where id = 2;</pre>
+<pre class="out">
+ERROR:  update or delete on table "produtos" violates foreign key constraint "itens_pedido_produto_id_fkey" on table "itens_pedido"
+DETAIL:  Key (id)=(2) is still referenced from table "itens_pedido".
+</pre>
+<pre class="solucao">delete from itens_pedido
+where produto_id = 2;
+
+delete from produtos
+where id = 2;</pre>
+</div>
+
+<p>A primeira tentativa não apaga nada: o comando inteiro é recusado. O erro, na sessão do
+<code>psql</code>, é este:</p>
+
+<pre class="term">loja=# delete from produtos where id = 2;
+ERROR:  update or delete on table "produtos" violates foreign key constraint "itens_pedido_produto_id_fkey" on table "itens_pedido"
+DETAIL:  Key (id)=(2) is still referenced from table "itens_pedido".</pre>
+
+<p>Traduzindo: “tentar apagar (ou mudar) a linha da tabela <code>produtos</code> viola a chave estrangeira
+<code>itens_pedido_produto_id_fkey</code>, que está na tabela <code>itens_pedido</code>”, e o
+<code>DETAIL</code> aponta a chave em uso: <code>id = 2</code> ainda é referenciado. Note a ordem das palavras
+no começo da mensagem — “update or delete” — porque o banco usa a mesma checagem para mudar o
+<code>id</code> e para apagar a linha.</p>
+
+<p>Com as duas instruções, a resposta é <code>DELETE 1</code> duas vezes e as contagens ficam em 3 produtos e 5
+itens. Existe uma terceira saída, que é mudar a regra da tabela: recriar a chave estrangeira com
+<code>on delete cascade</code>. Não faça isso no meio de um incidente: mudar a regra para “resolver” a
+exclusão de hoje é uma decisão de modelagem, e ela vai apagar históricos no futuro.</p>
+
+<h2>6. TRUNCATE: o rolo compressor</h2>
+
+<p>Quando o objetivo é esvaziar a tabela inteira — fim de teste, recarga de dados, limpeza de tabela
+temporária — o <code>DELETE</code> é o jeito lento. Ele passa linha por linha, gera registro de cada
+exclusão e pode ser desfeito. O <code>TRUNCATE</code> faz outra coisa: descarta o conteúdo da tabela de uma
+vez, sem visitar linha por linha, e é muito mais rápido em tabela grande.</p>
+
+<p>O preço é que ele é mais grosseiro. O <code>TRUNCATE</code> pega um lock exclusivo na tabela — ninguém lê
+nem escreve enquanto ele roda — e não dispara os gatilhos de linha que um <code>DELETE</code> dispararia. Em
+compensação, no PostgreSQL ele também é transacional: dá para fazer <code>begin; truncate …; rollback;</code>
+e a tabela volta. Muita gente não sabe disso e trata o comando como se fosse irreversível.</p>
+
+<p>E ele esbarra na mesma chave estrangeira. Você não pode truncar uma tabela que é referenciada por outra com
+linhas apontando para ela, a menos que trunque as duas juntas ou use <code>cascade</code>. A caixa abaixo
+mostra o erro e a correção.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pedidos=0;;valor:select count(*) from itens_pedido=0">
+  <p class="try-task">Esvazie as tabelas de pedidos e de itens de uma vez, para começar o dia com o caixa
+  zerado. O painel tem de mostrar as duas contagens em zero.</p>
+<pre class="sql">truncate pedidos;</pre>
+<pre class="out">
+ERROR:  cannot truncate a table referenced in a foreign key constraint
+DETAIL:  Table "itens_pedido" references "pedidos".
+HINT:  Truncate table "itens_pedido" at the same time, or use TRUNCATE ... CASCADE.
+</pre>
+<pre class="solucao">truncate pedidos, itens_pedido;</pre>
+</div>
+
+<p>Sozinho, o <code>truncate pedidos</code> responde com erro e uma sugestão no <code>HINT</code>: “trunque a
+tabela <code>itens_pedido</code> ao mesmo tempo, ou use <code>TRUNCATE ... CASCADE</code>”. Com as duas
+tabelas na mesma instrução, a resposta é <code>TRUNCATE</code> e as contagens vão a zero.</p>
+
+<p>Existe ainda o <code>truncate pedidos restart identity</code>, que também reinicia a sequência do
+<code>id</code>: o próximo pedido volta a ser o número 1. É útil em banco de teste e perigoso em produção,
+porque ids repetidos confundem log, cache e integração. Sem <code>restart identity</code>, a sequência
+continua de onde parou — o que quase sempre é o que você quer.</p>
+
+<h2>7. Por que o espaço não volta</h2>
+
+<p>Aqui está a parte que surpreende todo mundo: apagar linha não deixa o arquivo menor. O PostgreSQL guarda a
+tabela em páginas de 8 KB; o <code>DELETE</code> marca as linhas como mortas, mas as páginas continuam
+alocadas, esperando serem reaproveitadas por linhas futuras. O disco ocupado pela tabela só diminui se o
+arquivo for reescrito — e isso é <code>VACUUM FULL</code> ou <code>pg_repack</code>, não
+<code>DELETE</code>.</p>
+
+<p>O número abaixo é real, medido na tabela de itens da padaria: o tamanho antes, o <code>DELETE</code> de
+todas as linhas e o tamanho depois. O mesmo arquivo, do mesmo tamanho, com o conteúdo vazio.</p>
+
+<pre class="term">loja=# select pg_size_pretty(pg_relation_size('itens_pedido')) as tamanho;
+tamanho
+----------
+8192 bytes
+(1 row)
+
+loja=# delete from itens_pedido;
+DELETE 6
+loja=# select pg_size_pretty(pg_relation_size('itens_pedido')) as tamanho;
+tamanho
+----------
+8192 bytes
+(1 row)
+
+loja=# vacuum itens_pedido;
+VACUUM</pre>
+
+<p>O <code>VACUUM</code> não devolve espaço ao sistema operacional: ele marca as páginas como disponíveis para
+reuso, para que o próximo <code>INSERT</code> aproveite aquele lugar em vez de pedir mais disco. Quem devolve
+espaço é o <code>VACUUM FULL</code>, que reescreve a tabela inteira e, por isso, trava a tabela durante a
+operação — em tabela grande, é janela de manutenção.</p>
+
+<p>Por que isso importa para quem começa? Porque o sintoma “apaguei tudo e o disco continua cheio” aparece em
+toda empresa, e a explicação nunca é “o banco não apagou”. O dado foi apagado; o arquivo é que continua
+reservado. Em tabela que cresce e encolhe o tempo todo, o caminho é o autovacuum (que roda sozinho) fazer o
+reuso; em tabela que encolheu de vez, é uma manutenção planejada.</p>
+
+<h2>8. DELETE, TRUNCATE e DROP: quem faz o quê</h2>
+
+<p>Os três comandos parecem a mesma coisa para quem está com pressa, e são bem diferentes. Um apaga linhas e
+pode ser desfeito; o outro esvazia a tabela de uma vez; o terceiro apaga a tabela inteira, com estrutura e
+tudo. Trocar um pelo outro é a origem de muitos incidentes.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os três jeitos de “tirar coisa do banco”</caption>
+<thead><tr><th></th><th><code>DELETE</code></th><th><code>TRUNCATE</code></th><th><code>DROP TABLE</code></th></tr></thead>
+<tbody>
+<tr><td>o que sai</td><td>as linhas que o <code>WHERE</code> escolher</td><td>todas as linhas</td><td>a tabela inteira</td></tr>
+<tr><td>velocidade</td><td>linha por linha</td><td>de uma vez</td><td>imediata</td></tr>
+<tr><td>desfaz com <code>rollback</code>?</td><td>sim, se ainda não houve <code>commit</code></td><td>sim</td><td>sim, dentro de transação</td></tr>
+<tr><td>dispara gatilhos de linha</td><td>sim</td><td>não</td><td>não</td></tr>
+<tr><td>devolve espaço na hora</td><td>não</td><td>sim, para a tabela</td><td>sim, para o sistema</td></tr>
+<tr><td>precisa de <code>WHERE</code></td><td>na prática, sempre</td><td>não existe</td><td>não existe</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma regra de bolso que funciona: <code>DELETE</code> é para apagar <em>algumas</em> linhas;
+<code>TRUNCATE</code> é para esvaziar a tabela <em>inteira</em> e começar de novo; <code>DROP</code> é para
+quando a tabela não deve mais existir. E, em produção, cada um deles pede uma confirmação diferente: o
+primeiro, um <code>SELECT</code> com o filtro; o segundo, certeza de que ninguém está usando; o terceiro,
+backup.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O delete sem where na tabela de clientes</p>
+<p>A pessoa queria apagar um cliente de teste e rodou <code>delete from clientes;</code>. Neste banco o
+comando é recusado, porque <code>pedidos</code> aponta para <code>clientes</code> sem cascade: o banco não
+deixa o pedido ficar sem dono. O susto vale a lição — se a chave fosse <code>cascade</code>, o mesmo comando
+teria levado os pedidos, os itens e o total do mês sem pedir licença. Escreva o <code>WHERE</code> primeiro,
+rode o <code>SELECT</code> com ele, e só então apague; a chave estrangeira é a última linha de defesa, não a
+primeira.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O cascade que apagou mais do que devia</p>
+<p>Um administrador apagou uma linha de <code>clientes</code> para “limpar um cadastro duplicado”. Como
+algumas tabelas tinham <code>on delete cascade</code> em cadeia, levou junto os pedidos, os itens e os
+lançamentos financeiros. Cada <code>cascade</code> foi decidido por alguém, em algum momento, e a soma deles
+pode chegar longe: antes de apagar, desenhe o caminho. No <code>psql</code>, <code>\d tabela</code> mostra as
+chaves estrangeiras e o que cada uma faz.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O truncate que travou a loja</p>
+<p>Para recarregar a tabela de produtos, alguém rodou <code>truncate produtos cascade</code> em horário de
+pico. O lock exclusivo esperou as consultas em andamento terminarem, e todas as novas ficaram na fila. Quando
+o comando finalmente rodou, ele também apagou os itens de pedido que referenciavam os produtos. Recarga de
+tabela em produção é janela de manutenção, não clique de intervalo de almoço.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que <code>DELETE 0</code> significa?</p>
+<label><input type="radio" name="q1"> que o comando falhou</label>
+<label><input type="radio" name="q1"> que a tabela está bloqueada</label>
+<label><input type="radio" name="q1"> que nenhuma linha casou com o <code>WHERE</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. O que <code>on delete cascade</code> faz?</p>
+<label><input type="radio" name="q2"> apaga as linhas filhas quando o pai é apagado</label>
+<label><input type="radio" name="q2"> impede a exclusão do pai enquanto houver filhos</label>
+<label><input type="radio" name="q2"> apaga a tabela inteira depois de um dia sem uso</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Por que o arquivo da tabela não diminui depois de um
+<code>DELETE</code>?</p>
+<label><input type="radio" name="q3"> porque o banco guarda uma cópia de segurança de cada linha</label>
+<label><input type="radio" name="q3"> porque as páginas ficam reservadas para reuso; só reescrever a tabela
+devolve espaço</label>
+<label><input type="radio" name="q3"> porque o <code>DELETE</code> só marca as linhas como “a apagar” na
+próxima semana</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">delete from pedidos
+<input data-answer="where"> status = 'cancelado';</div>
+<p class="ex-dica">Dica: sem essa palavra, todos os pedidos — pagos, entregues e abertos — iriam embora junto
+com os itens deles.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>DELETE FROM tabela WHERE condição</code> remove linhas; a tabela e as colunas continuam lá. Sem
+<code>WHERE</code>, tudo vai embora, e a resposta <code>DELETE 0</code> quer dizer que nada casou — não que o
+comando falhou. A contagem devolvida é a sua conferência imediata.</p>
+
+<p>As chaves estrangeiras decidem o resto: com <code>on delete cascade</code>, apagar o pai leva os filhos
+(sem aviso, mas dentro da mesma transação); sem cascade, o banco recusa a exclusão e mostra
+<code>violates foreign key constraint</code> com a chave em uso no <code>DETAIL</code>. Nesse caso, apague o
+filho primeiro ou repense a regra — não a mude no meio do incidente.</p>
+
+<p><code>TRUNCATE</code> esvazia a tabela de uma vez, é rápido, também é transacional e também esbarra em
+chave estrangeira; resolve-se listando as tabelas juntas ou usando <code>cascade</code>. E apagar não devolve
+espaço: as páginas ficam reservadas para reuso, o <code>VACUUM</code> as libera internamente e só o
+<code>VACUUM FULL</code> reescreve o arquivo. Na próxima aula a Ana descobre como saber o que um
+<code>INSERT</code>, um <code>UPDATE</code> ou um <code>DELETE</code> acabou de fazer: o
+<code>RETURNING</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

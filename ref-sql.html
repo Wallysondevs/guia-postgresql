@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A linguagem SQL | Guia PostgreSQL</title>
+<meta name="description" content="O mapa da linguagem SQL: os verbos e as famílias DDL, DML, DCL e TCL, a ordem das cláusulas na consulta, a ordem em que o banco executa e os erros que revelam a diferença.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>A linguagem <span class="hl">SQL</span></h1>
+<p class="intro">A Ana escreve <code>select</code> todo dia, mas vive trocando a ordem das cláusulas e
+nunca tem certeza se <code>delete</code> é da mesma família que <code>drop</code>. Esta página é o mapa
+da linguagem: os verbos, as famílias (DDL, DML, DCL), a ordem em que as cláusulas se escrevem e a ordem
+em que o banco realmente as executa. É para abrir com pressa, achar a linha no Ctrl+F e voltar ao
+trabalho — o passo a passo fica nas aulas do Nível 1.</p>
+
+<div class="note">
+<strong>Como usar esta página</strong>
+<ul>
+  <li>Esqueceu a ordem das cláusulas? Vá direto à tabela 2, na seção 4.</li>
+  <li>Quer saber se o comando mexe na estrutura ou nos dados? Tabela 1, na mesma seção.</li>
+  <li>Recebeu um erro e não sabe o que ele quer dizer? Seção 6.</li>
+  <li>Quer praticar dois minutos? As duas caixas da seção 7 rodam SQL de verdade.</li>
+  <li>Precisa do tipo de um valor ou da sintaxe de uma função? Veja <a href="ref-tipos.html">Tipos</a>
+  e <a href="ref-funcoes.html">Funções</a>.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página</h2>
+
+<p>SQL é a língua que o PostgreSQL entende. Ela é velha, curta e cheia de palavras em inglês que fazem
+sentido: <code>select</code> é “escolha”, <code>from</code> é “de”, <code>where</code> é “onde”. O que
+não é óbvio é a <em>gramática</em>: a ordem em que as palavras aparecem é fixa, e trocar duas de lugar
+produz erro. É por isso que existe esta página.</p>
+
+<p>Ela cobre quatro coisas, e só elas. Primeiro, os verbos — o que cada comando faz e a que família
+pertence. Segundo, a ordem das cláusulas de uma consulta, na sequência em que você digita. Terceiro, a
+ordem em que o banco executa essa mesma consulta, que é diferente e explica a maioria dos erros de
+iniciante. Quarto, as mensagens de erro que apontam para essas diferenças.</p>
+
+<p>O que ela <strong>não</strong> cobre: o passo a passo de cada comando, os detalhes de cada tipo,
+funções e índices. Para isso existem as aulas (<code>where.html</code>, <code>inner-join.html</code>,
+<code>delete.html</code>) e as outras páginas de referência. Aqui, cada linha é um lembrete; o
+aprofundamento está linkado no fim.</p>
+
+<p>Um truque que funciona melhor do que parece: leia a consulta em voz alta, em português, na ordem
+em que está escrita. “Selecione nome e preço, de produtos, onde o preço é maior que dez, ordenado pelo
+preço.” Se a frase sai embolada, a consulta também sai. Quem lê SQL como frase erra menos do que quem
+tenta lembrar a lista de cláusulas de cor.</p>
+
+<p>Três convenções que valem para toda a página. Palavras do SQL aparecem em <code>minúsculas</code>
+porque o PostgreSQL não liga para maiúsculas em palavra-chave: <code>SELECT</code> e
+<code>select</code> são a mesma coisa. Texto vai sempre entre aspas simples, e aspas duplas são para
+nome de objeto — trocar as duas é o erro mais comum de quem vem de outra linguagem. E todo comando
+termina em ponto e vírgula, porque é ele que avisa o cliente (o <code>psql</code>) de que a frase
+acabou.</p>
+
+<h2>2. O essencial em dez linhas</h2>
+
+<p>Se você só puder ler dez linhas, leia estas. Elas resumem a linguagem inteira no nível em que você
+vai usá-la no começo.</p>
+
+<ol>
+  <li>Uma consulta de leitura começa com <code>select</code> e diz de onde vem com <code>from</code>.</li>
+  <li>O filtro de linha é <code>where</code>; ele roda antes de qualquer agrupamento.</li>
+  <li>Agrupar é <code>group by</code>; filtrar grupo é <code>having</code>, nunca <code>where</code>.</li>
+  <li>Ordenar é <code>order by</code>; cortar o número de linhas é <code>limit</code>.</li>
+  <li>Escreve-se na ordem <code>select from where group by having order by limit</code>.</li>
+  <li>O banco executa em outra ordem: <code>from</code>, <code>where</code>, <code>group by</code>,
+  <code>having</code>, <code>select</code>, <code>order by</code>, <code>limit</code>.</li>
+  <li>Por isso o apelido criado no <code>select</code> não existe no <code>where</code>.</li>
+  <li>Mexer em dados é DML: <code>insert</code>, <code>update</code>, <code>delete</code>,
+  <code>select</code>.</li>
+  <li>Mexer na estrutura é DDL: <code>create</code>, <code>alter</code>, <code>drop</code>,
+  <code>truncate</code>.</li>
+  <li>Permissão é DCL (<code>grant</code>, <code>revoke</code>) e transação é TCL
+  (<code>begin</code>, <code>commit</code>, <code>rollback</code>).</li>
+</ol>
+
+<p>O formato completo de uma consulta de leitura, com todas as cláusulas na ordem certa, é este:</p>
+
+<pre class="term">select categoria, count(*) as itens
+  from produtos
+ where estoque &gt; 0
+ group by categoria
+having count(*) &gt;= 2
+ order by itens desc
+ limit 2;</pre>
+
+<p>Por que o <code>select</code> vem primeiro, se é o penúltimo a rodar? Porque é a pergunta. Você
+começa dizendo o que quer ver — “o nome e o preço” — e depois vai restringindo o resto. A ordem de
+escrita é a ordem da pergunta; a ordem de execução é a ordem do trabalho. Separar as duas na cabeça é o
+que faz a consulta sair certa de primeira, e é o assunto da seção 5.</p>
+
+<p>Nenhuma dessas cláusulas é obrigatória, menos o <code>select</code>. Você pode escrever
+<code>select 1;</code> e receber uma coluna com o número um — útil para testar se a conexão está viva.
+Pode escrever <code>select * from produtos;</code> e receber a tabela inteira. O que não pode é trocar a
+ordem: <code>select * where preco &gt; 10 from produtos</code> é erro de sintaxe, mesmo que a frase
+pareça mais natural em português.</p>
+
+<h2>3. Anatomia de uma consulta</h2>
+
+<p>Cada cláusula responde a uma pergunta diferente, e a ordem delas segue uma lógica de funil: primeiro
+de onde vêm as linhas, depois quais ficam, depois como se agrupam, depois o que sai, depois em que ordem
+e, por fim, quantas. Guardar a pergunta de cada peça é mais útil que decorar a lista.</p>
+
+<dl class="anatomy">
+<dt>select</dt>
+<dd>O que sai na resposta: colunas, contas, apelidos. Vem primeiro na escrita e é o penúltimo a rodar.</dd>
+<dt>from</dt>
+<dd>De onde vêm as linhas: uma tabela, várias com <code>join</code>, ou uma subconsulta. É a primeira
+peça a rodar.</dd>
+<dt>where</dt>
+<dd>Quais linhas ficam. Trabalha linha por linha, antes de qualquer agrupamento, e não conhece
+apelido.</dd>
+<dt>group by</dt>
+<dd>Como as linhas se juntam em grupos. Depois dele, cada linha da resposta representa um grupo.</dd>
+<dt>having</dt>
+<dd>Quais grupos ficam. É o filtro do grupo, e é o único lugar onde <code>count</code>,
+<code>sum</code> e companhia podem aparecer como condição.</dd>
+<dt>order by</dt>
+<dd>Em que ordem a resposta sai. Sem ele, a ordem não é garantida — e pode mudar de uma execução para
+outra.</dd>
+</dl>
+
+<p>O <code>limit</code> fica fora da lista de propósito: ele não decide o que entra, só quantas linhas
+da resposta você quer ver. E existe uma cláusula que não aparece nas consultas de leitura simples, o
+<code>join</code>, que mora dentro do <code>from</code> — ela tem aula própria
+(<a href="inner-join.html">INNER JOIN</a>), porque junta duas tabelas em uma resposta só.</p>
+
+<h2>4. O que se usa todo dia</h2>
+
+<p>A primeira tabela é o dicionário dos verbos: o que cada um faz, a que família pertence e um exemplo
+mínimo. “Família” importa porque é ela que diz se o comando mexe em dados (e pode ser desfeito com
+<code>rollback</code>) ou em estrutura (e costuma ser definitivo).</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os verbos do dia a dia, por família</caption>
+<thead><tr><th>Verbo</th><th>Família</th><th>O que faz</th><th>Exemplo mínimo</th></tr></thead>
+<tbody>
+<tr><td><code>select</code></td><td>DML (leitura)</td><td>Escolhe linhas e colunas</td><td><code>select nome from produtos;</code></td></tr>
+<tr><td><code>insert</code></td><td>DML</td><td>Acrescenta linhas</td><td><code>insert into produtos (nome) values ('Rosca');</code></td></tr>
+<tr><td><code>update</code></td><td>DML</td><td>Altera linhas que já existem</td><td><code>update produtos set preco = 1.00 where id = 1;</code></td></tr>
+<tr><td><code>delete</code></td><td>DML</td><td>Apaga linhas</td><td><code>delete from pedidos where status = 'cancelado';</code></td></tr>
+<tr><td><code>create</code></td><td>DDL</td><td>Cria objeto: tabela, índice, schema, view</td><td><code>create table fornecedores (nome text);</code></td></tr>
+<tr><td><code>alter</code></td><td>DDL</td><td>Muda a estrutura de um objeto</td><td><code>alter table produtos add column validade date;</code></td></tr>
+<tr><td><code>drop</code></td><td>DDL</td><td>Apaga o objeto inteiro, com estrutura</td><td><code>drop table fornecedores;</code></td></tr>
+<tr><td><code>truncate</code></td><td>DDL</td><td>Esvazia a tabela, mantendo a estrutura</td><td><code>truncate itens_pedido;</code></td></tr>
+<tr><td><code>grant</code></td><td>DCL</td><td>Dá permissão a um usuário</td><td><code>grant select on produtos to bia;</code></td></tr>
+<tr><td><code>revoke</code></td><td>DCL</td><td>Tira a permissão</td><td><code>revoke select on produtos from bia;</code></td></tr>
+<tr><td><code>begin</code></td><td>TCL</td><td>Abre uma transação</td><td><code>begin;</code></td></tr>
+<tr><td><code>commit</code></td><td>TCL</td><td>Confirma o que a transação fez</td><td><code>commit;</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vale reparar em duas famílias que assustam e não deveriam. DCL é só permissão: quem pode ler,
+quem pode escrever. TCL é transação: agrupar vários comandos para que valham juntos ou não valham. E, no
+PostgreSQL, DDL também participa de transação — ao contrário de outros bancos, dá para criar uma tabela
+dentro de um <code>begin</code> e desfazer com <code>rollback</code>. Isso não é licença para testar
+<code>drop</code> à toa: é um detalhe que vale saber e que a aula de transações explica com calma.</p>
+
+<p>A segunda tabela é o esqueleto da consulta. Ela serve para conferir a ordem em que você digitou — e a
+coluna “roda quando” mostra a posição real de cada peça, que é o assunto da seção seguinte.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As cláusulas, na ordem em que se escrevem</caption>
+<thead><tr><th>Cláusula</th><th>Responde</th><th>Exemplo</th><th>Roda quando</th></tr></thead>
+<tbody>
+<tr><td><code>select</code></td><td>o que sai</td><td><code>select nome, preco</code></td><td>5º</td></tr>
+<tr><td><code>from</code></td><td>de onde vem</td><td><code>from produtos</code></td><td>1º</td></tr>
+<tr><td><code>where</code></td><td>quais linhas ficam</td><td><code>where preco &gt; 10</code></td><td>2º</td></tr>
+<tr><td><code>group by</code></td><td>como agrupar</td><td><code>group by categoria</code></td><td>3º</td></tr>
+<tr><td><code>having</code></td><td>quais grupos ficam</td><td><code>having count(*) &gt; 1</code></td><td>4º</td></tr>
+<tr><td><code>order by</code></td><td>em que ordem sai</td><td><code>order by preco desc</code></td><td>6º</td></tr>
+<tr><td><code>limit</code></td><td>quantas linhas</td><td><code>limit 2</code></td><td>7º</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que <code>select</code> é a primeira cláusula que você escreve e a quinta que roda. Essa
+inversão é a explicação de metade dos erros de quem está começando, e é o que vem a seguir.</p>
+
+<h2>5. Os detalhes que confundem</h2>
+
+<p>O banco não lê a sua consulta da esquerda para a direita como você escreveu. Ele monta primeiro o
+conjunto de linhas (<code>from</code>), descarta as que não passam no filtro (<code>where</code>), junta
+em grupos (<code>group by</code>), descarta grupos (<code>having</code>), calcula o que vai aparecer
+(<code>select</code>), ordena (<code>order by</code>) e corta (<code>limit</code>). Só depois de tudo
+isso a resposta existe — e é por isso que o apelido criado no <code>select</code> ainda não existe no
+<code>where</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>A ordem que você escreve e a ordem em que o banco executa</caption>
+<thead><tr><th>Etapa</th><th>O que acontece</th><th>Consequência prática</th></tr></thead>
+<tbody>
+<tr><td>1. <code>from</code></td><td>as linhas são reunidas, com junções se houver</td><td>é aqui que o custo mora; filtrar cedo economiza trabalho</td></tr>
+<tr><td>2. <code>where</code></td><td>linha por linha, a condição é testada</td><td>não conhece apelido nem agregação</td></tr>
+<tr><td>3. <code>group by</code></td><td>as linhas sobreviventes viram grupos</td><td>só sobra uma linha por grupo</td></tr>
+<tr><td>4. <code>having</code></td><td>grupos fora da condição são descartados</td><td>é o lugar de <code>count</code>, <code>sum</code>, <code>avg</code></td></tr>
+<tr><td>5. <code>select</code></td><td>as expressões e apelidos são calculados</td><td>o apelido nasce aqui, tarde demais para o <code>where</code></td></tr>
+<tr><td>6. <code>order by</code></td><td>a resposta é ordenada</td><td>pode usar o apelido do <code>select</code></td></tr>
+<tr><td>7. <code>limit</code></td><td>as últimas linhas são cortadas</td><td>sem <code>order by</code>, o corte é imprevisível</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A segunda consequência dessa ordem aparece quando você agrupa. No momento em que existe
+<code>group by</code>, cada linha da resposta representa um grupo, e o banco precisa saber como
+transformar as várias linhas de um grupo em um valor só. Por isso toda coluna do <code>select</code>
+tem de estar no <code>group by</code> ou dentro de uma agregação — senão vem o erro da seção 6.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que confunde, o que é, o que fazer</caption>
+<thead><tr><th>Você quer</th><th>O certo</th><th>O errado que parece certo</th></tr></thead>
+<tbody>
+<tr><td>filtrar uma linha</td><td><code>where preco &gt; 10</code></td><td><code>having preco &gt; 10</code> (o having é do grupo)</td></tr>
+<tr><td>filtrar um grupo</td><td><code>having count(*) &gt; 1</code></td><td><code>where count(*) &gt; 1</code> (agregação não vale no where)</td></tr>
+<tr><td>usar um apelido</td><td><code>order by gasto desc</code></td><td><code>where gasto &gt; 30</code></td></tr>
+<tr><td>comparar texto</td><td><code>where categoria = 'padaria'</code></td><td><code>where categoria = "padaria"</code> (aspas duplas são coluna)</td></tr>
+<tr><td>ordenar e cortar</td><td><code>order by total desc limit 2</code></td><td><code>limit 2</code> sozinho</td></tr>
+<tr><td>testar a conexão</td><td><code>select 1;</code></td><td><code>select;</code> (falta o que selecionar)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas notas sobre as duas últimas linhas. Aspas duplas em SQL não marcam texto: elas marcam nome de
+objeto, e o PostgreSQL vai procurar uma coluna chamada <code>padaria</code> — daí o erro
+<code>column "padaria" does not exist</code>. E <code>limit</code> sem <code>order by</code> não
+significa “os dois primeiros”: significa “dois quaisquer”, na ordem em que o banco os entregou, que pode
+mudar amanhã.</p>
+
+<p>Outro detalhe de ordem que passa despercebido: a lista do <code>select</code> define a ordem das
+colunas na resposta, e nada mais. <code>select preco, nome</code> devolve as mesmas linhas que
+<code>select nome, preco</code>, em colunas trocadas. Já a ordem das <em>linhas</em> só existe se você
+pedir com <code>order by</code> — e é aí que mora a diferença entre uma resposta que parece certa hoje e
+uma que sai diferente amanhã. Quando o assunto é “o primeiro de cada grupo”, o caminho é janela
+(<a href="ref-janelas.html">Funções de janela</a>), não <code>limit</code>.</p>
+
+<p>Uma palavra sobre <code>distinct</code>, que é a cláusula que a gente esquece de listar. Ele vale para
+a linha inteira do <code>select</code>, e não para uma coluna: <code>select distinct categoria</code>
+devolve duas linhas (as duas categorias), enquanto <code>select distinct categoria, nome</code> devolve
+quatro, porque nenhum par se repete. Se você quiser “uma linha por categoria”, o instrumento é
+<code>group by</code> com a agregação que escolher — <code>distinct</code> não escolhe qual linha
+mostrar.</p>
+
+<h2>6. Erros e mensagens</h2>
+
+<p>O PostgreSQL é didático: ele diz o que não entendeu, em que linha e, quando dá, qual é o conserto. Os
+três erros abaixo cobrem quase tudo o que aparece na primeira semana, e todos têm a ver com a ordem das
+cláusulas.</p>
+
+<p><code>column "gasto" does not exist</code> é o erro do apelido usado cedo demais. Você batizou a soma
+de <code>gasto</code> no <code>select</code>, mas o <code>where</code> roda antes de a soma existir. A
+mensagem é literal: naquele ponto, a coluna <code>gasto</code> não existe mesmo. O conserto é mover a
+condição para o <code>having</code>, que roda depois da agregação.</p>
+
+<p><code>must appear in the GROUP BY clause or be used in an aggregate function</code> é o erro do grupo
+mal formado. A consulta pediu uma coluna que não está agrupada e não está dentro de
+<code>count</code>/<code>sum</code>/<code>avg</code>: o banco não sabe qual dos valores do grupo mostrar.
+A mensagem completa vem com o nome da coluna e o caret embaixo dela:</p>
+
+<pre class="term">loja=# select nome from produtos group by categoria;
+ERROR:  column "produtos.nome" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select nome from produtos group by categoria
+               ^</pre>
+
+<p>O caret fica embaixo de <code>nome</code>, que é exatamente a coluna reclamada. O conserto é agrupar
+por ela também (<code>group by categoria, nome</code>) ou envolvê-la numa agregação — por exemplo
+<code>min(nome)</code>, quando qualquer valor do grupo serve.</p>
+
+<p>Antes dele vem outro clássico, que não é de ordem e sim de nome:
+<code>relation "produto" does not exist</code>. “Relation” é como o PostgreSQL chama tabela — ele fala
+difícil às vezes. O conserto é conferir o nome no <code>\dt</code>, lembrar que o singular não existe
+(a tabela é <code>produtos</code>) e verificar se a tabela está no schema que o seu
+<code>search_path</code> alcança. Nome entre aspas duplas também erra aqui: <code>"Produtos"</code> com
+maiúscula é outro objeto, diferente de <code>produtos</code>.</p>
+
+<p>O terceiro é <code>syntax error at or near</code> com uma palavra entre aspas, e quase sempre indica
+cláusula fora de ordem ou palavra faltando. O caret aponta para onde o banco parou de entender, que
+costuma ser uma peça à frente do problema: em <code>select nome preco from produtos</code> (sem a
+vírgula), o erro é em <code>preco</code>, mas a culpa é da vírgula que faltou antes. Regra prática: olhe
+o pedaço imediatamente anterior ao caret antes de reescrever o resto.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa é o erro do apelido, ao vivo. Rode como está, leia a mensagem e mova a condição para
+o lugar certo. A meta cobra os dois totais que devem aparecer: 36,90 do cliente 1 e 37,00 do cliente
+2.</p>
+
+<div class="trypg" data-goal="texto:36.90;;texto:37.00">
+  <p class="try-task">Esta consulta quer os clientes que gastaram mais de 30 reais, mas usa o apelido
+  <code>gasto</code> no <code>where</code>. Rode, leia o erro e conserte: a condição é de grupo e mora no
+  <code>having</code>.</p>
+<pre class="sql">select cliente_id, sum(total) as gasto
+from pedidos
+where gasto &gt; 30
+group by cliente_id;</pre>
+<pre class="out">
+ERROR:  column "gasto" does not exist
+LINE 3: where gasto &gt; 30
+              ^
+</pre>
+<pre class="solucao">select cliente_id, sum(total) as gasto
+from pedidos
+group by cliente_id
+having sum(total) &gt; 30
+order by cliente_id;</pre>
+</div>
+
+<p>A resposta certa tem duas linhas, e as duas fazem sentido para quem conhece a padaria: o cliente 1
+fez dois pedidos que somam 36,90 e o cliente 2 fez um de 37,00. O cliente 3 ficou de fora porque o
+pedido dele é de 9,90 — abaixo do corte.</p>
+
+<p>A segunda caixa é a diferença entre apagar dado e apagar estrutura. A Ana quis excluir um pedido
+cancelado e digitou o verbo mais forte: <code>drop table</code>. O banco recusa por causa da chave
+estrangeira de <code>itens_pedido</code>, mas o susto serve de lição: <code>drop</code> é DDL, apaga a
+tabela e a estrutura; <code>delete</code> é DML, apaga linhas e mantém tudo no lugar.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pedidos=3;;texto:DELETE 1">
+  <p class="try-task">O pedido 4 foi cancelado e deve sair da tabela — só ele, mantendo <code>pedidos</code>
+  e suas quatro colunas. Troque o comando pela forma que apaga linhas.</p>
+<pre class="sql">drop table pedidos;</pre>
+<pre class="out">
+ERROR:  cannot drop table pedidos because other objects depend on it
+DETAIL:  constraint itens_pedido_pedido_id_fkey on table itens_pedido depends on table pedidos
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+</pre>
+<pre class="solucao">delete from pedidos
+where id = 4;</pre>
+</div>
+
+<p>Depois do conserto, a tabela continua com três pedidos e todas as colunas. Esse é o teste rápido para
+saber em que família você está mexendo: se o comando apaga a <em>caixa</em>, é DDL; se apaga o
+<em>conteúdo</em>, é DML. E, dentro de uma transação, o DML pode ser desfeito com <code>rollback</code> —
+o DDL, na maioria dos casos, não.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>A ordem das cláusulas tem uma aula por peça, e vale ler na sequência em que aparecem: primeiro
+<a href="select-colunas.html">Escolhendo colunas</a>, depois <a href="where.html">WHERE</a>,
+<a href="agrupando-por-varios.html">agrupando com GROUP BY</a> e <a href="inner-join.html">INNER
+JOIN</a>. Para escrever dados, <a href="update.html">UPDATE</a>, <a href="delete.html">DELETE</a> e
+<a href="returning.html">RETURNING</a> mostram o efeito de cada verbo no banco da padaria.</p>
+
+<p>Para conferir a estrutura antes de escrever a consulta, <a href="primeiro-psql.html">O primeiro
+psql</a> e <a href="ref-comandos-psql.html">Comandos do psql</a>. Para escolher o tipo certo de cada
+coluna, <a href="ref-tipos.html">Tipos</a>. E, quando a consulta começar a ficar lenta, o caminho é
+<a href="ref-indices.html">Índices</a> e depois os planos de execução.</p>
+
+<p>Uma ordem de leitura que funciona: primeiro a consulta que você já sabe ler
+(<a href="select-colunas.html">Escolhendo colunas</a>), depois o filtro
+(<a href="where.html">WHERE</a>), depois agrupamento (<a href="agrupando-por-varios.html">GROUP BY</a>)
+e por último junção (<a href="inner-join.html">INNER JOIN</a>). Cada uma acrescenta uma cláusula ao
+esqueleto desta página, e nenhuma delas pede que você decore a lista inteira de uma vez.</p>
+
+<h2>Resumo</h2>
+
+<p>SQL é uma língua de verbos e cláusulas em ordem fixa. Para ler dados:
+<code>select … from … where … group by … having … order by … limit</code>. O banco executa em outra
+ordem — <code>from</code>, <code>where</code>, <code>group by</code>, <code>having</code>,
+<code>select</code>, <code>order by</code>, <code>limit</code> — e é essa diferença que explica o apelido
+que não existe no filtro e a agregação que só vale no <code>having</code>.</p>
+
+<p>Os verbos se dividem em famílias que dizem o tamanho do estrago: DML mexe em linhas
+(<code>select</code>, <code>insert</code>, <code>update</code>, <code>delete</code>), DDL mexe na
+estrutura (<code>create</code>, <code>alter</code>, <code>drop</code>, <code>truncate</code>), DCL
+cuida de permissão e TCL de transação. Texto entre aspas simples, nome de objeto entre aspas duplas, e
+ponto e vírgula no fim: com essas três regras e a ordem das cláusulas, a maior parte dos erros de
+sintaxe desaparece.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

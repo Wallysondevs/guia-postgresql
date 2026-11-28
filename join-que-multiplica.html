@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Join que multiplica | Guia PostgreSQL</title>
+<meta name="description" content="Somar depois de juntar dá número errado: por que o pedido se repete por item, como detectar a multiplicação e os três consertos — somar antes, distinct e subconsulta.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Join que <span class="hl">multiplica</span></h1>
+<p class="intro">A Ana somou o faturamento do mês com uma consulta que juntava pedidos e itens, e o número
+deu cento e trinta e três reais. A gaveta tinha oitenta e três. A consulta não estava “quase certa”: estava
+errada por um fator que ninguém vê, porque a junção repete o pedido uma vez por item. Nesta aula a Ana
+aprende a reconhecer essa repetição, a medir o estrago e a escolher entre os três consertos — somar antes de
+juntar, usar <code>distinct</code> ou chamar uma subconsulta.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que somar uma coluna do pedido depois de juntar com os itens infla o resultado.</li>
+  <li>A regra que evita o problema: coluna do pai, junção com filho, soma multiplicada.</li>
+  <li>Um detector de duas colunas que mostra a multiplicação na hora.</li>
+  <li>O conserto mais simples: somar na tabela certa, sem juntar.</li>
+  <li><code>distinct</code> para voltar a ter uma linha por pedido.</li>
+  <li>Subconsulta escalar: somar o filho sem tocar no pai.</li>
+  <li>Por que <code>sum(distinct coluna)</code> não é conserto.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o faturamento que não fecha</h2>
+
+<p>No fim do mês a Ana faz a conferência: soma o que está na coluna <code>total</code> dos pedidos e compara
+com o dinheiro que passou pela maquininha. Dessa vez a conta fechou com cento e trinta e três reais e
+sessenta centavos, mas a gaveta tinha oitenta e três e oitenta. Uma diferença de quase cinquenta reais é
+muita coisa para uma padaria — e o pior é que a consulta “funcionava”: rodava sem erro, devolvia uma linha,
+com dois decimais.</p>
+
+<p>A explicação está na nota fiscal. Uma nota tem um cabeçalho (cliente, data, total) e várias linhas de
+produto. O total é do cabeçalho, não de cada linha. Se você listar as linhas e, em cada uma, escrever também
+o total da nota, vai ver o mesmo total repetido três ou quatro vezes. Somar essa lista é somar o total várias
+vezes. Foi exatamente o que a consulta da Ana fez: juntou <code>pedidos</code> (o cabeçalho) com
+<code>itens_pedido</code> (as linhas) e somou a coluna do cabeçalho.</p>
+
+<p>Nada disso é falha do banco. A junção fez o que devia: produziu uma linha por item, cada uma com os dados
+do pedido repetidos. Quem somou foi você, e somou a coluna errada depois da junção errada. A partir de agora,
+sempre que ouvir “o relatório está dando o dobro”, a primeira pergunta é: essa consulta junta com uma tabela
+filha antes de somar?</p>
+
+<h2>2. O que a junção faz com o número de linhas</h2>
+
+<p>Vale a pena contar devagar, porque é aqui que o erro nasce. A tabela <code>pedidos</code> tem quatro
+linhas. A tabela <code>itens_pedido</code> tem seis. Ao juntar as duas pela chave do pedido, cada pedido
+aparece uma vez por item: o pedido 1, que tem três itens, vira três linhas; o pedido 2 vira uma; o 3, uma; o
+4, uma. Total: seis linhas — e o total do pedido 1 aparece três vezes nessa lista.</p>
+
+<p>É o mesmo mecanismo da aula de três tabelas, só que agora com dinheiro no meio. A repetição é
+<em>correta</em> quando você quer uma linha por item: para listar “10 pães, 1 bolo e 1 suco”, você precisa das
+três linhas. Ela é <em>errada</em> quando você quer uma linha por pedido e soma uma coluna do pedido. O mesmo
+resultado serve para uma pergunta e atrapalha a outra.</p>
+
+<p>Existe uma regra curta que resolve a maioria dos casos: <strong>coluna do pai somada depois de juntar com
+o filho multiplica; coluna do filho não</strong>. Somar <code>i.quantidade</code> ou
+<code>i.preco_unitario</code> depois dessa junção está certo, porque cada item aparece uma vez só. Somar
+<code>p.total</code> está errado, porque o pai se repete. Guarde a regra e você para de decorar exceções.</p>
+
+<h2>3. Um detector de duas colunas</h2>
+
+<p>Antes de somar qualquer coisa, dá para ver a multiplicação acontecendo. A consulta abaixo conta duas
+coisas ao mesmo tempo: quantas linhas a junção produziu e quantos pedidos distintos existem nelas. Se os
+números forem diferentes, a junção repetiu alguém.</p>
+
+<pre class="term">loja=# select count(*) as linhas,
+loja-#        count(distinct p.id) as pedidos
+loja-# from pedidos p
+loja-# join itens_pedido i on i.pedido_id = p.id;
+linhas | pedidos
+-------+---------
+     6 |       4
+(1 row)</pre>
+
+<p>Seis linhas e quatro pedidos: a diferença de duas linhas é a repetição do pedido 1, que tem três itens.
+Esse par de números é o primeiro comando que você roda quando um relatório parece inflado. Se
+<code>linhas</code> for maior que <code>pedidos</code>, some com cuidado: ou você soma uma coluna do filho, ou
+precisa dos consertos desta aula.</p>
+
+<p>Repare que a consulta usa <code>count(distinct p.id)</code> em vez de <code>count(p.id)</code>. Não é
+capricho: <code>count(p.id)</code> contaria as linhas repetidas e daria seis. O <code>distinct</code> manda
+contar cada pedido uma vez, o que é exatamente a informação que você quer nessa coluna.</p>
+
+<h2>4. Passo 1 — a soma que infla</h2>
+
+<p>Agora o estrago em números. A consulta abaixo junta pedidos com itens e soma o total do pedido. Rode e
+compare com a soma simples da tabela de pedidos: cento e trinta e três reais e sessenta contra oitenta e três
+e oitenta.</p>
+
+<div class="trypg" data-goal="texto:83.80">
+  <p class="try-task">Rode como está e veja a soma inflada. Depois tire a junção: some <code>total</code>
+  direto de <code>pedidos</code>, sem juntar com os itens, e rode de novo. A resposta certa é
+  <code>83.80</code>.</p>
+<pre class="sql">select sum(p.total) as soma
+from pedidos p
+join itens_pedido i
+  on i.pedido_id = p.id;</pre>
+<pre class="out">
+  soma
+------
+133.60
+(1 row)
+</pre>
+  <pre class="solucao">select sum(total) as soma
+from pedidos;</pre>
+</div>
+
+<p>A mesma sessão, com as duas contas lado a lado, mostra de onde vêm os cinquenta reais de
+diferença:</p>
+
+<pre class="term">loja=# select sum(p.total) as com_itens
+loja-# from pedidos p
+loja-# join itens_pedido i on i.pedido_id = p.id;
+com_itens
+---------
+   133.60
+(1 row)
+
+loja=# select sum(total) as sem_itens
+loja-# from pedidos;
+sem_itens
+---------
+    83.80
+(1 row)</pre>
+
+<p>A diferença é exatamente o total do pedido 1 somado duas vezes a mais — 24.90 mais 24.90, quase
+cinquenta reais. O pedido 3 também tem mais de um item? Não: ele tem um item só (dois bolos na mesma linha,
+quantidade 2), então aparece uma vez e não infla nada. É sempre assim: quem tem mais de um item infla, quem
+tem um item só não infla. Por isso o erro costuma passar despercebido em semana fraca e aparecer no fim do
+mês.</p>
+
+<p>O conserto mais barato é também o mais subestimado: somar a coluna na tabela onde ela mora, sem junção
+nenhuma. Se a pergunta é “quanto vendi”, a resposta está em <code>pedidos</code> e não precisa de item. A
+junção só entra quando a pergunta envolve detalhe de item — e, nesse caso, você soma colunas do item, não do
+pedido.</p>
+
+<p>Vale dizer o que o número errado tinha de especial: ele era <em>plausível</em>. Cento e trinta e três
+reais é um faturamento razoável para uma padaria pequena; nada nele grita “errado”. É por isso que esse tipo
+de erro sobrevive tanto tempo em relatório: ele só aparece quando alguém compara com a gaveta — ou quando
+alguém roda o detector da seção anterior.</p>
+
+<h2>5. Passo 2 — distinct: uma linha por pedido</h2>
+
+<p>Quando você precisa mesmo juntar com os itens (por exemplo, para filtrar “pedidos que têm bolo”), o
+<code>distinct</code> resolve a repetição no nível das linhas. Ele não muda a junção: muda o que sai dela,
+eliminando linhas idênticas. Como o pedido 1 aparece três vezes com os mesmos valores, sobra uma.</p>
+
+<div class="trypg" data-goal="texto:(4 rows)">
+  <p class="try-task">Rode: a consulta lista seis linhas, com o pedido 1 repetido três vezes. Acrescente
+  <code>distinct</code> depois do <code>select</code> e rode de novo — o resultado tem de ter quatro
+  linhas.</p>
+<pre class="sql">select p.id
+from pedidos p
+join itens_pedido i
+  on i.pedido_id = p.id
+order by p.id;</pre>
+<pre class="out">
+id
+--
+ 1
+ 1
+ 1
+ 2
+ 3
+ 4
+(6 rows)
+</pre>
+  <pre class="solucao">select distinct p.id
+from pedidos p
+join itens_pedido i
+  on i.pedido_id = p.id
+order by p.id;</pre>
+</div>
+
+<p>O <code>distinct</code> é ótimo para listas e perigoso para somas. Em lista, ele devolve “os pedidos que
+têm item” sem repetição, que é o que você quer. Em soma, ele age sobre as <em>linhas</em>: se você escrever
+<code>sum(distinct p.total)</code>, o banco soma cada valor diferente uma vez só — e dois pedidos de mesmo
+valor passam a contar como um. No nosso banco isso passa batido por sorte: os quatro totais são diferentes.
+No dia em que dois pedidos custarem vinte reais, a soma vai ficar vinte reais menor.</p>
+
+<p>Um caso em que o <code>distinct</code> é a resposta certa: “quais pedidos levaram bolo de fubá?”. A
+junção com <code>itens_pedido</code> é obrigatória, porque o produto está na tabela filha. Só que ela devolve
+o pedido 1 e o pedido 3 — e, se o pedido 1 tivesse dois bolos em linhas diferentes, ele apareceria duas
+vezes. O <code>distinct</code> garante uma linha por pedido sem mudar a pergunta. É lista, não soma: o
+resultado é uma relação de pedidos, e cada pedido deve constar uma vez.</p>
+
+<p>Regra prática: <code>distinct</code> para listas, nunca como conserto de soma. Para soma, use as duas
+outras técnicas — somar na tabela certa ou chamar uma subconsulta.</p>
+
+<h2>6. Passo 3 — a subconsulta que soma o filho</h2>
+
+<p>A terceira técnica é a mais poderosa e a que confunde no começo: uma subconsulta que roda <em>para cada
+linha</em> da consulta de fora. A pergunta é “quanto cada pedido somou em itens”. A consulta de fora percorre
+os pedidos; a de dentro soma os itens daquele pedido específico. Como a de dentro devolve um número só por
+vez, o resultado tem quatro linhas — uma por pedido.</p>
+
+<div class="trypg" data-goal="texto:37.40;;texto:(4 rows)">
+  <p class="try-task">Rode e leia o erro: sem <code>group by</code>, o banco não aceita somar e mostrar
+  <code>p.id</code> na mesma consulta. Depois troque o <code>sum</code> por uma subconsulta por pedido, como
+  na solução, e rode de novo.</p>
+<pre class="sql">select p.id,
+  sum(i.quantidade *
+      i.preco_unitario)
+from pedidos p
+join itens_pedido i
+  on i.pedido_id = p.id;</pre>
+<pre class="out">
+ERROR:  column "p.id" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select p.id,
+               ^
+</pre>
+  <pre class="solucao">select p.id,
+  (select sum(quantidade *
+              preco_unitario)
+   from itens_pedido i
+   where i.pedido_id = p.id)
+   as soma
+from pedidos p
+order by p.id;</pre>
+</div>
+
+<p>O erro da versão inicial é o mais didático do PostgreSQL: <code>column "p.id" must appear in the GROUP BY
+clause or be used in an aggregate function</code>. Traduzindo: “você misturou uma coluna solta com uma soma, e
+o banco não sabe em que nível agrupar”. Às vezes a resposta é acrescentar <code>group by</code> — e isso tem
+aula própria mais adiante. Aqui a resposta é outra: a subconsulta resolve porque cada pedido consulta o seu
+próprio conjunto de itens, um de cada vez.</p>
+
+<dl class="anatomy">
+<dt>( ... )</dt>
+<dd>Os parênteses dizem “isto é uma consulta dentro da consulta”. O resultado dela entra como uma coluna
+comum.</dd>
+<dt>select sum(quantidade * preco_unitario)</dt>
+<dd>A conta que roda lá dentro. Ela soma só os itens que passarem pelo filtro interno — um pedido por
+vez.</dd>
+<dt>from itens_pedido i</dt>
+<dd>A tabela da subconsulta, com apelido próprio. O <code>i</code> daqui não é o mesmo <code>i</code> de
+fora; é local.</dd>
+<dt>where i.pedido_id = p.id</dt>
+<dd>A correlação: o filtro interno usa a linha atual da consulta externa. É isso que faz a subconsulta
+“andar” junto com os pedidos.</dd>
+<dt>as soma</dt>
+<dd>O nome da coluna que vai aparecer no resultado. Sem ele, o cabeçalho fica com o texto da
+expressão.</dd>
+</dl>
+
+<p>Sobre custo, uma palavra honesta: a subconsulta roda uma vez por linha da consulta de fora. Com quatro
+pedidos, isso é instantâneo; com quarenta mil, o banco faz quarenta mil buscas por item, e a consulta fica
+lenta de um jeito que só aparece em produção. Para o dia a dia da padaria, tudo bem. Quando a tabela crescer,
+o caminho é o <code>group by</code> com a junção bem feita — o mesmo resultado, calculado de uma vez só.</p>
+
+<p>Duas honestidades sobre esse resultado. Primeiro: a soma por pedido não é igual ao <code>total</code>
+gravado em todos os casos. No nosso banco, o pedido 1 tem <code>24.90</code> na coluna e
+<code>37.40</code> de itens — os dados da padaria ficaram inconsistentes em algum momento. Segundo: isso não é
+erro da consulta; é dado que merece conferência. Relatório bom não esconde divergência, ele a mostra.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A soma que dobrou quando alguém “só acrescentou o nome do produto”</p>
+<p>Um relatório de faturamento por cliente funcionava com <code>sum(total)</code> direto de
+<code>pedidos</code>. Alguém quis mostrar também o produto e acrescentou um <code>join itens_pedido</code>.
+Nenhum erro apareceu; o faturamento de cada cliente subiu na proporção do número de itens. O conserto foi
+voltar a somar na tabela de pedidos e mostrar o produto em outra consulta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O <code>sum(distinct)</code> que escondeu dois pedidos iguais</p>
+<p>Para “resolver a duplicação”, alguém trocou <code>sum(total)</code> por <code>sum(distinct total)</code>.
+Deu certo até o dia em que dois clientes fizeram pedidos de valor idêntico: a soma passou a contar um só. O
+relatório ficou menor que a gaveta, e a investigação levou uma tarde. <code>distinct</code> conta valores
+distintos; o que se queria era contar <em>linhas</em> distintas.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O total gravado não bate com a soma dos itens</p>
+<p>Somando os itens do pedido 1, o resultado é <code>37.40</code>; a coluna <code>total</code> diz
+<code>24.90</code>. Não é a consulta: os dados divergiram (talvez um desconto aplicado no total, talvez um
+item lançado depois). O certo é escolher uma fonte — o total gravado ou a soma dos itens — e usar sempre a
+mesma. Comparar as duas é ótimo; misturar as duas na mesma soma é garantia de número errado.</p>
+</div>
+
+<h2>8. As tabelas de referência</h2>
+
+<p>A primeira tabela lista os três consertos com o custo de cada um. A segunda é a lista de sintomas que
+denunciam multiplicação antes de você somar qualquer coisa.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os três consertos</caption>
+<thead><tr><th>Técnica</th><th>Como fica</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td>somar na tabela certa</td><td><code>select sum(total) from pedidos</code></td><td>não serve quando a
+pergunta depende do item</td></tr>
+<tr><td><code>distinct</code></td><td><code>select distinct p.id from pedidos p join ...</code></td><td>lista
+sim, soma não: <code>sum(distinct …)</code> soma valores, não linhas</td></tr>
+<tr><td>subconsulta</td><td><code>(select sum(...) from itens i where i.pedido_id = p.id)</code></td><td>roda
+uma vez por linha de fora; em tabela grande custa caro</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Sintomas de junção multiplicando</caption>
+<thead><tr><th>Sintoma</th><th>O que conferir</th></tr></thead>
+<tbody>
+<tr><td>soma maior que a gaveta, sem erro nenhum</td><td>a soma vem de uma tabela que foi juntada com
+filho?</td></tr>
+<tr><td><code>count(*)</code> maior que o número de pedidos</td><td><code>count(distinct p.id)</code> ao
+lado</td></tr>
+<tr><td>relatório mudou de valor quando alguém acrescentou uma coluna</td><td>a coluna nova trouxe uma junção
+nova?</td></tr>
+<tr><td>a mesma linha do pedido aparece várias vezes</td><td>quantos itens aquele pedido tem?</td></tr>
+<tr><td>a soma “quase” fecha</td><td>pode ser um pedido só com vários itens inflando a conta</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A pergunta da Ana agora é outra: <em>quanto ela faturou em pedidos entregues?</em> O filtro é
+<code>status = 'entregue'</code>, a soma é do <code>total</code>. Não há item na pergunta, então não há junção
+com itens — e é exatamente aí que está o aprendizado do dia: reconhecer quando a junção não é necessária.</p>
+
+<p>Se você juntasse com <code>itens_pedido</code> “só para trazer o produto”, os dois pedidos entregues
+(24.90 e 37.00) seriam somados quatro vezes, porque juntos eles têm quatro itens. O número sairia maior, e o
+relatório sairia errado com a melhor das intenções.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a soma</p>
+<div class="ex-code">select sum(<input data-answer="total">) as faturado
+from pedidos
+where status = 'entregue';</div>
+<p class="ex-dica">Dica: é a coluna que guarda o valor do pedido — a mesma que você somou no passo 1, agora
+sem junção nenhuma.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>A junção não inventa dados: ela combina. O que ela faz com o número de linhas é previsível — cada pedido
+aparece uma vez por item — e é essa repetição que transforma uma soma correta em soma inflada. O detector de
+duas colunas (<code>count(*)</code> contra <code>count(distinct p.id)</code>) mostra o problema em um
+comando.</p>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. Por que <code>sum(p.total)</code> depois de juntar com
+<code>itens_pedido</code> dá um número maior?</p>
+<label><input type="radio" name="q1"> porque o PostgreSQL arredonda cada soma para cima</label>
+<label><input type="radio" name="q1"> porque a coluna <code>total</code> guarda valores duplicados</label>
+<label><input type="radio" name="q1"> porque o pedido aparece uma vez por item, e o total dele é somado a cada
+vez</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Qual conserto serve para uma <em>soma</em>?</p>
+<label><input type="radio" name="q2"> somar a coluna na tabela onde ela mora, ou usar subconsulta</label>
+<label><input type="radio" name="q2"> trocar por <code>sum(distinct total)</code></label>
+<label><input type="radio" name="q2"> acrescentar <code>order by</code></label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. O que <code>count(distinct p.id)</code> conta?</p>
+<label><input type="radio" name="q3"> todas as linhas que a junção produziu</label>
+<label><input type="radio" name="q3"> cada pedido uma vez, mesmo que ele apareça em várias linhas</label>
+<label><input type="radio" name="q3"> só os pedidos que têm mais de um item</label>
+</div>
+
+<p>Na próxima aula a Ana vira a pergunta do avesso: em vez de quem comprou, ela quer saber quem
+<em>nunca</em> comprou — e descobre que a resposta mais óbvia é justamente a que mente.</p>
+
+<h2>Resumo</h2>
+
+<p>Juntar o pai com o filho repete o pai: quatro pedidos e seis itens viram seis linhas, e o pedido 1 aparece
+três vezes. Somar uma coluna do pai nessa lista multiplica o valor; somar uma coluna do filho não. A regra
+curta — <strong>coluna do pai, junção com filho, soma multiplicada</strong> — resolve a maior parte dos
+relatórios inflados.</p>
+
+<p>Para detectar, conte as duas coisas: <code>count(*)</code> e <code>count(distinct p.id)</code>. Se os
+números divergirem, a junção repetiu alguém. Para consertar, três caminhos: somar a coluna na tabela onde ela
+mora (o mais simples e quase sempre o certo), usar <code>distinct</code> quando o resultado é uma lista, ou
+chamar uma subconsulta que soma o filho para cada linha do pai.</p>
+
+<p>E fique com o aviso que economiza uma tarde: <code>sum(distinct coluna)</code> não é conserto. Ele soma
+cada <em>valor</em> diferente uma vez, o que parece a mesma coisa até dois pedidos terem o mesmo total. Antes
+de somar, pergunte-se em que nível está a linha que você quer somar — pedido ou item —, e escreva a consulta
+nesse nível. O banco nunca vai avisar que o número está errado; quem avisa é a gaveta.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LAG e LEAD | Guia PostgreSQL</title>
+<meta name="description" content="LAG e LEAD no PostgreSQL: comparar cada linha com a anterior e a seguinte, calcular a variação entre pedidos e usar first_value e last_value sem cair na armadilha do frame.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>LAG e <span class="hl">LEAD</span></h1>
+<p class="intro">A Ana olha a lista de pedidos da semana e faz a pergunta mais natural do mundo: “o pedido
+de hoje foi maior que o de ontem?”. No caderno de papel a resposta é fácil — ela põe o dedo numa linha e
+no dedo da linha de cima. No banco, cada linha é uma ilha: o <code>select</code> devolve quatro pedidos
+lado a lado, sem dizer qual veio antes. As duas funções desta aula resolvem exatamente isso. O
+<code>lag</code> busca um valor na linha <em>de trás</em>; o <code>lead</code>, na linha <em>da frente</em>.
+Com elas, a variação entre pedidos, o intervalo entre duas compras e a comparação com o primeiro pedido do
+cliente deixam de ser contas feitas na mão.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que “linha anterior” só existe depois que você escolhe uma ordem.</li>
+  <li>Como o <code>lag</code> traz o valor da linha de trás e o <code>lead</code> o da frente.</li>
+  <li>O que fazer com a primeira linha, que não tem anterior: o <code>NULL</code> e o valor padrão.</li>
+  <li>Como calcular a variação em reais e em porcentagem entre dois pedidos.</li>
+  <li>Como reiniciar essa fila por cliente com <code>partition by</code>.</li>
+  <li>Por que o resultado da janela não pode ir no <code>where</code> e como contornar.</li>
+  <li>O que <code>first_value</code> e <code>last_value</code> devolvem — e a armadilha do segundo.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a linha não conhece a vizinha</h2>
+
+<p>Uma consulta comum devolve um conjunto de linhas, e o banco faz questão de não prometer ordem nenhuma
+entre elas. Cada linha sabe os próprios valores e nada mais. Ela não sabe quem veio antes, não sabe quem
+vem depois, não sabe que horas são no relógio da vizinha. Isso não é limitação: é o que permite ao banco
+achar as linhas na ordem que for mais barata e responder rápido.</p>
+
+<p>O problema aparece quando a pergunta é <em>relativa</em>. “Esse pedido cresceu em relação ao anterior?”
+precisa de duas linhas ao mesmo tempo. “Quantos dias se passaram desde a última compra deste cliente?”
+também. No papel, a Ana resolve pondo os dois valores lado a lado com o dedo. É exatamente isso que uma
+função de janela faz: ela abre uma janela — um pedaço da tabela com uma ordem definida — e deixa a conta
+olhar as linhas vizinhas.</p>
+
+<p>A ideia que separa quem sofre de quem entende é esta: <strong>“anterior” não é uma propriedade da
+tabela, é uma propriedade da ordem que você escolheu.</strong> Na ordem da data, o pedido 3 vem depois do
+2. Na ordem do valor, vem depois do 4. Na ordem do nome do cliente, pode vir em qualquer lugar. Então a
+primeira coisa que o <code>lag</code> exige não é a coluna: é a fila. Sem <code>order by</code> dentro do
+<code>over</code>, não existe “de trás” — e o banco devolve um vizinho qualquer, sem avisar.</p>
+
+<p>Antes de existirem essas funções, o jeito de comparar com a linha anterior era um <code>self
+join</code> com uma conta de dedo: juntar a tabela com ela mesma casando <code>b.id = a.id - 1</code>.
+Funciona enquanto os ids forem perfeitos, sem buraco e sem ordem diferente da data. No dia em que alguém
+apaga um pedido, o buraco faz a comparação pular uma linha; no dia em que os pedidos passam a ser
+ordenados pela data de entrega, a conta fica errada e ninguém percebe. O <code>lag</code> troca esse
+quebra-cabeça por uma frase: “me dê o valor desta coluna na linha imediatamente anterior desta janela”.</p>
+
+<h2>2. lag: a linha de trás</h2>
+
+<p>A função tem um nome esquisito e um comportamento simples. <code>lag</code> vem de <em>lag</em> em
+inglês, “atraso”: quantas linhas atrás você quer olhar. O primeiro argumento é a coluna que interessa; o
+<code>over</code> diz qual é a fila. Na padaria, a Ana quer a diferença entre cada pedido e o anterior —
+a primeira caixa começa com a função trocada, olhando para frente, e a missão é virar o dedo para trás.</p>
+
+<div class="trypg" data-goal="texto:-12.90;;texto:25.00">
+  <p class="try-task">A coluna <code>dif</code> tem de mostrar quanto cada pedido variou em relação ao
+  pedido <em>anterior</em>. Rode como está, veja os sinais trocados, e conserte.</p>
+<pre class="sql">select id, total,
+       total - lead(total) over (
+         order by feito_em) as dif
+  from pedidos
+ order by feito_em;</pre>
+<pre class="out">
+id | total |    dif
+---+-------+-------
+ 1 | 24.90 |  12.90
+ 2 | 12.00 | -25.00
+ 3 | 37.00 |  27.10
+ 4 |  9.90 |
+(4 rows)
+</pre>
+<pre class="solucao">select id, total,
+       total - lag(total) over (
+         order by feito_em) as dif
+  from pedidos
+ order by feito_em;</pre>
+</div>
+
+<p>Leia a saída de cima para baixo, na ordem da data. O pedido 1 é de 20 de novembro e vale 24,90; não há
+nada antes dele, então a coluna vem vazia. O pedido 2 vale 12,00 e o anterior valia 24,90: a variação é
+<code>-12.90</code> — o cliente gastou menos. O pedido 3 vale 37,00 contra 12,00, ou seja
+<code>25.00</code> a mais. O pedido 4 fecha em 9,90, uma queda de 27,10. Com o <code>lead</code> do começo,
+os mesmos números apareciam com o sinal invertido e deslocados uma linha, porque a conta olhava para o
+pedido seguinte: é o tipo de erro que ninguém vê olhando só o total do relatório.</p>
+
+<p>Repare que há dois <code>order by</code> na consulta, e eles fazem coisas diferentes. O de dentro do
+<code>over</code> monta a fila em que o <code>lag</code> vai procurar o vizinho: é a ordem da
+<em>data</em>. O do fim da consulta decide em que ordem as linhas aparecem na tela. Se você trocar o
+segundo por <code>order by id</code>, os números continuam certos mas a leitura fica confusa; se trocar o
+primeiro, os números ficam errados e a leitura continua bonita — que é o pior caso. Os dois devem contar a
+mesma história.</p>
+
+<dl class="anatomy">
+<dt>lag(total)</dt>
+<dd>A função. Devolve o valor de <code>total</code> na linha anterior da janela. Sem segundo argumento,
+“anterior” quer dizer uma linha atrás.</dd>
+<dt>total - lag(total) over (…)</dt>
+<dd>A conta. Como o <code>lag</code> devolve um número, dá para somar, subtrair, dividir e comparar com
+ele como qualquer outro valor.</dd>
+<dt>over</dt>
+<dd>Abre a janela. É o que transforma uma função comum em função de janela; sem ele o PostgreSQL recusa,
+com <code>window function lag requires an OVER clause</code>.</dd>
+<dt>order by feito_em</dt>
+<dd>Dentro do <code>over</code>: a fila. É ele que decide quem é o vizinho de trás. Sem ele, o vizinho é
+arbitrário.</dd>
+<dt>partition by cliente_id</dt>
+<dd>Opcional. Divide a fila em filas menores, uma por cliente, e o vizinho de trás passa a ser procurado
+só dentro da partição.</dd>
+<dt>as dif</dt>
+<dd>O apelido da coluna. Sem apelido, o cabeçalho sai com a expressão inteira e o relatório fica ilegível.</dd>
+</dl>
+
+<h2>3. A primeira linha, o NULL e o valor padrão</h2>
+
+<p>Toda fila tem um começo, e a linha do começo não tem vizinha de trás. O PostgreSQL não inventa: devolve
+<code>NULL</code>, o vazio. Isso significa que a conta <code>total - lag(total)</code> também vem vazia na
+primeira linha, e que qualquer soma ou média feita em cima dessa coluna vai ignorar aquela linha. É
+comum o relatório “perder” o primeiro pedido do mês por causa disso, e o susto é grande porque o
+<code>select</code> não deu erro nenhum.</p>
+
+<p>A função aceita um terceiro argumento para resolver o caso: <code>lag(total, 1, 0)</code> quer dizer
+“uma linha atrás; se não houver, me dê zero”. O segundo argumento é o deslocamento — <code>lag(total,
+2)</code> olha duas linhas atrás — e o terceiro é o valor de emergência. Use com critério: zero é um valor
+legítimo para um pedido, então um zero na coluna pode significar “não havia anterior” ou “o anterior valia
+zero”. Quando a diferença importa, deixe o <code>NULL</code> e trate na apresentação; quando você só quer a
+coluna preenchida, o padrão resolve.</p>
+
+<p>Há uma segunda armadilha, mais sutil. O <code>lag</code> devolve <code>NULL</code> em duas situações
+diferentes: quando não existe linha anterior e quando a linha anterior existe mas o valor dela é
+<code>NULL</code>. Se você usar <code>coalesce(lag(preco), 0)</code> para “consertar”, vai transformar os
+dois casos em zero e perder a informação. Quando precisar saber se está na primeira linha de verdade, a
+ferramenta certa é outra: <code>row_number() = 1</code>, que conta a posição dentro da janela e não depende
+do conteúdo.</p>
+
+<p>Falta o caso do empate, que aparece em qualquer tabela grande. Se dois pedidos têm a mesma data, o
+“anterior” de um deles é o outro — e qual dos dois o banco põe primeiro é decisão dele, não sua. Veja o
+que acontece com três linhas em que duas empatam em 10:</p>
+
+<pre class="term">select id, qtd, lag(qtd) over (order by qtd) as anterior
+  from (values (1, 10), (2, 10), (3, 5)) as v(id, qtd);
+ id | qtd | anterior
+----+-----+----------
+  3 |   5 |
+  1 |  10 |        5
+  2 |  10 |       10
+(3 rows)</pre>
+
+<p>A linha de id 2 recebeu 10 como anterior, ou seja, o banco tratou a gêmea como vizinha. Nesta execução
+a ordem foi 1 e depois 2; em outra, com mais linhas e outro plano, pode ser o contrário — e o relatório
+muda de número sem ninguém mexer em nada. O conserto é sempre o mesmo: dê um desempate que torne a ordem
+única, como <code>order by qtd, id</code>. Ordem sem desempate é ordem pela metade.</p>
+
+<h2>4. lead: a linha da frente</h2>
+
+<p><code>lead</code> é o espelho. Em vez de olhar para trás, olha para frente: devolve o valor da próxima
+linha da janela. A utilidade prática é medir intervalo — “quantos dias até a próxima compra”, “quanto
+tempo o pedido ficou parado até ser pago”, “qual foi o próximo valor que esse cliente gastou”. Nenhuma
+dessas perguntas tem resposta dentro de uma linha só, e todas ficam de uma linha de SQL com
+<code>lead</code>.</p>
+
+<p>A transcrição abaixo é de uma sessão real no <code>psql</code>, com o banco da padaria. Ela mostra as
+duas funções lado a lado, mais o deslocamento de duas linhas:</p>
+
+<pre class="term">loja=# select id, total,
+loja-#        lead(total) over (order by feito_em) as proximo,
+loja-#        lag(total, 2) over (order by feito_em) as dois_atras
+loja-#   from pedidos order by feito_em;
+ id | total | proximo | dois_atras
+----+-------+---------+------------
+  1 | 24.90 |   12.00 |
+  2 | 12.00 |   37.00 |
+  3 | 37.00 |    9.90 |      24.90
+  4 |  9.90 |         |      12.00
+(4 rows)</pre>
+
+<p>A coluna <code>proximo</code> é o valor do pedido seguinte: 12,00, 37,00, 9,90 e vazio no último. A
+coluna <code>dois_atras</code> é o valor de duas posições atrás, e por isso as duas primeiras linhas ficam
+vazias — não há duas linhas antes delas. Note que os dois deslocamentos convivem na mesma consulta sem
+conflito: cada <code>over</code> monta a sua própria janela, ainda que as duas sejam idênticas. O banco é
+esperto o bastante para ordenar uma vez só quando as janelas são iguais, mas isso é assunto de
+desempenho, não de sintaxe.</p>
+
+<p>Com datas, o resultado é um número de dias, porque subtrair uma data de outra data no PostgreSQL dá um
+inteiro. A Ana usa isso para ver se o ritmo de compras do cliente está acelerando:</p>
+
+<p>Com <code>feito_em::date - lag(feito_em::date) over (order by feito_em)</code> ela obtém 2, 1 e 2 — o
+pedido 2 veio dois dias depois do 1, o 3 um dia depois do 2, e o 4 dois dias depois do 3. Trocando
+<code>lag</code> por <code>lead</code>, a mesma conta passa a medir o intervalo até a compra seguinte, e a
+última linha fica vazia. É a mesma pergunta olhada de dois ângulos, e escolher o ângulo errado só desloca
+os vazios — mas desloca também as conclusões de quem lê o relatório.</p>
+
+<h2>5. Cada cliente tem a sua fila</h2>
+
+<p>Até agora a fila era uma só, com todos os pedidos de todos os clientes. Na padaria isso engana: quando a
+Ana pergunta “esse pedido foi maior que a compra anterior <em>deste cliente</em>?”, o vizinho de trás
+precisa ser procurado dentro daquele cliente, não no meio da fila geral. A ferramenta é o
+<code>partition by</code>, que corta a janela em pedaços e reinicia a numeração em cada um.</p>
+
+<div class="trypg" data-goal="texto:37.00 |     0;;texto:9.90 |     0">
+  <p class="try-task">Mostre o total de cada pedido e o total do pedido anterior <em>do mesmo cliente</em>,
+  com zero quando for a primeira compra dele. Rode primeiro como está e veja que o cliente 3 recebeu como
+  “anterior” um pedido do cliente 2.</p>
+<pre class="sql">select id, cliente_id, total,
+       lag(total) over (
+         order by feito_em) as ant
+  from pedidos
+ order by cliente_id, id;</pre>
+<pre class="out">
+id | cliente_id | total |   ant
+---+------------+-------+------
+ 1 |          1 | 24.90 |
+ 2 |          1 | 12.00 | 24.90
+ 3 |          2 | 37.00 | 12.00
+ 4 |          3 |  9.90 | 37.00
+(4 rows)
+</pre>
+<pre class="solucao">select id, cliente_id, total,
+       lag(total, 1, 0) over (
+         partition by cliente_id
+         order by feito_em) as ant
+  from pedidos
+ order by cliente_id, id;</pre>
+</div>
+
+<p>Na versão quebrada, o pedido 3 — do cliente 2 — trazia 12,00 como anterior, e esse 12,00 é o pedido 2,
+que é do cliente 1. O pedido 4, do cliente 3, trazia 37,00, que é do cliente 2. O banco não errou: a fila
+era global, então o vizinho de trás era simplesmente o pedido anterior naquela fila, de quem quer que
+fosse. Com <code>partition by cliente_id</code>, cada cliente ganha a sua fila e as três primeiras compras
+passam a mostrar zero — não há anterior dentro da partição.</p>
+
+<p>Duas observações que economizam meia hora de dúvida. A primeira é a ordem das cláusulas dentro do
+<code>over</code>: <code>partition by</code> vem antes de <code>order by</code>, sempre. A segunda é que
+<code>partition by</code> não ordena a saída — ele só define as filas. Quem ordena a tela é o
+<code>order by</code> do fim da consulta, e por isso você vai repetir as colunas da partição ali, como no
+exemplo, para que os pedidos de cada cliente apareçam juntos.</p>
+
+<h2>6. Filtrar pelo resultado da janela</h2>
+
+<p>Assim que a Ana viu a coluna de variação, quis só os pedidos que cresceram: <code>where total &gt;
+anterior</code>. Parece óbvio e não funciona — o banco responde com um erro que confunde muita gente.
+Vale entender o porquê, porque o mesmo raciocínio vale para <code>row_number</code>, <code>rank</code> e
+todas as outras funções de janela.</p>
+
+<div class="trypg" data-goal="texto:37.00;;texto:(1 row)">
+  <p class="try-task">Liste apenas os pedidos cujo total foi maior que o do pedido anterior. Rode como
+  está, leia o erro, e resolva calculando a janela numa subconsulta para filtrar do lado de fora.</p>
+<pre class="sql">select id, total
+  from pedidos
+ where total &gt; lag(total) over (
+         order by feito_em)
+ order by id;</pre>
+<pre class="out">
+ERROR:  window functions are not allowed in WHERE
+LINE 3:  where total &gt; lag(total) over (
+                       ^
+</pre>
+<pre class="solucao">select id, total, anterior
+  from (select id, total,
+          lag(total) over (
+            order by feito_em)
+            as anterior
+          from pedidos) t
+ where total &gt; anterior
+ order by id;</pre>
+</div>
+
+<p>O erro é <code>window functions are not allowed in WHERE</code>, com o caret embaixo do
+<code>lag</code>. A razão está na ordem em que o banco executa as coisas: o <code>where</code> roda antes
+das janelas. Quando o filtro é avaliado, a coluna <code>anterior</code> ainda não existe — ela é resultado
+de um passo que vem depois. O banco poderia adivinhar, mas preferiria errar; então recusa. A mensagem é a
+mesma família em outros lugares: <code>window functions are not allowed in GROUP BY</code> e
+<code>window functions are not allowed in HAVING</code>.</p>
+
+<p>A saída da solução é uma linha só: o pedido 3, de 37,00, com 12,00 de anterior. Os outros três ou
+caíram ou subiram, mas nenhum subiu tanto. Repare no formato: a janela é calculada dentro da subconsulta
+— onde ela é permitida — e o filtro roda fora, sobre uma coluna comum chamada <code>anterior</code>. O
+mesmo efeito se consegue com uma CTE, e a escolha é de gosto: <code>with t as (select …) select … from t
+where …</code> costuma ficar mais legível quando há várias janelas.</p>
+
+<p>Essa separação em dois andares é a estrutura de praticamente toda consulta analítica: primeiro você
+calcula as colunas derivadas, depois filtra por elas. Quem tenta espremer tudo num <code>select</code> só
+esbarra nessa parede cedo ou tarde.</p>
+
+<h2>7. first_value e last_value: as pontas da janela</h2>
+
+<p>As duas funções irmãs pegam as extremidades em vez do vizinho: <code>first_value</code> devolve o valor
+da primeira linha da janela e <code>last_value</code>, o da última. A pergunta típica é “compare cada
+pedido com o primeiro pedido do cliente”, ou “mostre o valor da compra mais recente ao lado de cada
+compra”. A primeira metade funciona de primeira; a segunda costuma surpreender.</p>
+
+<p>O motivo é o <em>frame</em>, o pedaço da janela que a conta enxerga. Quando você escreve
+<code>order by</code> dentro do <code>over</code>, o PostgreSQL assume que a janela vai do começo até a
+linha atual — e não até o fim. Então <code>last_value</code> devolve a própria linha atual, o que parece
+um bug e é só o padrão. A transcrição abaixo, de uma sessão real, mostra as duas colunas com o frame
+padrão:</p>
+
+<pre class="term">loja=# select id, total,
+loja-#        first_value(total) over (order by feito_em) as primeiro,
+loja-#        last_value(total) over (order by feito_em) as ultimo
+loja-#   from pedidos order by feito_em;
+ id | total | primeiro | ultimo
+----+-------+----------+--------
+  1 | 24.90 |    24.90 |  24.90
+  2 | 12.00 |    24.90 |  12.00
+  3 | 37.00 |    24.90 |  37.00
+  4 |  9.90 |    24.90 |   9.90
+(4 rows)</pre>
+
+<p>O <code>primeiro</code> está certo: 24,90 em todas as linhas, porque a primeira linha da janela é sempre
+a mesma. O <code>ultimo</code> repetiu o total da própria linha em todas elas — 24,90, 12,00, 37,00,
+9,90. Para ele olhar o fim da janela de verdade, é preciso dizer isso por extenso, com uma cláusula de
+frame que vai do começo ao fim da partição. Aí as quatro linhas passam a mostrar 24,90 e 9,90, o primeiro
+e o último pedido do período. O assunto tem aula própria — a próxima, <em>Frames</em> —, e por enquanto
+basta guardar a regra: <code>last_value</code> sem frame explícito responde a linha atual.</p>
+
+<p>Existe ainda <code>nth_value(coluna, n)</code>, que pega a enésima linha da janela — <code>nth_value
+(total, 2)</code> com o frame completo devolve 12,00 em todas as linhas, o segundo pedido. Com ela dá para
+montar “o segundo maior pedido do cliente” sem subconsulta. As três funções de ponta têm o mesmo cuidado
+com o frame; as duas de vizinhança, <code>lag</code> e <code>lead</code>, não dependem dele, porque olham
+uma posição fixa a partir da linha atual.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A variação saiu trocada, mas o total está certo</p>
+<p>Quase sempre os dois <code>order by</code> discordam: a janela foi montada por data e a saída ordenada
+por id, ou o contrário. Confira primeiro a fila de dentro do <code>over</code>. Um teste rápido é ordenar
+a consulta pela mesma coluna da janela e ver se os números passam a fazer sentido; se passarem, o problema
+era só de leitura, e o conserto é alinhar os dois.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O primeiro pedido de cada cliente veio com o valor do cliente anterior</p>
+<p>Falta <code>partition by</code>. Sem ele a fila é global e o vizinho de trás atravessa a fronteira entre
+clientes. O sintoma é sempre o mesmo: as primeiras linhas de cada grupo trazem números que pertencem ao
+grupo de cima. Se além disso você usou <code>lag(x, 1, 0)</code>, o zero nunca aparece — e é justamente o
+zero que denuncia a partição faltando.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A porcentagem estourou com division by zero</p>
+<p>A conta <code>100.0 * (total - anterior) / anterior</code> quebra quando o pedido anterior vale zero, e
+o banco responde <code>ERROR: division by zero</code> — a consulta inteira morre, não só uma linha.
+Envolva o divisor em <code>nullif(anterior, 0)</code>: ele transforma o zero em <code>NULL</code>, a
+divisão por <code>NULL</code> dá <code>NULL</code>, e a linha aparece vazia em vez de derrubar o
+relatório.</p>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As quatro funções que olham outras linhas da janela</caption>
+<thead><tr><th>Função</th><th>O que devolve</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td><code>lag(x)</code></td><td>O valor de <code>x</code> na linha anterior</td><td>Vazio na primeira linha da partição</td></tr>
+<tr><td><code>lead(x)</code></td><td>O valor de <code>x</code> na linha seguinte</td><td>Vazio na última linha da partição</td></tr>
+<tr><td><code>first_value(x)</code></td><td>O valor de <code>x</code> na primeira linha do frame</td><td>Precisa de <code>order by</code> para ter sentido</td></tr>
+<tr><td><code>last_value(x)</code></td><td>O valor de <code>x</code> na última linha do frame</td><td>Sem frame explícito, responde a linha atual</td></tr>
+<tr><td><code>nth_value(x, n)</code></td><td>O valor de <code>x</code> na enésima linha do frame</td><td>Vazio se o frame tiver menos de <code>n</code> linhas</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Referência rápida e um exercício</h2>
+
+<p>Os argumentos de <code>lag</code> e <code>lead</code> seguem sempre a mesma ordem, e trocá-los é o erro
+de digitação mais comum: primeiro a coluna, depois quantas linhas pular, depois o que devolver quando não
+houver linha. A tabela abaixo resume; a segunda linha é a que mais se usa no dia a dia.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os argumentos de lag e lead, na ordem</caption>
+<thead><tr><th>Escrita</th><th>Significa</th></tr></thead>
+<tbody>
+<tr><td><code>lag(total)</code></td><td>O total da linha imediatamente anterior; vazio se não houver</td></tr>
+<tr><td><code>lag(total, 1, 0)</code></td><td>O mesmo, mas devolve zero quando não houver anterior</td></tr>
+<tr><td><code>lag(total, 2)</code></td><td>O total de duas linhas atrás</td></tr>
+<tr><td><code>lag(feito_em::date) over (…)</code></td><td>A data anterior; subtraída da data da linha, dá dias</td></tr>
+<tr><td><code>lag(total) over (partition by cliente_id order by feito_em)</code></td><td>O anterior dentro do cliente</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício usa o segundo argumento, o deslocamento. A pergunta da Ana é de quanto o pedido de hoje
+cresceu em relação ao pedido de <em>duas</em> posições atrás — não o imediatamente anterior, mas o de antes
+dele. Complete o número e confira contra a saída que você já viu: o pedido 3 tem de comparar com 24,90.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select id, total,
+       lag(total, <input data-answer="2">) over (
+         order by feito_em) as dois_atras
+  from pedidos
+ order by feito_em;</div>
+<p class="ex-dica">Dica: o número é quantas linhas para trás. Um é o vizinho imediato; dois pula uma
+linha. Não precisa de aspas — é número, não texto.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>As três perguntas abaixo cobrem os três tropeços que aparecem em quase todo relatório de variação. Se
+você acertar as três, o assunto está fechado — e a próxima aula, <em>Frames</em>, explica o pedaço da
+janela que ficou faltando aqui.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>lag(total)</code> devolve na primeira
+linha da partição?</p>
+<label><input type="radio" name="q1"> o total da última linha, porque a janela dá a volta</label>
+<label><input type="radio" name="q1"> vazio (<code>NULL</code>): não existe linha anterior</label>
+<label><input type="radio" name="q1"> zero, sempre</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Você escreveu <code>where total &gt; lag(total) over
+(…)</code> e recebeu <code>window functions are not allowed in WHERE</code>. O que fazer?</p>
+<label><input type="radio" name="q2"> trocar <code>lag</code> por <code>lead</code></label>
+<label><input type="radio" name="q2"> pôr o filtro dentro do <code>over</code></label>
+<label><input type="radio" name="q2"> calcular a janela numa subconsulta e filtrar do lado de fora</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>last_value(total) over (order by
+feito_em)</code> repete o total da própria linha?</p>
+<label><input type="radio" name="q3"> porque o frame padrão vai do começo até a linha atual</label>
+<label><input type="radio" name="q3"> porque <code>last_value</code> não aceita <code>order by</code></label>
+<label><input type="radio" name="q3"> porque a tabela está sem índice na data</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>“Anterior” e “seguinte” não existem na tabela: existem na ordem que você escolhe dentro do
+<code>over</code>. O <code>lag(x)</code> traz o valor da linha de trás e o <code>lead(x)</code>, o da
+frente; os dois aceitam um deslocamento (<code>lag(x, 2)</code>) e um valor de emergência
+(<code>lag(x, 1, 0)</code>), e devolvem <code>NULL</code> quando a linha não existe. Com eles a variação
+entre pedidos vira uma subtração, e o intervalo entre compras vira uma subtração de datas.
+<code>partition by cliente_id</code> reinicia a fila por cliente e é o que impede o vizinho de atravessar
+de um cliente para outro. O resultado da janela não pode ir no <code>where</code> — calcule na subconsulta
+e filtre fora. Nas pontas, <code>first_value</code> e <code>last_value</code> dependem do frame: sem
+frame explícito, o <code>last_value</code> responde a linha atual. Na próxima aula, a Ana abre esse frame
+por inteiro e descobre como fazer uma média móvel.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

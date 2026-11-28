@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chave primária | Guia PostgreSQL</title>
+<meta name="description" content="Chave primária na prática: o que identifica uma linha, serial e identity, chave composta e o que o PostgreSQL faz quando alguém repete o mesmo id.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Chave <span class="hl">primária</span></h1>
+<p class="intro">A Ana guarda as comandas da padaria em pilhas de papel, cada uma com um número escrito à
+mão. Semana passada apareceram duas comandas com o número 7 — uma de terça, outra de quinta — e ninguém
+conseguiu dizer qual delas o caderno de fiados estava cobrando. No banco de dados esse problema não existe,
+desde que a tabela tenha uma coisa que o PostgreSQL chama de <em>chave primária</em>: a coluna (ou o par de
+colunas) que diz, sem sombra de dúvida, qual linha é qual. Nesta aula a Ana cria chaves, deixa o banco
+numerar sozinho, tenta repetir um número de propósito para ver a recusa e descobre por que a padaria precisa
+de uma chave composta na escala dos padeiros.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que uma chave primária garante — e o que ela não garante.</li>
+  <li>Como deixar o banco numerar as linhas com <code>serial</code> e com
+  <code>generated always as identity</code>.</li>
+  <li>O que acontece ao inserir um id que já existe, com a mensagem real do servidor.</li>
+  <li>Como criar uma chave composta, de duas colunas, quando uma só não identifica.</li>
+  <li>Ler o <code>\d</code> de uma tabela e achar a chave no meio da saída.</li>
+  <li>Por que “sem chave primária” é um problema que só aparece depois.</li>
+</ul>
+</div>
+
+<h2>1. A cena: duas comandas com o mesmo número</h2>
+
+<p>A comanda de papel é o exemplo perfeito de linha sem identidade. Duas comandas com o número 7 são duas
+linhas com o mesmo valor na coluna “número” — e a partir daí nenhuma pergunta tem resposta confiável. “Quanto
+a comanda 7 consumiu?” vira “qual das duas?”. “Apaga a comanda 7” vira roleta. O papel aceita a duplicata
+porque ninguém está olhando; o banco de dados, se você disser que aquela coluna é a chave primária, recusa.</p>
+
+<p>Pense na chave primária como o número de protocolo de um atendimento: ele não descreve o pedido, não diz
+o valor nem o nome do cliente, e não serve para nada além de individualizar. É exatamente esse o papel dela.
+O conteúdo da linha são os pães, o preço, a data; a chave é só o endereço da linha dentro da tabela.</p>
+
+<p>E é por isso que a chave costuma ser um número sem significado: 1, 2, 3… Nada de usar o CPF como chave se
+a pessoa pode ser cadastrada sem CPF; nada de usar o e-mail se ele muda; nada de usar a data se duas vendas
+acontecem no mesmo dia. A chave boa é a que nunca muda e nunca se repete — e a mais fácil de garantir é um
+contador que o banco controla.</p>
+
+<h2>2. O que uma chave primária garante</h2>
+
+<p>Quando você declara uma coluna como <code>primary key</code>, o PostgreSQL passa a garantir três coisas,
+em toda linha, para sempre. Primeira: o valor não se repete. Segunda: o valor não é nulo. Terceira: existe um
+índice por trás, então procurar uma linha pelo id é rápido. As três valem juntas, e o servidor não abre
+exceção nem “só desta vez”.</p>
+
+<p>Uma tabela tem no máximo uma chave primária. Isso não é limitação de espaço: é a definição. A chave
+primária é <em>o</em> identificador da tabela; outras colunas que também precisam ser únicas (um e-mail, por
+exemplo) são restrições <code>unique</code>, não chaves primárias. Você pode ter quantas <code>unique</code>
+quiser — e vai ver a diferença na saída do <code>\d</code>.</p>
+
+<dl class="anatomy">
+<dt>chave primária</dt>
+<dd>A coluna (ou conjunto de colunas) que identifica cada linha. Implica <code>not null</code> e
+<code>unique</code> ao mesmo tempo.</dd>
+<dt>serial</dt>
+<dd>Um atalho antigo do PostgreSQL: cria uma <em>sequence</em>, um contador, e usa o próximo número como
+valor padrão da coluna.</dd>
+<dt>identity</dt>
+<dd>O jeito do padrão SQL: a coluna se numera sozinha, declarada com
+<code>generated always as identity</code>.</dd>
+<dt>sequence</dt>
+<dd>O contador em si, um objeto do banco. Ele nunca volta atrás: se a linha foi apagada, o número não é
+reaproveitado.</dd>
+<dt>chave composta</dt>
+<dd>Quando duas ou mais colunas, juntas, identificam a linha — sozinhas, nenhuma delas identifica.</dd>
+<dt>duplicata</dt>
+<dd>Uma segunda linha com o mesmo valor de chave. O banco recusa e não grava nada.</dd>
+</dl>
+
+<p>Repare no ponto sobre o <code>serial</code>: ele é um contador separado da tabela. Isso explica um
+comportamento que assusta no começo — você apaga as três últimas linhas e a próxima que entrar vem com um
+número maior, não com o buraco. O contador não “devolve” números; ele só avança. Um id com buracos é normal e
+não é sinal de problema.</p>
+
+<h2>3. Deixando o banco numerar</h2>
+
+<p>A tabela <code>clientes</code> do banco da padaria já tem <code>id serial primary key</code>. Isso quer
+dizer que a coluna existe, aceita nulos? Não — é chave primária, então não aceita. E que, se você não disser
+nada no <code>insert</code>, o banco coloca ali o próximo número do contador. A caixa abaixo mostra o que
+acontece quando alguém tenta escolher o número à mão.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select count(*) from clientes=4">
+  <p class="try-task">A Ana quer cadastrar a Dora e escreveu o id à mão, repetindo o da Ana. Rode, leia a
+  recusa e depois deixe o banco escolher o número: apague o <code>id</code> da lista de colunas.</p>
+<pre class="sql">insert into clientes
+  (id, nome, cidade)
+values (1, 'Dora', 'Santos');</pre>
+<pre class="out">
+ERROR:  duplicate key value violates unique constraint "clientes_pkey"
+DETAIL:  Key (id)=(1) already exists.
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, cidade)
+values ('Dora', 'Santos');</pre>
+</div>
+
+<p>A primeira versão devolve <code>ERROR: duplicate key value violates unique constraint
+"clientes_pkey"</code> e não grava nada. A segunda devolve <code>INSERT 0 1</code> e a Dora entra com o id 4.
+Repare que o <code>INSERT 0 1</code> tem dois números: o primeiro é sempre zero (herança do protocolo do
+PostgreSQL, que não usa esse campo) e o segundo é quantas linhas entraram. Uma linha, neste caso.</p>
+
+<p>Vale entender o que o servidor fez antes de recusar. Ele olhou o valor 1, foi ao índice da chave
+primária, encontrou a linha da Ana e parou ali. Nada foi gravado, nada foi “corrigido”, nenhuma linha foi
+sobrescrita. Esse é o comportamento que você quer: falhar alto em vez de aceitar em silêncio. Se o comando
+tivesse <code>on conflict do nothing</code> no fim, ele não daria erro — mas aí você está dizendo, de
+propósito, “se já existe, ignore”, e isso é assunto para quando falarmos de <code>upsert</code>.</p>
+
+<h2>4. serial ou identity: qual usar</h2>
+
+<p>As duas formas fazem a mesma coisa no dia a dia: numeram sozinhas. A diferença é de origem e de rigor.
+<code>serial</code> é um atalho do PostgreSQL, que existe desde as versões antigas e cria três objetos de uma
+vez (a coluna, o contador e o valor padrão). <code>identity</code> é o que o padrão SQL define, chegou na
+versão 10 e hoje é a recomendação oficial do próprio PostgreSQL.</p>
+
+<p>O motivo de a recomendação ter mudado é sutil e vale para quem nunca programou: <code>serial</code> é um
+valor padrão comum, e qualquer um pode sobrescrevê-lo sem querer. Já
+<code>generated always as identity</code> é uma coluna de identidade “sempre”: se o <code>insert</code> tentar
+escrever ali, o banco recusa, a menos que você peça explicitamente para ignorar a regra. Isso protege contra o
+erro mais bobo de todos, que é o da caixa anterior.</p>
+
+<pre class="term">loja=# \d produtos
+                                         Table "public.produtos"
+ Column    |       Type        | Collation | Nullable |               Default
+-----------+-------------------+-----------+----------+--------------------------------------
+ id        | integer           |           | not null | nextval('produtos_id_seq'::regclass)
+ nome      | text              |           | not null |
+ categoria | text              |           | not null |
+ preco     | numeric(8,2)      |           | not null |
+ estoque   | integer           |           | not null | 0
+Indexes:
+    "produtos_pkey" PRIMARY KEY, btree (id)
+Check constraints:
+    "produtos_preco_check" CHECK (preco > 0::numeric)
+Referenced by:
+    TABLE "itens_pedido" CONSTRAINT "itens_pedido_produto_id_fkey" FOREIGN KEY (produto_id) REFERENCES produtos(id)</pre>
+
+<p>Essa é a transcrição de um <code>psql</code> de verdade, e ela ensina três coisas de uma vez. A coluna
+<code>id</code> é <code>not null</code> e o padrão é <code>nextval('produtos_id_seq'::regclass)</code> — o
+“pega o próximo número do contador”. A chave aparece embaixo, em <code>Indexes</code>, como
+<code>produtos_pkey PRIMARY KEY, btree (id)</code>: chave primária é índice, e é por isso que ela é rápida. E
+o bloco <code>Referenced by</code> mostra quem aponta para cá, que é o assunto da próxima aula.</p>
+
+<p>No painel do guia o <code>\d</code> é resumido: ele mostra as colunas, a chave e as constraints, mas não
+as colunas <code>Collation</code> e <code>Indexes</code> no mesmo formato. O conteúdo é o mesmo; o acabamento
+é que muda. Quando quiser ver o formato completo, rode o <code>psql</code> na sua máquina.</p>
+
+<h2>5. Sem chave, a linha repetida entra</h2>
+
+<p>O jeito mais rápido de entender o valor da chave primária é ver uma tabela sem ela. A caixa abaixo cria a
+tabela de cupons de desconto — e, na primeira versão, sem chave nenhuma. Dois cupons com o mesmo id entram
+sem reclamar, e o <code>select</code> mostra a duplicata na tela.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="existe:constraint:cupom_pkey;;valor:select count(*) from cupom=2;;texto:INSERT 0 2">
+  <p class="try-task">O cupom 1 aparece duas vezes, com dois códigos diferentes — e nada no banco reclamou.
+  Declare <code>id</code> como chave primária e como identidade (<code>generated always as identity</code>),
+  tire o id do <code>insert</code> e rode de novo.</p>
+<pre class="sql">create table cupom (
+  id int,
+  codigo text not null
+);
+
+insert into cupom (id, codigo)
+values (1, 'PAO10'), (1, 'PAO20');
+
+select * from cupom;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+id | codigo
+---+-------
+ 1 | PAO10
+ 1 | PAO20
+(2 rows)
+</pre>
+<pre class="solucao">create table cupom (
+  id int generated always as
+    identity primary key,
+  codigo text not null
+);
+
+insert into cupom (codigo)
+values ('PAO10'), ('PAO20');
+
+select * from cupom;</pre>
+</div>
+
+<p>Na primeira versão, o banco faz o que você mandou: duas linhas, mesmo id, códigos diferentes. Na segunda,
+o <code>id</code> passa a ser gerado (1 e 2) e a chave primária garante que ninguém repita. Se você tentar
+inserir um terceiro cupom escrevendo <code>id 1</code> à mão, o banco recusa — e, como a coluna é
+<code>generated always</code>, recusa até antes disso, com
+<code>cannot insert a non-DEFAULT value into column "id"</code>.</p>
+
+<p>Esse é o tipo de problema que não aparece no primeiro dia. A tabela funciona, o site funciona, os
+relatórios funcionam — até alguém precisar apagar <em>um</em> cupom e o <code>delete</code> levar dois, ou
+até um relatório somar o desconto duas vezes. Chave primária é barata de criar no começo e cara de consertar
+depois, quando já existem duplicatas para limpar.</p>
+
+<p>Depois da correção, o <code>psql</code> de verdade mostra a coluna de identidade com uma marca própria, no
+lugar do <code>nextval</code> do <code>serial</code>. É assim que se reconhece, de relance, qual das duas
+formas foi usada na criação da tabela:</p>
+
+<pre class="term">loja=# \d cupom
+                                    Table "public.cupom"
+ Column |  Type   | Collation | Nullable |           Default
+--------+---------+-----------+----------+------------------------------
+ id     | integer |           | not null | generated always as identity
+ codigo | text    |           | not null |
+Indexes:
+    "cupom_pkey" PRIMARY KEY, btree (id)</pre>
+
+<p>A coluna <code>Default</code> diz <code>generated always as identity</code> — é o banco avisando que ele
+mesmo preenche aquele campo e que ninguém deve mexer. No painel do guia, a mesma tabela aparece com a coluna
+<code>Default</code> vazia (o motor resume esse detalhe), então não estranhe a diferença: o que vale é a
+chave aparecer em <code>Constraints</code>.</p>
+
+<h2>6. A chave composta: quando são duas colunas</h2>
+
+<p>Nem sempre uma coluna basta. Na escala dos padeiros, o que identifica um turno é a combinação de dia e
+turno: “20 de novembro, manhã” é um turno; “20 de novembro, tarde” é outro; “21 de novembro, manhã” é um
+terceiro. O dia sozinho não identifica (tem dois turnos por dia) e o turno sozinho também não (repete todo
+dia). Juntos, identificam.</p>
+
+<div class="trypg" data-seed="vazio" data-goal='erro:duplicate key value violates unique constraint "escala_pkey"'>
+  <p class="try-task">A primeira versão deixa a Bia entrar no mesmo turno da Ana, porque não há chave. Crie a
+  chave composta (<code>primary key (dia, turno)</code>) e rode: o banco tem de recusar a segunda
+  pessoa.</p>
+<pre class="sql">create table escala (
+  dia date not null,
+  turno text not null,
+  pessoa text not null
+);
+
+insert into escala values
+  ('2026-11-20', 'manha', 'Ana'),
+  ('2026-11-20', 'manha', 'Bia');
+
+select * from escala;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+dia        | turno | pessoa
+-----------+-------+-------
+2026-11-20 | manha | Ana
+2026-11-20 | manha | Bia
+(2 rows)
+</pre>
+<pre class="solucao">create table escala (
+  dia date not null,
+  turno text not null,
+  pessoa text not null,
+  primary key (dia, turno)
+);
+
+insert into escala values
+  ('2026-11-20', 'manha', 'Ana');
+
+insert into escala values
+  ('2026-11-20', 'manha', 'Bia');</pre>
+</div>
+
+<p>A chave composta é declarada no fim da lista de colunas, numa linha própria:
+<code>primary key (dia, turno)</code>. A ordem importa para o índice, não para a unicidade — (dia, turno) e
+(turno, dia) garantem a mesma coisa, mas a primeira é melhor para consultas “do dia tal”. E note que a
+garantia é sobre o par, não sobre cada coluna: dois turnos no mesmo dia convivem numa boa, desde que sejam
+turnos diferentes.</p>
+
+<p>A tabela <code>itens_pedido</code> do banco da padaria usa exatamente esse recurso:
+<code>primary key (pedido_id, produto_id)</code>. Faz sentido — o mesmo pedido não pode ter duas linhas do
+mesmo produto; se o cliente quer três pães, muda a <code>quantidade</code>, não cria outra linha. É uma regra
+do negócio escrita na chave.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O id que “sumiu”</p>
+<p>A Ana apagou os três últimos pedidos de teste e o próximo pedido entrou com id 8, não com 5. Nada está
+errado: o contador da chave nunca volta. Se o buraco incomoda (numeração fiscal, por exemplo), o certo é
+mostrar um número sequencial na tela com <code>row_number()</code>, e não reaproveitar o id.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A tabela que já tinha duplicata</p>
+<p>Uma tabela antiga, sem chave, com dois cadastros do mesmo cliente. Na hora de criar a chave primária, o
+banco recusa com <code>could not create unique index</code> e o <code>DETAIL</code> mostra qual valor está
+duplicado. O caminho é limpar antes: achar as duplicatas, decidir qual linha fica, apagar as outras e só
+então criar a chave.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O CPF como chave</p>
+<p>Alguém decide que a chave de <code>clientes</code> é o CPF. Semanas depois chega um cliente sem CPF, porque
+comprou fiado e o cadastro foi feito na pressa. A chave primária não aceita nulo, então o cadastro não entra.
+Chave primária não é lugar de dado do mundo real: use um número gerado e deixe o CPF numa coluna única,
+separada.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar</h2>
+
+<p>A primeira tabela resume as formas de declarar a chave; a segunda, os erros que aparecem quando ela
+trabalha.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Formas de declarar a chave primária</caption>
+<thead><tr><th>Como se escreve</th><th>O que cria</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>id int primary key</code></td><td>coluna comum, sem numeração automática</td><td>quando o id vem
+de fora (importação, sistema antigo)</td></tr>
+<tr><td><code>id serial primary key</code></td><td>coluna + contador + padrão <code>nextval</code></td><td>código
+antigo, tutorial de internet</td></tr>
+<tr><td><code>id int generated always as identity primary key</code></td><td>coluna de identidade, protegida
+contra escrita</td><td>o padrão recomendado hoje</td></tr>
+<tr><td><code>primary key (a, b)</code></td><td>chave composta sobre o par</td><td>quando só o conjunto
+identifica (escala, itens de pedido)</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os erros da chave primária, traduzidos</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>duplicate key value violates unique constraint</code></td><td>o valor de chave já existe em outra
+linha</td><td>tirar o id do <code>insert</code> ou escolher um livre</td></tr>
+<tr><td><code>null value in column "id" violates not-null constraint</code></td><td>tentou gravar nulo numa coluna
+que virou chave</td><td>não mandar a coluna no <code>insert</code>, deixando o banco numerar</td></tr>
+<tr><td><code>could not create unique index</code></td><td>havia duplicatas antes de criar a chave</td><td>limpar
+as duplicatas e criar de novo</td></tr>
+<tr><td><code>cannot insert a non-DEFAULT value into column</code></td><td>coluna <code>generated always</code>
+recebeu valor</td><td>omitir a coluna, ou usar <code>overriding system value</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um detalhe que economiza tempo: o nome da constraint segue uma regra previsível. Sem nome escolhido por
+você, a chave de <code>produtos</code> chama-se <code>produtos_pkey</code>; a de <code>cupom</code>,
+<code>cupom_pkey</code>. É esse nome que aparece na mensagem de erro — e é ele que você procura no
+<code>\d</code> quando precisa saber qual regra recusou a linha.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>Antes de escrever, vale traduzir o pedido em pedaços. “Uma tabela de cupons” é o <code>create table</code>.
+“Um número que o banco escolhe” é a coluna de identidade. “Que não se repita” é a chave primária. “Que não
+aceite nulo” já vem de graça com a chave. Cada pedaço da frase falada virou um pedaço de SQL, e o exercício
+abaixo é o que falta para completar a linha.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a declaração</p>
+<div class="ex-code">create table cupom (
+  id int generated always as <input data-answer="identity"> primary key,
+  codigo text not null
+);</div>
+<p class="ex-dica">Dica: a palavra vem depois de <code>as</code> e antes de <code>primary key</code>. Com
+<code>serial</code> também funcionaria, mas esta é a forma do padrão SQL e a recomendada hoje.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Chave primária é a coluna que individualiza a linha: não repete, não aceita nulo e ganha índice. Uma por
+tabela — as outras colunas que precisam ser únicas são <code>unique</code>. O banco pode numerar sozinho,
+e a forma recomendada hoje é <code>generated always as identity</code>; <code>serial</code> faz o mesmo por
+um caminho mais antigo e menos protegido. Quando só o par de colunas identifica, a chave é composta.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que uma chave primária garante?</p>
+<label><input type="radio" name="q1"> que a tabela terá no máximo mil linhas</label>
+<label><input type="radio" name="q1"> que o valor não se repete, não é nulo e é indexado</label>
+<label><input type="radio" name="q1"> que as linhas ficam guardadas em ordem crescente</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Você apagou as três últimas linhas e o próximo id veio
+maior. O que houve?</p>
+<label><input type="radio" name="q2"> o banco corrompeu o índice da chave</label>
+<label><input type="radio" name="q2"> a chave primária foi recriada sem querer</label>
+<label><input type="radio" name="q2"> nada: o contador da identidade só avança, nunca reaproveita</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Quando faz sentido uma chave composta?</p>
+<label><input type="radio" name="q3"> quando nenhuma coluna sozinha identifica a linha, mas o conjunto
+identifica</label>
+<label><input type="radio" name="q3"> quando a tabela tem mais de dez colunas</label>
+<label><input type="radio" name="q3"> quando se quer ordenar por duas colunas ao mesmo tempo</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>A chave primária identifica cada linha e, para isso, o PostgreSQL garante três coisas: valor único, valor
+não nulo e índice. Uma tabela tem uma só; outras colunas únicas são <code>unique</code>. O jeito recomendado
+de numerar é <code>id int generated always as identity primary key</code>, que protege a coluna contra escrita
+acidental; <code>serial</code> funciona, mas é o atalho antigo.</p>
+
+<p>Repetir a chave produz <code>duplicate key value violates unique constraint</code>, com o nome da constraint
+no fim da frase — e nada é gravado. Numa tabela sem chave, a duplicata entra sem aviso, e é por isso que
+tabelas “que funcionam” podem estar guardando lixo. Quando só o conjunto de colunas identifica, use chave
+composta: <code>primary key (a, b)</code>.</p>
+
+<p>Na próxima aula a Ana liga uma tabela à outra: como o pedido aponta para o cliente, o que o banco impede
+quando o cliente não existe e o que acontece com os pedidos quando o cliente é apagado.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

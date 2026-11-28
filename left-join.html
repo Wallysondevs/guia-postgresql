@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LEFT JOIN | Guia PostgreSQL</title>
+<meta name="description" content="O LEFT JOIN na prática: manter quem não tem par, ler o NULL que aparece, testar com IS NULL e contar filhos do jeito certo com count(coluna) em vez de count(*).">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O <span class="hl">LEFT JOIN</span></h1>
+<p class="intro">Na aula passada a Ana juntou pedidos e clientes e ficou feliz — até cadastrar a Dora, que
+ainda não comprou nada, e perceber que ela simplesmente não existe no relatório. O <code>INNER JOIN</code> só
+traz quem tem par dos dois lados, e a pergunta “quem são meus clientes” não é sobre quem comprou: é sobre quem
+está cadastrado. Nesta aula ela conhece o <code>LEFT JOIN</code>, o buraco chamado <code>NULL</code> que ele
+deixa aparecer e o jeito certo de contar filhos sem contar linha vazia.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>LEFT JOIN</code> mantém e o que ele preenche com <code>NULL</code>.</li>
+  <li>Testar o buraco com <code>IS NULL</code> — e por que <code>= NULL</code> nunca funciona.</li>
+  <li>Trocar o buraco por um texto legível com <code>coalesce</code>.</li>
+  <li>Contar filhos com <code>count(coluna)</code> em vez de <code>count(*)</code>.</li>
+  <li>Reconhecer o filtro no <code>WHERE</code> que transforma o left em inner sem avisar.</li>
+  <li>Escolher entre <code>inner</code> e <code>left</code> olhando a pergunta, não o hábito.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a cliente que não aparece</h2>
+
+<p>A Ana cadastrou a Dora no sistema na segunda-feira e, na sexta, foi montar a lista de clientes para o
+aviso do feriado. Rodou a consulta que já conhecia — <code>clientes</code> juntas com <code>pedidos</code>,
+pelo <code>cliente_id</code> — e a lista saiu com Ana, Bia e Caio. A Dora não estava lá. O banco não errou: a
+Dora não tem nenhum pedido, e o <code>inner join</code> descarta quem não tem par.</p>
+
+<p>O problema é de pergunta, não de SQL. “Quem comprou” é uma pergunta; “quem é cliente” é outra. A primeira
+só faz sentido para quem tem pedido; a segunda inclui todo mundo que foi cadastrado, comprando ou não. O
+relatório estava respondendo a primeira quando a Ana precisava da segunda — e é aí que entra o
+<code>LEFT JOIN</code>.</p>
+
+<p>A imagem: o <code>inner</code> é a lista de presença de uma festa, onde só entra quem chegou. O
+<code>left</code> é a lista de convidados, com uma coluna ao lado para anotar a hora de chegada — e quem não
+veio fica com a coluna em branco. O nome continua na lista; o que falta é o dado do outro lado.</p>
+
+<p>Esse “em branco” tem nome e tem comportamento próprio: <code>NULL</code>. Não é zero, não é texto vazio,
+não é a palavra “null”. É a ausência de valor — e confunde tanto que merece metade desta aula.</p>
+
+<h2>2. O que o LEFT JOIN faz</h2>
+
+<p>A regra é curta: <strong>toda linha da tabela da esquerda entra no resultado</strong>. Para cada uma, o
+banco procura o par do lado direito; se achar, combina como no <code>inner</code>; se não achar, completa as
+colunas da direita com <code>NULL</code> e segue em frente. O número de linhas nunca é menor que o número de
+linhas da esquerda — pode ser maior, se um cliente tiver vários pedidos.</p>
+
+<dl class="anatomy">
+<dt>left join</dt>
+<dd>Mantém todas as linhas da tabela escrita à esquerda do <code>join</code> e completa o lado direito com
+<code>NULL</code> quando não há par.</dd>
+<dt>null</dt>
+<dd>Ausência de valor. Não é igual a nada, nem a outro <code>NULL</code>: qualquer comparação com
+<code>NULL</code> dá “desconhecido”, e o <code>where</code> só deixa passar o que é verdadeiro.</dd>
+<dt>is null</dt>
+<dd>O único teste que funciona para achar buraco. <code>p.id = null</code> devolve nada;
+<code>p.id is null</code> devolve as linhas sem par.</dd>
+<dt>coalesce</dt>
+<dd>Devolve o primeiro argumento que não é <code>NULL</code>. Serve para trocar o buraco por um texto
+legível no relatório.</dd>
+<dt>count(coluna)</dt>
+<dd>Conta apenas os valores não nulos daquela coluna. É o que faz o cliente sem pedido aparecer com
+<code>0</code> em vez de <code>1</code>.</dd>
+</dl>
+
+<p>Repare na assimetria: o <code>left</code> trata os dois lados de forma diferente, e a ordem das tabelas na
+consulta passa a importar. Trocar <code>clientes</code> de lugar com <code>pedidos</code> muda o resultado —
+o que é preservado é a tabela da esquerda, não “a tabela dos clientes”. Por isso a leitura correta do comando
+é sempre “mantenha a esquerda”, e não “junte de novo”.</p>
+
+<h2>3. O primeiro LEFT JOIN</h2>
+
+<p>A caixa começa com a consulta da aula anterior, já com a Dora cadastrada. Quatro linhas na saída, nenhuma
+Dora. O conserto tem duas partes: trocar o <code>join</code> por <code>left join</code> e trocar o buraco por
+um texto que o leitor do relatório entenda.</p>
+
+<div class="trypg" data-goal="texto:situacao;;texto:sem pedido">
+  <p class="try-task">A Dora está cadastrada e não tem pedido, então não aparece. Troque por
+  <code>left join</code> e mostre a coluna <code>situacao</code>: o status do pedido ou o texto
+  <code>sem pedido</code> quando não houver.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', 'Santos');
+
+select c.nome, p.status
+from clientes c
+join pedidos p
+  on p.cliente_id = c.id
+order by c.nome;</pre>
+<pre class="out">
+INSERT 0 1
+nome | status
+-----+---------
+Ana  | entregue
+Ana  | pago
+Bia  | entregue
+Caio | aberto
+(4 rows)
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', 'Santos');
+
+select c.nome,
+  coalesce(p.status, 'sem pedido')
+    as situacao
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+order by c.nome;</pre>
+</div>
+
+<p>A saída agora tem cinco linhas, e a última é a Dora com a palavra <code>sem pedido</code> na coluna de
+situação. O <code>coalesce</code> não alterou o banco: ele só decidiu o que mostrar quando o valor era
+<code>NULL</code>. Sem ele, a célula sairia em branco — o que é tecnicamente correto e praticamente inútil
+num relatório que outra pessoa vai ler.</p>
+
+<p>Duas observações sobre a ordem das colunas no <code>select</code>. A primeira é que <code>p.status</code>
+pode ser <code>NULL</code>, mas <code>c.nome</code> não: ele veio da tabela da esquerda, que sempre tem
+linha. A segunda é que você pode usar <code>coalesce</code> em qualquer expressão, inclusive em contas:
+<code>coalesce(p.total, 0)</code> devolve zero em vez de buraco, e isso permite somar sem que a soma inteira
+vire <code>NULL</code> — um comportamento que pega muita gente desprevenida.</p>
+
+<h2>4. Ler o NULL do jeito certo</h2>
+
+<p>O buraco é a informação mais importante do left join e também a mais mal lida. Quando a coluna vem vazia,
+tentar comparar é o primeiro reflexo: <code>where p.id = null</code>. Não funciona, e não é pegadinha: em SQL,
+<code>NULL</code> significa “não sei”, e “não sei” não é igual a “não sei”. Toda comparação com
+<code>NULL</code> resulta em desconhecido, e o <code>where</code> só aceita verdadeiro.</p>
+
+<div class="trypg" data-goal="texto:Dora;;texto:cliente">
+  <p class="try-task">A consulta usa <code>= null</code> e não devolve ninguém. Troque pelo teste que
+  funciona e mostre o nome de quem não tem pedido, com a coluna chamada <code>cliente</code>.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', 'Santos');
+
+select c.nome as cliente
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+where p.id = null;</pre>
+<pre class="out">
+INSERT 0 1
+cliente
+-------
+(0 rows)
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', 'Santos');
+
+select c.nome as cliente
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+where p.id is null;</pre>
+</div>
+
+<p>A primeira consulta devolve zero linhas com a maior tranquilidade. Não é erro, é o comportamento definido:
+nenhuma linha satisfaz “igual a desconhecido”. O conserto é <code>is null</code>, que testa a ausência em vez
+de comparar valor. Depois dele, a Dora aparece — e só ela.</p>
+
+<p>Esse mesmo teste é a forma mais comum de fazer um <em>anti-join</em>: “quem não tem par”. Ele responde
+perguntas que o <code>not in</code> responde mal quando há <code>NULL</code> no meio, e responde rápido quando
+a coluna tem índice. Guarde o padrão: <code>left join … where coluna_da_direita is null</code>.</p>
+
+<p>Vale conhecer o primo menos usado, <code>is distinct from</code>, que compara tratando <code>NULL</code>
+como um valor igual a outro <code>NULL</code>. Para achar buraco, <code>is null</code> é mais direto e mais
+legível; o <code>is distinct from</code> aparece quando você precisa comparar duas colunas que podem ser
+nulas ao mesmo tempo.</p>
+
+<h2>5. Contar filhos sem contar linha vazia</h2>
+
+<p>Agora o erro que estraga relatório em silêncio. A Ana quer quantos pedidos cada cliente tem, incluindo os
+que têm zero. Ela usa <code>left join</code> e <code>count(*)</code>, e a Dora aparece com
+<code>1</code> pedido — mesmo não tendo nenhum. O motivo: com <code>left</code>, existe uma linha para ela,
+com as colunas da direita nulas; <code>count(*)</code> conta linhas, e a linha existe.</p>
+
+<div class="trypg" data-goal="texto:pedidos;;texto:Dora">
+  <p class="try-task">A contagem está errada: a Dora aparece com 1. Troque o que é contado para que ela
+  apareça com 0, e nomeie a coluna como <code>pedidos</code>.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', 'Santos');
+
+select c.nome,
+  count(*) as bruto
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+group by c.nome
+order by c.nome;</pre>
+<pre class="out">
+INSERT 0 1
+nome | bruto
+-----+------
+Ana  |     2
+Bia  |     1
+Caio |     1
+Dora |     1
+(4 rows)
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', 'Santos');
+
+select c.nome,
+  count(p.id) as pedidos
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+group by c.nome
+order by c.nome;</pre>
+</div>
+
+<p>A diferença é de uma palavra: <code>count(p.id)</code> em vez de <code>count(*)</code>. O
+<code>count</code> com coluna só conta valores não nulos; a linha da Dora tem <code>p.id</code> nulo, então
+não conta. O resultado fica Ana 2, Bia 1, Caio 1, Dora 0 — e a soma passa a bater com o número de pedidos do
+banco.</p>
+
+<p>Existe ainda uma terceira forma, mais explícita, usando filtro dentro da agregação:
+<code>count(*) filter (where p.id is not null)</code>. Ela faz o mesmo e deixa a intenção escrita na consulta.
+Vale conhecer porque aparece em código de gente experiente e porque combina com outras contagens na mesma
+linha — por exemplo, contar pedidos pagos e entregues na mesma consulta, cada um com seu filtro.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada contagem faz na linha que veio vazia</caption>
+<thead><tr><th>Expressão</th><th>Na linha sem par</th><th>Use quando</th></tr></thead>
+<tbody>
+<tr><td><code>count(*)</code></td><td>conta 1</td><td>você quer contar linhas do resultado, com <code>inner</code></td></tr>
+<tr><td><code>count(coluna)</code></td><td>não conta</td><td>quer contar filhos de verdade, com <code>left</code></td></tr>
+<tr><td><code>count(distinct coluna)</code></td><td>não conta</td><td>o join pode repetir o mesmo filho</td></tr>
+<tr><td><code>sum(coalesce(valor, 0))</code></td><td>soma zero</td><td>quando precisa somar valores do lado que falta</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O mesmo raciocínio vale para <code>sum</code> e <code>avg</code>: eles ignoram <code>NULL</code>, o que
+quase sempre é o que você quer, mas muda o denominador do <code>avg</code>. Média de três pedidos onde um é
+nulo divide por dois, não por três. Se a intenção for considerar o nulo como zero, escreva
+<code>coalesce</code> e deixe isso explícito.</p>
+
+<h2>6. O LEFT que vira INNER sem avisar</h2>
+
+<p>Existe um jeito de estragar o left join sem tocar no <code>join</code>: acrescentar um
+<code>where</code> sobre uma coluna da tabela da direita. Como as linhas sem par têm <code>NULL</code> ali, o
+filtro as descarta — e o resultado fica idêntico ao de um <code>inner</code>. O banco não avisa, porque
+tecnicamente você pediu aquilo.</p>
+
+<p>O exemplo é o da própria Ana: “todos os clientes, mas só os pedidos pagos”. Escrito assim:</p>
+
+<pre class="term">loja=# select c.nome, p.status
+loja-# from clientes c
+loja-# left join pedidos p on p.cliente_id = c.id
+loja-# where p.status = 'pago'
+loja-# order by c.nome;
+ nome | status
+------+--------
+ Ana  | pago
+(1 row)</pre>
+
+<p>Uma linha só. A Dora, a Bia e o segundo pedido da Ana sumiram — o <code>where</code> não perguntou “quem
+tem pedido pago”, perguntou “qual linha tem status pago”. Para manter todo mundo e trazer só o pedido pago,
+a condição precisa ir no <code>on</code>:</p>
+
+<pre class="term">loja=# select c.nome, p.status
+loja-# from clientes c
+loja-# left join pedidos p on p.cliente_id = c.id and p.status = 'pago'
+loja-# order by c.nome;
+ nome | status
+------+--------
+ Ana  | pago
+ Bia  |
+ Caio |
+ Dora |
+(4 rows)</pre>
+
+<p>A diferença é o que cada cláusula filtra. O <code>on</code> decide <em>quais pares existem</em>: “case o
+pedido pago”; quem não tiver par continua entrando, com buraco. O <code>where</code> decide <em>quais linhas
+do resultado ficam</em>: e a linha da Bia, com <code>NULL</code> no status, não passa no teste. É a mesma
+regra do <code>NULL</code> da seção 4, aplicada a um filtro comum.</p>
+
+<p>Guarde a frase para o futuro: <strong>filtro sobre a tabela da direita vai no <code>on</code>; filtro sobre
+o resultado vai no <code>where</code></strong>. Ela volta com força na aula de filtro no join, quando a
+diferença for o assunto inteiro em vez de um parêntese.</p>
+
+<h2>7. Quando usar LEFT e quando usar INNER</h2>
+
+<p>A decisão não é de gosto: é a tradução da pergunta. Se a pergunta é “o que aconteceu”, o
+<code>inner</code> está certo — venda sem produto não é venda, pedido sem cliente não existe. Se a pergunta é
+“o que existe e o que aconteceu com cada um”, o <code>left</code> está certo, porque o silêncio também é
+resposta: cliente sem pedido é um cliente que precisa de atenção.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Sinais de que a consulta pede um ou outro</caption>
+<thead><tr><th>A pergunta começa com…</th><th>Join</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td>“quais pedidos foram feitos”</td><td><code>inner</code></td><td>só existe pedido com cliente</td></tr>
+<tr><td>“quais clientes eu tenho”</td><td><code>left</code></td><td>cliente sem pedido continua cliente</td></tr>
+<tr><td>“quanto cada produto vendeu”</td><td><code>inner</code></td><td>produto sem venda não vendeu nada; se quiser a lista toda, <code>left</code></td></tr>
+<tr><td>“quais produtos nunca venderam”</td><td><code>left … is null</code></td><td>é o buraco que responde</td></tr>
+<tr><td>“quantos pedidos cada cliente tem”</td><td><code>left</code> + <code>count(coluna)</code></td><td>para o zero aparecer</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um hábito que evita discussão em code review: escreva a pergunta em português num comentário acima da
+consulta. Se o join escolhido não responde à frase, o erro está visível para quem revisa, mesmo sem rodar
+nada. Consulta com <code>left</code> e <code>count(*)</code> é o exemplo clássico de código que parece certo e
+responde outra pergunta.</p>
+
+<h2>8. Os cinco tropeços do LEFT JOIN</h2>
+
+<p>O primeiro é contar com <code>count(*)</code>, que você já viu. O segundo é filtrar no <code>where</code> a
+coluna da direita e não entender por que o left virou inner. O terceiro é comparar com <code>NULL</code> usando
+<code>=</code> ou <code>&lt;&gt;</code>, que devolvem conjunto vazio em vez de erro — o silêncio é o sintoma.</p>
+
+<p>O quarto é trocar a ordem das tabelas e achar que o <code>left</code> “não funciona”: ele preserva a
+esquerda, e a esquerda mudou. O quinto é somar direto sem <code>coalesce</code>: uma linha nula no meio faz a
+soma inteira virar <code>NULL</code>, e o relatório mostra um traço onde deveria haver um número. Todos os
+cinco aparecem na primeira semana de quem escreve relatório.</p>
+
+<div class="cenario">
+<p class="cen-titulo">O e-mail que saiu para três pessoas</p>
+<p>A lista de avisos foi montada com <code>inner join</code> e saiu com três clientes em vez de quatro. A
+Dora, cadastrada havia uma semana, não recebeu o aviso — e não era porque não devia receber: era porque nunca
+tinha comprado. O conserto foi trocar por <code>left</code> e deixar o filtro de “tem e-mail” no
+<code>where</code>, que é uma condição sobre o cliente, não sobre o pedido.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório de pedidos pagos que só trouxe um</p>
+<p>Era para listar todos os clientes e marcar quem tinha pedido pago. A condição foi escrita no
+<code>where</code> e o resultado trouxe só a Ana. O <code>left</code> estava lá, mas o filtro o transformou em
+<code>inner</code> — o clássico “o join está certo, o filtro está no lugar errado”.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A média que subiu quando um pedido foi apagado</p>
+<p>Um relatório calculava a média de <code>total</code> por cliente com <code>left join</code>. Quando um
+cliente ficou sem pedidos, a linha dele passou a ter <code>NULL</code> e o <code>avg</code> simplesmente a
+ignorou: a média subiu porque o denominador caiu. Se a regra do negócio era “cliente sem pedido conta como
+zero”, faltava <code>coalesce(total, 0)</code>.</p>
+</div>
+
+<h2>9. Três perguntas para fixar</h2>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. Num <code>left join</code>, o que acontece com a linha da
+esquerda que não tem par?</p>
+<label><input type="radio" name="q1"> ela entra no resultado, com as colunas da direita em
+<code>NULL</code></label>
+<label><input type="radio" name="q1"> ela é descartada, como no <code>inner</code></label>
+<label><input type="radio" name="q1"> ela entra com zero nas colunas numéricas</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que <code>where p.id = null</code> não devolve
+ninguém?</p>
+<label><input type="radio" name="q2"> porque a coluna não existe</label>
+<label><input type="radio" name="q2"> porque o banco exige <code>order by</code></label>
+<label><input type="radio" name="q2"> porque comparação com <code>NULL</code> dá desconhecido, e o
+<code>where</code> só aceita verdadeiro</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Cliente sem pedido aparece com <code>1</code> na contagem.
+Qual é o conserto?</p>
+<label><input type="radio" name="q3"> trocar <code>left join</code> por <code>inner</code></label>
+<label><input type="radio" name="q3"> contar uma coluna da tabela da direita: <code>count(p.id)</code></label>
+<label><input type="radio" name="q3"> usar <code>where p.id = null</code></label>
+</div>
+
+<h2>10. A receita do relatório que não mente</h2>
+
+<p>Quase todo relatório com <code>left join</code> que a Ana pede segue a mesma receita de cinco passos.
+Primeiro, escolher o lado preservado: quem precisa aparecer mesmo sem par — normalmente o cliente, a loja, o
+dia do calendário. Segundo, escrever o join com esse lado à esquerda, porque é a esquerda que sobrevive.
+Terceiro, colocar no <code>on</code> toda condição que fala sobre o par (status, data, tipo) e deixar no
+<code>where</code> só o que fala sobre o resultado.</p>
+
+<p>Quarto, decidir como o buraco vai aparecer na tela: <code>coalesce(coluna, 'texto')</code> para leitura
+humana, <code>coalesce(coluna, 0)</code> quando o número entra em conta, e nada quando o objetivo é justamente
+mostrar que não há dado. Quinto, contar com <code>count(coluna_da_direita)</code> e conferir o total de linhas
+antes e depois do <code>group by</code>: se o número de linhas mudou sem você ter mudado o filtro, o
+<code>left</code> deixou de ser <code>left</code> em algum lugar.</p>
+
+<p>Vale decorar a diferença entre “não tem” e “não sei”. Um cliente sem pedido tem <em>zero</em> pedidos — é
+um fato, e o relatório deve dizer zero. Já o campo <code>total</code> de um pedido que não existe é
+<em>desconhecido</em>: não é zero, é ausência. O <code>left join</code> produz o segundo caso, e quem escolhe
+transformá-lo em zero está tomando uma decisão de negócio, não executando uma formalidade do SQL. Escrever
+essa decisão no <code>coalesce</code> é o que separa um relatório que a Ana usa de um relatório que ela
+confere duas vezes antes de acreditar.</p>
+
+<div class="exercise">
+<h2>Exercício: a lista de quem nunca comprou</h2>
+<p>Complete a consulta que devolve o nome dos clientes sem nenhum pedido:</p>
+<div class="ex-code">select c.nome
+from clientes c
+left join pedidos p on p.cliente_id = c.id
+where p.id <input data-answer="is null">;</div>
+<p class="ex-dica">Dica: o teste do buraco não é comparação, é verificação de ausência. Escrever
+<code>= null</code> não dá erro — devolve zero linhas, que é pior, porque parece que o banco “não achou”
+quando na verdade a pergunta estava errada.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O <code>left join</code> mantém todas as linhas da esquerda e completa a direita com <code>NULL</code> quando
+não há par. A ordem das tabelas passa a importar: o que é preservado é a esquerda. Para achar o buraco, use
+<code>is null</code>; para exibi-lo de forma legível, <code>coalesce</code>; para contá-lo sem mentir,
+<code>count(coluna)</code> em vez de <code>count(*)</code>.</p>
+
+<p>O filtro é a parte que engana: condição sobre a tabela da direita no <code>where</code> transforma o
+<code>left</code> em <code>inner</code> sem aviso. Condição sobre o par vai no <code>on</code>; condição sobre
+o resultado vai no <code>where</code>. E lembre que <code>NULL</code> não é igual a nada: qualquer
+comparação com ele resulta em desconhecido, e o <code>where</code> só deixa passar o que é verdadeiro.</p>
+
+<p>A escolha entre <code>inner</code> e <code>left</code> é a tradução da pergunta, não um estilo: “o que
+aconteceu” pede inner; “o que existe e o que aconteceu com cada um” pede left. Na próxima aula a Ana olha o
+outro lado do espelho — o <code>right join</code> — e o <code>full join</code>, que preserva os dois lados de
+uma vez.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

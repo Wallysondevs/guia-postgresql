@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Particionamento | Guia PostgreSQL</title>
+<meta name="description" content="Particionamento no PostgreSQL: tabela particionada por faixa e por lista, a poda do planejador, a partição default e a regra do unique que inclui a chave.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Particionamento</span></h1>
+<p class="intro">O banco da padaria tem uma tabela de pedidos que cresce todos os dias, e a Ana recebeu
+uma reclamação simples: o relatório das vendas de novembro demora cada vez mais. O relatório pergunta por
+um mês, mas o banco lê quatro anos. Nesta aula ela descobre como dividir uma tabela em pedaços por data —
+e por loja —, como o planejador passa a olhar só o pedaço que interessa e por que a regra do
+<code>unique</code> muda quando a tabela é particionada.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma tabela particionada: um pai vazio e as gavetas com os dados.</li>
+  <li>Particionar por faixa (<code>range</code>) — um mês por partição — e por lista
+  (<code>list</code>) — uma loja por partição.</li>
+  <li>O que é a poda (<em>pruning</em>) e como ler o plano que prova que ela aconteceu.</li>
+  <li>O que fazer com a linha que não cabe em gaveta nenhuma: a partição <code>default</code>.</li>
+  <li>Por que o <code>unique</code> de uma tabela particionada precisa incluir a chave de partição.</li>
+  <li>Como manter partições: criar a do mês que vem e apagar um ano inteiro num comando.</li>
+  <li>Quando particionar <em>não</em> resolve o problema.</li>
+</ul>
+</div>
+
+<h2>1. A cena: um mês de relatório, quatro anos de leitura</h2>
+
+<p>A tabela <code>pedidos</code> da padaria tem quatro anos de história. O relatório de novembro pede
+<code>where feito_em = '2026-11-01'</code> ou, no caso real, um intervalo de um mês. O banco não tem como
+saber que a maior parte das linhas está fora desse intervalo sem olhar cada linha: os pedidos de 2023, de
+2024, de 2025 e de dezembro de 2026 estão todos misturados nos mesmos blocos de disco, na mesma pilha.</p>
+
+<p>O índice ajuda, mas não resolve tudo. Um índice em <code>feito_em</code> encontra as linhas do mês sem
+varrer a tabela; só que ele continua sendo um índice só, do tamanho da tabela inteira, e o relatório ainda
+paga para percorrer a parte dele que não interessa. Pior: apagar os pedidos de 2023, para a tabela não
+crescer para sempre, vira um <code>DELETE</code> de milhares de linhas, que enche a tabela de lixo e obriga
+o <code>VACUUM</code> a trabalhar por horas.</p>
+
+<p>A ideia do particionamento é a de quem organiza um estoque grande demais para uma prateleira: em vez de
+uma pilha única, você separa em gavetas por mês. Quem procura novembro abre a gaveta de novembro. Quem
+precisa jogar fora janeiro de 2023 tira a gaveta inteira, de uma vez, sem examinar papel por papel. E o
+banco, que sabe qual é a gaveta de cada linha, faz essa separação sozinho — você continua escrevendo
+<code>from pedidos</code>.</p>
+
+<h2>2. A ideia: um pai vazio e as gavetas cheias</h2>
+
+<p>Uma tabela particionada é feita de duas coisas: uma <strong>tabela pai</strong>, que é só a definição
+das colunas e da regra de divisão, e as <strong>partições</strong>, que são tabelas de verdade, cada uma
+guardando um pedaço dos dados. O pai não guarda linha nenhuma — se você consultar o pai, o banco junta as
+partições na hora e devolve o resultado como se fosse uma tabela só.</p>
+
+<dl class="anatomy">
+<dt>tabela pai</dt>
+<dd>A tabela declarada com <code>partition by</code>. Não tem dados: tem o formato das colunas e a regra
+que diz em qual partição cada linha entra.</dd>
+<dt>partição</dt>
+<dd>Uma tabela comum, filha do pai, que guarda o pedaço dela. Tem os próprios índices e pode ser
+consultada direto, pelo nome.</dd>
+<dt>chave de partição</dt>
+<dd>A coluna (ou colunas) que decide a gaveta. No exemplo da Ana, a data do pedido; no das lojas, a
+loja.</dd>
+<dt>faixa (<code>range</code>)</dt>
+<dd>A divisão por intervalos: de 1º de novembro a 1º de dezembro, de 1º de dezembro a 1º de janeiro. Serve
+para data e para número em ordem.</dd>
+<dt>lista (<code>list</code>)</dt>
+<dd>A divisão por valores nomeados: a partição da loja de São Paulo, a do Rio, a das demais. Serve para
+categoria, estado, loja.</dd>
+<dt>poda (pruning)</dt>
+<dd>O trabalho do planejador de excluir partições que não podem ter a resposta. É o que faz o relatório de
+novembro não ler dezembro.</dd>
+</dl>
+
+<p>Duas consequências vêm de graça com essa organização. A primeira é que cada partição tem os seus
+próprios índices, pequenos, e as estatísticas de cada uma são as estatísticas daquele mês — o planejador
+estima muito melhor. A segunda é que <code>drop table</code> numa partição antiga devolve o espaço de uma
+vez, sem varredura e sem lixo, porque é o mesmo que apagar um arquivo. É por isso que quem guarda log e
+histórico particiona: a limpeza deixa de ser um mutirão e vira uma operação de segundos.</p>
+
+<h2>3. Por faixa: um mês por partição</h2>
+
+<p>Vamos ao caso da Ana. A caixa abaixo cria a tabela de vendas <em>sem</em> particionar, insere três
+vendas e mostra duas coisas: em qual relação cada linha caiu (<code>tableoid</code>) e o plano do relatório
+de dezembro. Depois, particione por faixa de data e veja o plano mudar de ideia.</p>
+
+<div class="trypg" data-goal="texto:vendas_2026_12;;texto:Seq Scan on vendas_2026_12">
+  <p class="try-task">Transforme <code>vendas</code> numa tabela particionada por faixa de
+  <code>feito_em</code>, com uma partição para novembro de 2026 e outra para dezembro. O plano do
+  relatório de dezembro tem de parar de ler a tabela inteira.</p>
+<pre class="sql">create table vendas (
+  id serial,
+  feito_em date not null,
+  total numeric(10,2)
+);
+
+insert into vendas (feito_em, total)
+values
+  ('2026-11-20', 24.90),
+  ('2026-11-25', 9.90),
+  ('2026-12-02', 18.50);
+
+select tableoid::regclass as gaveta,
+       count(*)
+from vendas
+group by 1
+order by 1;
+
+explain select sum(total)
+from vendas
+where feito_em &gt;= '2026-12-01';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+gaveta | count
+-------+------
+vendas |     3
+(1 row)
+QUERY PLAN
+--------------------------------------------------------------
+Aggregate  (cost=30.94..30.95 rows=1 width=32)
+  -&gt;  Seq Scan on vendas  (cost=0.00..29.62 rows=523 width=16)
+        Filter: (feito_em &gt;= '2026-12-01'::date)
+(3 rows)
+</pre>
+<pre class="solucao">create table vendas (
+  id serial,
+  feito_em date not null,
+  total numeric(10,2)
+) partition by range (feito_em);
+
+create table vendas_2026_11
+  partition of vendas
+  for values from ('2026-11-01')
+               to ('2026-12-01');
+
+create table vendas_2026_12
+  partition of vendas
+  for values from ('2026-12-01')
+               to ('2027-01-01');
+
+insert into vendas (feito_em, total)
+values
+  ('2026-11-20', 24.90),
+  ('2026-11-25', 9.90),
+  ('2026-12-02', 18.50);
+
+select tableoid::regclass as gaveta,
+       count(*)
+from vendas
+group by 1
+order by 1;
+
+explain select sum(total)
+from vendas
+where feito_em &gt;= '2026-12-01';</pre>
+</div>
+
+<p>Três detalhes do código, que valem para qualquer particionamento por faixa. O primeiro: a cláusula
+<code>partition by range (feito_em)</code> vem depois do parêntese das colunas, não dentro dele. O segundo:
+cada partição nasce com <code>create table … partition of …</code> e recebe os limites com
+<code>for values from … to …</code>. O terceiro, e o que mais confunde: o limite de baixo entra e o de cima
+<strong>não</strong> — <code>from ('2026-11-01') to ('2026-12-01')</code> guarda novembro inteiro, até
+30 de novembro, e um pedido de 1º de dezembro cai na partição seguinte. Os limites não podem se sobrepor:
+se você tentar criar duas partições que cubram o mesmo dia, o banco recusa na hora com
+<code>partition … would overlap partition …</code>.</p>
+
+<p>Depois de rodar a solução, a consulta de <code>tableoid</code> mostra duas linhas — duas gavetas — em
+vez de uma. E o plano mostra <code>Seq Scan on vendas_2026_12 vendas</code>: o banco nem menciona a tabela
+pai nem a partição de novembro. Isso é a poda, e ela aconteceu antes de qualquer linha ser lida.</p>
+
+<h2>4. A poda: o plano que ignora o resto</h2>
+
+<p>O <code>tableoid</code> que apareceu na consulta da caixa merece uma explicação, porque é o truque mais
+útil para quem está aprendendo a lidar com partições. Toda linha carrega um número invisível dizendo de
+qual relação ela veio, e <code>tableoid::regclass</code> transforma esse número no nome da tabela. É assim
+que você responde “onde foi parar esta linha?” sem adivinhar — e é assim que se descobre que um
+<code>insert</code> foi para a gaveta errada.</p>
+
+<p>A poda tem dois momentos. Na hora de montar o plano, o banco olha as condições do <code>WHERE</code> que
+são conhecidas de antemão — <code>feito_em >= '2026-12-01'</code> — e descarta as partições que não podem
+casar. Depois, na execução, ele pode descartar mais partições quando o valor vem de um parâmetro
+(<code>where feito_em = $1</code>), o que se chama poda em tempo de execução. Para quem escreve consulta, a
+regra prática é uma só: <strong>filtre pela chave de partição</strong>. Sem filtro nela, todas as gavetas
+são abertas, e a tabela particionada fica mais lenta que a tabela comum, porque agora há várias relações
+para o banco gerenciar.</p>
+
+<pre class="term">loja=# \d+ vendas
+                       Partitioned table "public.vendas"
+  Column  |  Type   | Nullable | Default
+----------+---------+----------+---------
+ id       | integer |          |
+ feito_em | date    | not null |
+ total    | numeric |          |
+Partition key: RANGE (feito_em)
+Partitions:
+    vendas_2026_11 FOR VALUES FROM ('2026-11-01') TO ('2026-12-01')
+    vendas_2026_12 FOR VALUES FROM ('2026-12-01') TO ('2027-01-01')</pre>
+
+<p>A transcrição acima é de um servidor PostgreSQL de verdade: o <code>\d+</code> do <code>psql</code>
+lista a chave de partição e as partições, uma por linha. O painel do guia não mostra esse bloco porque o
+<code>\d</code> dele é simplificado — mas a informação está toda no catálogo, e a sessão abaixo é do
+próprio painel: <code>relkind</code> <code>p</code> é a tabela pai particionada, <code>r</code> é cada
+partição, que é uma tabela comum, e <code>S</code> é a sequência que o <code>serial</code> criou de
+brinde.</p>
+
+<pre class="term">relname        | relkind
+---------------+--------
+vendas         | p
+vendas_2026_11 | r
+vendas_2026_12 | r
+vendas_id_seq  | S
+(4 rows)</pre>
+
+<h2>5. Por lista: cada loja na sua gaveta</h2>
+
+<p>Nem todo particionamento é por data. A padaria abriu uma loja em outra cidade e os cupons passaram a ter
+código por loja. A pergunta que mais aparece é “quais cupons valem aqui”, e ela filtra sempre pela mesma
+coluna — a loja. É o caso clássico de partição por lista: cada valor conhecido ganha a sua gaveta, e o
+banco sabe exatamente onde procurar.</p>
+
+<div class="trypg" data-goal="texto:cupons_outras;;texto:(3 rows)">
+  <p class="try-task">Particione <code>cupons</code> por lista de <code>loja</code>: uma partição para
+  <code>sp</code>, uma para <code>rj</code> e uma partição <code>default</code> que receba as lojas que
+  ainda não têm gaveta. A contagem por partição tem de mostrar três gavetas.</p>
+<pre class="sql">create table cupons (
+  codigo text,
+  loja text not null,
+  desconto int
+);
+
+insert into cupons values
+  ('PROMO_10', 'sp', 10),
+  ('SUCO_5', 'rj', 5),
+  ('PAO_1', 'mg', 1);
+
+select tableoid::regclass as gaveta,
+       count(*)
+from cupons
+group by 1
+order by 1;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+gaveta | count
+-------+------
+cupons |     3
+(1 row)
+</pre>
+<pre class="solucao">create table cupons (
+  codigo text,
+  loja text not null,
+  desconto int
+) partition by list (loja);
+
+create table cupons_sp
+  partition of cupons
+  for values in ('sp');
+
+create table cupons_rj
+  partition of cupons
+  for values in ('rj');
+
+create table cupons_outras
+  partition of cupons default;
+
+insert into cupons values
+  ('PROMO_10', 'sp', 10),
+  ('SUCO_5', 'rj', 5),
+  ('PAO_1', 'mg', 1);
+
+select tableoid::regclass as gaveta,
+       count(*)
+from cupons
+group by 1
+order by 1;</pre>
+</div>
+
+<p>A sintaxe é a irmã da anterior: <code>partition by list (loja)</code> no pai e
+<code>for values in ('sp')</code> em cada filha — repare no <code>in</code> com lista de valores, em vez do
+<code>from … to</code>. E a partição <code>default</code> é a gaveta “diversos”: ela recebe toda linha que
+não casa com nenhuma das outras. Sem ela, o cupom da loja de Minas Gerais faria o <code>insert</code>
+inteiro falhar, com uma mensagem que vale reconhecer:</p>
+
+<pre class="term">ERROR:  no partition of relation "cupons" found for row
+DETAIL:  Partition key of the failing row contains (loja) = (mg).</pre>
+
+<p>O <code>DETAIL</code> é a parte útil: ele diz qual foi o valor da chave que não achou gaveta. A partição
+<code>default</code> resolve o problema hoje e cria um problema amanhã: para acrescentar uma partição nova
+de uma loja que hoje está no <code>default</code>, o banco precisa varrer o <code>default</code> inteiro
+procurando linhas que pertençam à partição nova, e recusa a operação se encontrar alguma. Em tabela grande,
+isso significa uma janela de manutenção. O uso sadio é o <code>default</code> como rede de segurança para
+casos raros, e não como depósito do que você não quer decidir.</p>
+
+<h2>6. A regra que muda: unique e chave primária</h2>
+
+<p>Aqui está a parte que surpreende todo mundo na primeira vez. Numa tabela particionada, toda restrição de
+unicidade — <code>unique</code> e <code>primary key</code> — precisa incluir a chave de partição. Não é
+capricho: o banco garante unicidade por índice, e um índice só existe dentro de uma partição. Se a chave
+não estiver no índice, o banco não teria como saber que o mesmo código já existe em outra gaveta, e a
+promessa do <code>unique</code> seria mentira.</p>
+
+<div class="trypg" data-goal="texto:cupons_sp;;erro:duplicate key value violates unique constraint">
+  <p class="try-task">Faça a tabela de cupons particionada recusar o mesmo código duas vezes na mesma loja
+  e aceitar o mesmo código em lojas diferentes. Duas linhas com <code>PROMO_10</code>, uma em
+  <code>sp</code> e outra em <code>rj</code>, têm de entrar; a terceira, repetida em <code>sp</code>, tem
+  de ser recusada.</p>
+<pre class="sql">create table cupons (
+  codigo text,
+  loja text not null,
+  unique (codigo)
+) partition by list (loja);
+
+create table cupons_sp
+  partition of cupons
+  for values in ('sp');
+
+create table cupons_rj
+  partition of cupons
+  for values in ('rj');
+
+insert into cupons values
+  ('PROMO_10', 'sp'),
+  ('PROMO_10', 'rj');
+
+insert into cupons values
+  ('PROMO_10', 'sp');
+
+select tableoid::regclass as gaveta,
+       codigo
+from cupons
+order by 1, 2;</pre>
+<pre class="out">
+ERROR:  UNIQUE constraint on partitioned table must include all partitioning columns
+DETAIL:  UNIQUE constraint on table "cupons" lacks column "loja" which is part of the partition key.
+ERROR:  relation "cupons" does not exist
+ERROR:  relation "cupons" does not exist
+ERROR:  relation "cupons" does not exist
+LINE 1: insert into cupons values
+                    ^
+ERROR:  relation "cupons" does not exist
+LINE 1: insert into cupons values
+                    ^
+ERROR:  relation "cupons" does not exist
+LINE 3: from cupons
+             ^
+</pre>
+<pre class="solucao">create table cupons (
+  codigo text,
+  loja text not null,
+  unique (codigo, loja)
+) partition by list (loja);
+
+create table cupons_sp
+  partition of cupons
+  for values in ('sp');
+
+create table cupons_rj
+  partition of cupons
+  for values in ('rj');
+
+insert into cupons values
+  ('PROMO_10', 'sp'),
+  ('PROMO_10', 'rj');
+
+insert into cupons values
+  ('PROMO_10', 'sp');
+
+select tableoid::regclass as gaveta,
+       codigo
+from cupons
+order by 1, 2;</pre>
+</div>
+
+<p>Rodando o código inicial, o <code>create table</code> já falha, com
+<code>UNIQUE constraint on partitioned table must include all partitioning columns</code> e um
+<code>DETAIL</code> dizendo qual coluna faltou. A solução acrescenta <code>loja</code> ao
+<code>unique</code> e a tabela nasce. As duas primeiras linhas entram — o mesmo código em lojas diferentes
+é legítimo — e a terceira é recusada com
+<code>duplicate key value violates unique constraint "cupons_sp_codigo_loja_key"</code>, mostrando que a
+unicidade agora vale <em>dentro</em> de cada partição.</p>
+
+<p>A consequência prática é grande: <strong>não existe unicidade global numa tabela particionada</strong>.
+Se o cupom precisa ser único no país inteiro, particionar por loja não serve. As saídas honestas são três:
+não particionar essa tabela, manter uma tabela pequena só com os códigos (a “lista oficial”, com
+<code>unique</code> de verdade, e o resto particionado), ou aceitar a regra e desenhar a chave de partição
+de modo que ela esteja em toda unicidade que você precisa. A terceira é a que quase sempre funciona, e ela
+explica por que a chave de partição deve ser escolhida com cuidado, antes de a tabela crescer.</p>
+
+<h2>7. Manutenção: criar o mês que vem, apagar o ano passado</h2>
+
+<p>Particionar troca um problema por outro: agora alguém precisa criar as gavetas. A partição do mês que
+vem não nasce sozinha, e um <code>insert</code> no primeiro dia do mês sem partição correspondente falha —
+se não houver <code>default</code>, a mensagem é a mesma que você viu na seção 5. A rotina sadia é criar as
+partições com antecedência, num script ou num agendador, e deixar uma partição <code>default</code> como
+rede de segurança se a operação não puder falhar de jeito nenhum.</p>
+
+<pre class="file" data-file="particoes.sql">create table pedidos_2027_01
+  partition of pedidos
+  for values from ('2027-01-01')
+               to ('2027-02-01');
+
+create index on pedidos_2027_01
+  (cliente_id);
+
+analyze pedidos_2027_01;</pre>
+
+<p>Repare no <code>create index</code> e no <code>analyze</code> da partição nova. Índice criado no pai
+<em>antes</em> de a partição existir é herdado por ela automaticamente; índice criado no pai depois também
+se propaga. Mas se você criar a partição e esquecer o <code>analyze</code>, o planejador vai estimar as
+linhas dela com estatísticas vazias, e as primeiras consultas do mês podem escolher um plano ruim. Uma
+partição recém-criada é uma tabela nova, e tabela nova precisa de estatística.</p>
+
+<p>Do outro lado, a limpeza. Jogar fora os dados de 2023 numa tabela comum é
+<code>delete from pedidos where feito_em &lt; '2024-01-01'</code>: o banco varre, marca as linhas como
+mortas, escreve no log de transação e deixa o <code>VACUUM</code> recolher o lixo depois. Numa tabela
+particionada, é <code>drop table pedidos_2023_01</code>: o arquivo da partição inteira vai embora de uma
+vez. A diferença de tempo é de ordens de grandeza, e o disco volta livre na hora.</p>
+
+<p>Uma ressalva sobre o painel do guia: o motor daqui é um PostgreSQL de verdade, mas embutido, e as
+operações de remover partição — <code>drop table</code> numa filha e <code>detach partition</code> — não
+rodam nele. Faça esses dois no seu servidor, não na caixa da aula. Criar, inserir e consultar partições
+funciona normalmente, como você acabou de ver.</p>
+
+<h2>8. Quando particionar não resolve</h2>
+
+<p>Particionamento é ferramenta de volume, não de consulta lenta. Se a consulta demora porque falta
+índice, porque a condição está escrita de um jeito que o índice não usa, ou porque a tabela tem quatro
+linhas e mil triggers, particionar só vai acrescentar trabalho. A tabela abaixo é o resumo do que muda e
+do que não muda:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que o particionamento resolve e o que ele não resolve</caption>
+<thead><tr><th>Situação</th><th>Particionar resolve?</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td>Relatório de um mês numa tabela com anos de dados</td><td>Sim, com poda</td><td>O plano lê uma partição em vez da tabela toda</td></tr>
+<tr><td>Apagar dados antigos de uma vez</td><td>Sim</td><td><code>drop table</code> na partição, sem varredura e sem lixo</td></tr>
+<tr><td>Consulta que não filtra a chave de partição</td><td>Não</td><td>Todas as partições são abertas, com custo extra</td></tr>
+<tr><td>Tabela pequena que demora por falta de índice</td><td>Não</td><td>O problema é o plano, não o tamanho</td></tr>
+<tr><td>Unicidade global de uma coluna</td><td>Não, sozinho</td><td>O <code>unique</code> obriga a chave na restrição</td></tr>
+<tr><td>Milhares de partições minúsculas</td><td>Piora</td><td>O planejamento percorre a lista de partições</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três estratégias, com a sintaxe de cada uma</caption>
+<thead><tr><th>Estratégia</th><th>Como se escreve</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>range</code></td><td><code>for values from (a) to (b)</code></td><td>Data, número em ordem, faixas de CEP</td></tr>
+<tr><td><code>list</code></td><td><code>for values in ('x', 'y')</code></td><td>Categoria, estado, loja, status</td></tr>
+<tr><td><code>hash</code></td><td><code>for values with (modulus 4, remainder 0)</code></td><td>Distribuir sem significado na chave; carga uniforme</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma última decisão que vale pensar antes: quantas partições. A regra prática é manter na casa das
+dezenas ou poucas centenas — uma por mês durante alguns anos, por exemplo. Com milhares de partições, cada
+consulta paga um pedágio para o planejador decidir quais abrir, e o ganho da poda some no meio do caminho.
+Se você precisa de mais gavetas do que isso, provavelmente precisa de outro desenho: particionar por faixa
+de ano e subparticionar por mês, ou guardar o histórico em outra tabela.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">No primeiro dia do mês, os pedidos param de entrar</p>
+<p>A Ana criou as partições até dezembro e esqueceu de criar a de janeiro. No dia 1º, todo
+<code>insert</code> passou a falhar com <code>no partition of relation "pedidos" found for row</code>, e o
+site ficou sem registrar pedido por duas horas. Duas defesas: criar as partições com antecedência — três
+meses à frente é uma boa margem — e manter uma partição <code>default</code> que engula o que não tiver
+gaveta, para o erro virar um aviso em vez de uma parada. O custo do <code>default</code> é o que você viu:
+criar a partição nova depois exige varrer o <code>default</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A tabela ficou mais lenta depois de particionada</p>
+<p>Acontece, e a causa é quase sempre a mesma: as consultas da aplicação filtram por <code>cliente_id</code>
+e não por data. O banco então abre todas as partições para procurar o cliente, e paga por isso. Duas
+saídas honestas: particionar pela coluna que as consultas realmente usam, ou aceitar que aquela tabela não
+é candidata a partição por data. Há também a hipótese de muitas partições — se você criou uma por semana
+nos últimos cinco anos, são 260 gavetas, e o planejamento come a vantagem. Verifique com
+<code>explain</code> quantas partições o plano lista antes de culpar o hardware.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O unique da tabela parou de aceitar a chave primária</p>
+<p>A equipe tentou recriar a <code>primary key</code> de <code>pedidos</code> só em <code>id</code>, e o
+banco recusou: <code>unique constraint on partitioned table must include all partitioning columns</code>.
+A chave primária passa a ser composta — <code>(id, feito_em)</code> — e isso muda o que as outras tabelas
+precisam carregar para apontar para <code>pedidos</code>: a chave estrangeira de <code>itens_pedido</code>
+tem de incluir a data também. É um efeito em cascata que vale mapear antes de particionar a tabela central
+do sistema, com migração de dados e ajuste nas consultas.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Onde ficam os dados de uma tabela particionada?</p>
+<label><input type="radio" name="q1"> na tabela pai, que guarda tudo e distribui na consulta</label>
+<label><input type="radio" name="q1"> nas partições, cada uma uma tabela com o seu pedaço</label>
+<label><input type="radio" name="q1"> num arquivo externo que o banco lê sob demanda</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O relatório pergunta por dezembro e o plano mostra
+<code>Seq Scan on vendas_2026_12</code>. O que isso quer dizer?</p>
+<label><input type="radio" name="q2"> que a consulta está errada e leu a partição errada</label>
+<label><input type="radio" name="q2"> que o banco criou uma partição nova sozinho</label>
+<label><input type="radio" name="q2"> que a poda funcionou: só a partição de dezembro foi aberta</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que o <code>unique (codigo)</code> falha numa tabela
+particionada por <code>loja</code>?</p>
+<label><input type="radio" name="q3"> porque a unicidade precisa incluir a chave de partição: <code>unique (codigo, loja)</code></label>
+<label><input type="radio" name="q3"> porque tabela particionada não aceita <code>unique</code> de nenhum tipo</label>
+<label><input type="radio" name="q3"> porque falta criar um índice GIN na coluna</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a partição</p>
+<p>A Ana está criando a partição de dezembro de 2026 e deixou o limite de cima em branco. O limite de cima
+é exclusivo: dezembro vai do dia 1º de dezembro até o dia 1º de janeiro, que fica de fora.</p>
+<div class="ex-code">create table vendas_2026_12
+  partition of vendas
+  for values from ('2026-12-01')
+               to (<input data-answer="'2027-01-01'" placeholder="...">);</div>
+<p class="ex-dica">Dica: uma data entre aspas simples, no formato ano-mês-dia, e ela é o começo do mês
+seguinte — não o último dia de dezembro.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Particionar é dividir uma tabela em gavetas. O pai guarda a definição e a regra
+(<code>partition by range</code> ou <code>partition by list</code>); cada partição é uma tabela comum com
+o seu pedaço, criada com <code>create table … partition of … for values …</code>. Por faixa, os limites são
+<code>from … to …</code> e o de cima fica de fora; por lista, são valores nomeados, com
+<code>in (…)</code>. A partição <code>default</code> recebe o que não casar com nenhuma — e cobra caro na
+hora de criar uma partição nova.</p>
+
+<p>O ganho principal é a poda: com filtro na chave de partição, o plano abre só a gaveta que interessa e
+nem menciona o resto, como mostra o <code>Seq Scan on vendas_2026_12</code>. O segundo ganho é a limpeza:
+<code>drop table</code> numa partição antiga devolve o espaço de uma vez, enquanto <code>delete</code>
+varre linha por linha e enche a tabela de lixo.</p>
+
+<p>O preço aparece na regra: <code>unique</code> e <code>primary key</code> precisam incluir a chave de
+partição, então não existe unicidade global numa tabela particionada — e isso se propaga para as chaves
+estrangeiras que apontam para ela. E a manutenção passa a ter calendário: alguém precisa criar a partição
+do mês que vem antes do dia 1º. Na próxima aula, a Ana instala um pacote extra no banco para procurar texto
+sem acento e descobre por que metade das receitas de blog não roda no painel.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

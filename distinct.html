@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DISTINCT | Guia PostgreSQL</title>
+<meta name="description" content="DISTINCT tira as linhas repetidas do resultado: uma coluna, várias colunas e DISTINCT ON — com o custo de deduplicar e os erros que ele esconde.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">DISTINCT</span></h1>
+<p class="intro">A Ana quer responder uma pergunta simples — <em>quais categorias a padaria vende?</em> — e a consulta
+devolve quatro linhas: padaria, bebidas, padaria, bebidas. A resposta certa tem duas. Nesta aula ela conhece o
+<code>DISTINCT</code>, que tira as linhas repetidas do resultado, aprende por que ele age sobre a linha inteira e não
+sobre uma coluna, descobre o <code>DISTINCT ON</code> — que escolhe uma linha por grupo — e vê quanto custa
+deduplicar.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>DISTINCT</code> faz e onde ele fica na consulta.</li>
+  <li>Por que ele age sobre a linha inteira, não sobre uma coluna.</li>
+  <li>Como usar <code>DISTINCT</code> com várias colunas.</li>
+  <li>O que é <code>DISTINCT ON</code> e como pegar o primeiro de cada grupo.</li>
+  <li>Por que a ordem do resultado não é garantida.</li>
+  <li>O que o banco faz por dentro para deduplicar — e quanto isso custa.</li>
+  <li>Quando o <code>DISTINCT</code> está escondendo um problema em vez de resolver.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a lista com repetição</h2>
+
+<p>A pergunta era de catálogo: quais categorias a padaria vende? A Ana rodou <code>select categoria from
+produtos;</code> e recebeu quatro linhas — <code>padaria</code>, <code>bebidas</code>, <code>padaria</code>,
+<code>bebidas</code>. Cada linha corresponde a um produto, e o produto 1 e o produto 3 são da mesma categoria. A
+consulta está certa: ela pediu a categoria de cada produto e recebeu isso. O que ela queria era outra coisa: a
+<em>lista de valores diferentes</em>.</p>
+
+<p>Esse descompasso entre “o que eu pedi” e “o que eu queria” é o pão de cada dia de quem escreve SQL. A pergunta da
+Ana tem uma palavra escondida — <em>distintas</em> — e é essa palavra que a consulta precisa dizer. No SQL, ela se
+escreve <code>DISTINCT</code>, logo depois do <code>SELECT</code>.</p>
+
+<p>Vale entender o que o banco faz: ele monta o resultado como sempre e, antes de devolver, compara as linhas entre
+si e joga fora as repetidas. Não é mágica nem adivinhação — é comparação, linha por linha, e é por isso que a seção 8
+mostra que isso tem preço.</p>
+
+<h2>2. O que o DISTINCT faz — e o que não faz</h2>
+
+<p><code>DISTINCT</code> é uma palavra que vem imediatamente depois de <code>SELECT</code> e vale para a
+<strong>linha inteira</strong> do resultado. Se você pediu uma coluna, ele compara essa coluna. Se pediu três, compara
+as três — e só considera repetida a linha em que <em>todos</em> os valores são iguais. Não existe “distinct só da
+primeira coluna”: o mais próximo disso é o <code>DISTINCT ON</code>, que escolhe uma linha por grupo e tem seção
+própria.</p>
+
+<p>Ele não filtra linhas por condição — isso é o <code>WHERE</code> —, não ordena e não conta. Ele só responde:
+“destas linhas que a consulta produziu, quais são diferentes entre si?”. E, como ele precisa comparar as linhas, o
+resultado costuma sair em uma ordem previsível (a ordem da comparação) — mas essa ordem <strong>não é
+garantida</strong>. Se a ordem importa, escreva <code>ORDER BY</code>.</p>
+
+<p>Vale diferenciar de duas coisas parecidas: o <code>GROUP BY</code> (que agrupa para contar, somar, tirar
+média, e vem no Nível 2) e a chave primária (que já garante que não há linha repetida na tabela). O <code>DISTINCT</code> é o mais
+simples dos três: ele não calcula nada, só compara e descarta. Quando você se pegar precisando de “quantos por
+categoria”, já não é <code>DISTINCT</code> — é agregação, e a aula de <code>GROUP BY</code> vem no Nível 2.</p>
+
+<p>Uma consequência prática: <code>select distinct * from produtos</code> só remove linhas em que todas as colunas
+são idênticas. Como a tabela tem <code>id</code> com chave primária, nunca há duas linhas iguais — e o
+<code>DISTINCT</code> não muda nada, apenas gasta tempo. Quem quer “uma linha por produto” já tem isso; quem quer “uma
+linha por categoria” precisa pedir só a categoria.</p>
+
+<dl class="anatomy">
+<dt>distinct</dt>
+<dd>A palavra que remove linhas repetidas do resultado. Vem logo depois de <code>SELECT</code>.</dd>
+<dt>linha do resultado</dt>
+<dd>O conjunto de valores que a consulta devolve em uma linha — é isso que o <code>DISTINCT</code> compara, e não
+cada coluna isolada.</dd>
+<dt>distinct on</dt>
+<dd>Uma extensão do PostgreSQL: <code>distinct on (coluna)</code> devolve a <em>primeira</em> linha de cada grupo,
+segundo o <code>ORDER BY</code>.</dd>
+<dt>deduplicar</dt>
+<dd>O trabalho de comparar linhas e descartar repetidas. O banco faz isso ordenando ou montando uma tabela de
+hash.</dd>
+<dt>NULL</dt>
+<dd>Para o <code>DISTINCT</code>, todos os <code>NULL</code> são iguais entre si: várias linhas sem valor viram uma
+só.</dd>
+</dl>
+
+<h2>3. A caixa: as categorias, sem repetição</h2>
+
+<p>O editor começa com a consulta da Ana, que devolve quatro linhas. Rode, confira o rodapé e depois acrescente
+<code>DISTINCT</code> — a resposta tem de ficar com duas linhas.</p>
+
+<div class="trypg" data-goal="texto:(2 rows)">
+  <p class="try-task">A lista tem quatro linhas porque cada produto repete a sua categoria. Ponha o
+  <code>DISTINCT</code> no lugar certo e rode: a resposta tem de trazer duas linhas.</p>
+<pre class="sql">select categoria
+from produtos;</pre>
+<pre class="out">
+categoria
+---------
+padaria
+bebidas
+padaria
+bebidas
+(4 rows)
+</pre>
+<pre class="solucao">select distinct categoria
+from produtos;</pre>
+</div>
+
+<p>Duas linhas, <code>(2 rows)</code>. A posição do <code>DISTINCT</code> não é flexível: ele vem logo depois de
+<code>SELECT</code>, antes da lista de colunas. Escrever <code>select categoria distinct from produtos</code> é erro
+de sintaxe — e é um erro que aparece bastante, porque em inglês a palavra parece um adjetivo que poderia vir depois
+do nome. Em SQL, ela é a primeira coisa que você diz.</p>
+
+<p>Repare também no que não mudou: continua sendo uma consulta de leitura, sem <code>WHERE</code>, sem
+<code>ORDER BY</code>. O <code>DISTINCT</code> é uma etapa a mais no fim do trabalho do banco: produzir as linhas,
+comparar, devolver as diferentes. E é só isso que ele faz.</p>
+
+<h2>4. Várias colunas: a linha inteira</h2>
+
+<p>Aqui está o ponto que mais confunde. Imagine que a Ana queira ver “as combinações de categoria e estoque que
+existem na tabela”. Se ela escrever <code>select distinct categoria, estoque from produtos;</code>, o banco compara o
+par inteiro: <code>padaria/12</code> é diferente de <code>padaria/200</code>, e as duas aparecem. O resultado tem
+quatro linhas, mesmo com o <code>DISTINCT</code> escrito.</p>
+
+<p>A transcrição abaixo é de um servidor de verdade e mostra exatamente isso — repare que <code>padaria</code>
+aparece duas vezes, porque o segundo valor é diferente:</p>
+
+<pre class="term">loja=# select distinct categoria, estoque
+loja-#   from produtos;
+categoria | estoque
+----------+--------
+padaria   |      12
+padaria   |     200
+bebidas   |      40
+bebidas   |      80
+(4 rows)</pre>
+
+<p>Se o objetivo fosse “as categorias”, bastaria pedir uma coluna. Se é “as combinações”, o resultado está certo. A
+lição é que <code>DISTINCT</code> não escolhe coluna: ele olha para a linha que você montou. Quem quer deduplicar por
+uma coluna e mostrar outras junto precisa dizer <em>qual linha manter</em> — e é aí que entra o
+<code>DISTINCT ON</code>.</p>
+
+<p>Um detalhe que vale saber: para o <code>DISTINCT</code>, dois <code>NULL</code> são considerados iguais. Se três
+clientes não têm cidade cadastrada, <code>select distinct cidade from clientes</code> devolve um único
+<code>NULL</code> — mesmo que, em comparação normal, <code>null = null</code> não seja verdadeiro. Cada operação tem
+sua regra, e essa é a do <code>DISTINCT</code>.</p>
+
+<h2>5. A caixa: as cidades dos clientes</h2>
+
+<p>Agora com a tabela de clientes: três clientes, duas cidades diferentes (São Paulo aparece duas vezes). A pergunta é
+“em quais cidades a padaria tem cliente?”. O editor começa sem <code>DISTINCT</code> e devolve três linhas. A missão
+é a lista de cidades, sem repetição.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:Campinas">
+  <p class="try-task">A consulta devolve uma linha por cliente, com a cidade repetida. Peça as cidades diferentes e
+  rode: a resposta tem de trazer duas linhas, Campinas e São Paulo.</p>
+<pre class="sql">select cidade
+from clientes;</pre>
+<pre class="out">
+cidade
+---------
+São Paulo
+Campinas
+São Paulo
+(3 rows)
+</pre>
+<pre class="solucao">select distinct cidade
+from clientes;</pre>
+</div>
+
+<p>Duas linhas, e o rodapé confirma. A ordem em que elas vieram — Campinas antes de São Paulo — é a ordem que o banco
+usou para comparar; não é uma promessa. Se a tela precisa de ordem alfabética, escreva
+<code>select distinct cidade from clientes order by cidade;</code>. O <code>ORDER BY</code> roda depois do
+<code>DISTINCT</code>, então ordenar o resultado deduplicado funciona sem problema.</p>
+
+<h2>6. DISTINCT ON: uma linha por grupo</h2>
+
+<p>O <code>DISTINCT ON</code> é uma extensão do PostgreSQL (outros bancos não têm) e resolve uma pergunta diferente:
+“quero <em>uma</em> linha por grupo, e quero que seja esta”. Ele leva parênteses com a expressão do grupo:
+<code>distinct on (categoria)</code>. Sempre que duas linhas caem no mesmo grupo, o banco fica com a primeira que
+aparecer — e é o <code>ORDER BY</code> que decide qual é a primeira.</p>
+
+<p>Por isso a regra prática: o <code>ORDER BY</code> do <code>DISTINCT ON</code> tem de começar pela expressão do
+grupo e continuar pelo critério que escolhe o vencedor. No exemplo da caixa,
+<code>distinct on (categoria) ... order by categoria, preco desc</code> lê-se assim: agrupe por categoria; dentro de
+cada grupo, ordene do mais caro para o mais barato; fique com o primeiro. Resultado: o produto mais caro de cada
+categoria.</p>
+
+<p>Um jeito de lembrar: o <code>DISTINCT ON</code> responde “qual é <em>o</em> produto de cada categoria”, e não
+“quais são <em>os</em> produtos”. Se a pergunta for plural, o caminho é outro — filtrar com <code>WHERE</code>, ou
+usar uma subconsulta para achar o maior preço de cada grupo e comparar. O <code>DISTINCT ON</code> é atalho para
+quando você quer exatamente uma linha por grupo e sabe dizer qual.</p>
+
+<p>Se você esquecer o <code>ORDER BY</code>, o banco não reclama — mas a linha escolhida passa a ser arbitrária, e o
+relatório muda de resposta sem aviso. Se você escrever um <code>ORDER BY</code> que não começa pela expressão do
+grupo, aí sim vem erro: <code>SELECT DISTINCT ON expressions must match initial ORDER BY expressions</code>. É uma
+mensagem comprida e específica, e vale reconhecer.</p>
+
+<h2>7. A caixa: o mais caro de cada categoria</h2>
+
+<p>A pergunta da Ana agora é de vitrine: qual é o produto mais caro de cada categoria? O editor começa com a lista
+completa, ordenada por categoria e preço. A missão é ficar com uma linha por categoria — a mais cara de cada
+uma.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:Bolo de fubá">
+  <p class="try-task">A lista traz todos os produtos. Use <code>distinct on (categoria)</code> com a ordenação certa
+  e rode: a resposta tem de trazer duas linhas, com o bolo e o suco.</p>
+<pre class="sql">select categoria, nome, preco
+  from produtos
+ order by categoria, preco desc;</pre>
+<pre class="out">
+categoria | nome            | preco
+----------+-----------------+------
+bebidas   | Suco de laranja |  9.90
+bebidas   | Café coado      |  6.00
+padaria   | Bolo de fubá    | 18.50
+padaria   | Pão francês     |  0.90
+(4 rows)
+</pre>
+<pre class="solucao">select distinct on (categoria)
+       categoria, nome, preco
+  from produtos
+ order by categoria, preco desc;</pre>
+</div>
+
+<p>Duas linhas: o bolo de fubá (o mais caro da padaria) e o suco de laranja (o mais caro das bebidas). O
+<code>order by categoria</code> põe as bebidas antes; e o <code>preco desc</code>, dentro de cada grupo, põe o mais
+caro primeiro. O <code>DISTINCT ON</code> aproveita essa ordem e fica com a primeira linha de cada grupo — nada mais
+que isso.</p>
+
+<p>Repare que a expressão do <code>DISTINCT ON</code> não precisa aparecer na lista de colunas, mas aparece no
+exemplo porque é ela que dá sentido ao resultado. E repare que o <code>DISTINCT ON</code> é mais previsível que o
+<code>DISTINCT</code> simples: você escolhe qual linha fica, em vez de deixar o banco comparar linhas inteiras.</p>
+
+<h2>8. Quanto custa deduplicar</h2>
+
+<p>Deduplicar exige comparar linhas, e comparar linha por linha em tabela grande é trabalho. O PostgreSQL escolhe
+entre dois caminhos, e o plano da consulta mostra qual foi escolhido. O primeiro é <strong>ordenar</strong> as linhas
+e depois andar pela lista ordenada descartando as iguais (<code>Sort</code> seguido de <code>Unique</code>). O segundo
+é montar uma <strong>tabela de hash</strong>: uma estrutura em memória em que cada combinação de valores vira uma
+chave, e chave repetida não entra duas vezes (<code>HashAggregate</code>).</p>
+
+<pre class="term">loja=# explain select distinct categoria from produtos;
+                               QUERY PLAN
+------------------------------------------------------------------------
+ HashAggregate  (cost=18.88..20.88 rows=200 width=32)
+   Group Key: categoria
+   ->  Seq Scan on produtos  (cost=0.00..17.10 rows=710 width=32)
+(3 rows)</pre>
+
+<p>Leia de baixo para cima: primeiro o banco varre a tabela (<code>Seq Scan</code>), depois agrupa por
+<code>categoria</code> no <code>HashAggregate</code> — cada valor novo vira uma chave, valor repetido é descartado. O
+número <code>rows=710</code> é o <em>chute</em> do planejador, e num banco que nunca rodou <code>ANALYZE</code> ele
+chuta errado: a tabela tem quatro linhas. Estatística desatualizada não muda o resultado, mas muda a escolha do
+caminho — e é por isso que bancos de produção rodam <code>ANALYZE</code> com regularidade.</p>
+
+<p>O caminho do hash cabe na memória até um limite (<code>work_mem</code>). Quando não cabe, o banco passa a escrever
+em disco — e a consulta fica bem mais lenta, como você viu na aula de ordenação. Já o caminho da ordenação usa
+memória ou disco para ordenar antes de comparar. Em ambos os casos, o custo cresce com o número de linhas
+<em>produzidas</em>, não com o número de linhas devolvidas: deduplicar cem mil linhas para devolver três custa caro do
+mesmo jeito.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três formas de deduplicar</caption>
+<thead><tr><th>Forma</th><th>O que devolve</th><th>Pergunta que ela responde</th></tr></thead>
+<tbody>
+<tr><td><code>select distinct categoria</code></td><td>uma linha por valor da coluna</td><td>quais categorias
+existem?</td></tr>
+<tr><td><code>select distinct categoria, estoque</code></td><td>uma linha por combinação diferente</td><td>quais pares
+categoria/estoque existem?</td></tr>
+<tr><td><code>select distinct on (categoria) ...</code></td><td>a primeira linha de cada grupo, segundo o
+<code>ORDER BY</code></td><td>qual é o produto mais caro de cada categoria?</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Surpresas comuns com DISTINCT</caption>
+<thead><tr><th>O que aconteceu</th><th>Por quê</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td>a lista veio em ordem diferente da última vez</td><td>o <code>DISTINCT</code> não promete ordem</td><td>acrescente
+<code>ORDER BY</code></td></tr>
+<tr><td>o <code>DISTINCT</code> não tirou a repetição que eu queria</td><td>ele compara a linha inteira, não uma
+coluna</td><td>peça só as colunas que definem a duplicata, ou use <code>DISTINCT ON</code></td></tr>
+<tr><td>o destaque de cada categoria troca de produto</td><td><code>DISTINCT ON</code> sem <code>ORDER BY</code></td><td>escreva
+a ordenação que escolhe o vencedor</td></tr>
+<tr><td>a consulta ficou lenta com <code>DISTINCT</code></td><td>deduplicar exige ordenar ou montar hash</td><td>veja o
+plano e considere um índice na coluna</td></tr>
+<tr><td>desapareceu uma linha legítima</td><td>o <code>DISTINCT</code> estava escondendo um <code>JOIN</code> que
+multiplica</td><td>conserte a condição do join</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Há um caso em que deduplicar é barato: quando existe índice na coluna. Com índice, o banco pode ler os valores já
+na ordem e pular os repetidos sem varrer a tabela. É o mesmo raciocínio da ordenação — índice serve para não fazer
+trabalho duas vezes. E há um caso em que deduplicar é sinal de problema: quando o <code>DISTINCT</code> está ali para
+esconder linhas que apareceram repetidas por causa de um <code>JOIN</code> que multiplicou. Aí o certo é consertar o
+join, não esconder o sintoma.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório de vendas com o dobro de linhas</p>
+<p>Um relatório de vendas por cliente passou a trazer cada pedido duas vezes depois que a consulta ganhou mais uma
+tabela no <code>JOIN</code>. Alguém “resolveu” com <code>DISTINCT</code>, e o número ficou certo por acidente até o
+dia em que um pedido legítimo tinha duas linhas diferentes (dois itens iguais em pedidos distintos) e desapareceu. O
+conserto de verdade foi ajustar a condição do join. <code>DISTINCT</code> não conserta junção errada; ele só esconde
+o sintoma.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A vitrine que trocava de produto a cada dia</p>
+<p>A consulta de “destaque de cada categoria” usava <code>DISTINCT ON</code> sem <code>ORDER BY</code>. Funcionava
+na segunda e mostrava outro produto na quinta, sem que nada tivesse mudado na consulta. O banco escolhia a primeira
+linha que encontrava, e a ordem de leitura mudou depois de uma limpeza interna. O conserto foi escrever o
+<code>ORDER BY</code> que dizia qual produto ganhava o destaque — do mais caro para o mais barato.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O distinct que deixou a tela lenta</p>
+<p>Uma consulta de clientes com <code>DISTINCT</code> levava oito segundos, e o plano mostrava ordenação em disco. A
+tabela tinha 2 milhões de linhas e o <code>work_mem</code> era pequeno. Duas saídas funcionaram: criar índice para a
+coluna da deduplicação (que virou uma leitura de índice) e rever se a tela precisava mesmo da lista inteira. O
+<code>DISTINCT</code> continuou lá, mas deixou de custar caro.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que <code>select distinct categoria, estoque from produtos</code>
+devolve?</p>
+<label><input type="radio" name="q1"> uma linha por categoria, com o maior estoque</label>
+<label><input type="radio" name="q1"> duas linhas, uma por categoria</label>
+<label><input type="radio" name="q1"> uma linha por combinação diferente de categoria e estoque</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Para que serve o <code>DISTINCT ON (categoria)</code>?</p>
+<label><input type="radio" name="q2"> para ficar com a primeira linha de cada categoria, segundo o
+<code>ORDER BY</code></label>
+<label><input type="radio" name="q2"> para tirar a repetição da coluna categoria e manter as outras iguais</label>
+<label><input type="radio" name="q2"> para contar quantas categorias diferentes existem</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Qual é o risco de usar <code>DISTINCT</code> quando a consulta tem
+<code>JOIN</code>?</p>
+<label><input type="radio" name="q3"> nenhum: ele corrige o join automaticamente</label>
+<label><input type="radio" name="q3"> esconder linhas repetidas por causa de um join mal feito e perder linhas
+legítimas</label>
+<label><input type="radio" name="q3"> nenhum risco: o banco cria um índice temporário e o join passa a
+funcionar</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select <input data-answer="distinct"> categoria
+  from produtos
+ order by categoria;</div>
+<p class="ex-dica">Dica: é a palavra que fica logo depois de <code>select</code> e que tira as linhas repetidas — a
+palavra em inglês para “distintas”.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>DISTINCT</code> vem logo depois de <code>SELECT</code> e remove as linhas repetidas do resultado, comparando a
+<strong>linha inteira</strong>: com uma coluna, ele deduplica aquela coluna; com várias, só descarta quando todos os
+valores são iguais. Ele não filtra, não ordena e não conta — e a ordem em que o resultado sai não é garantida.</p>
+
+<p>Para escolher uma linha por grupo, o PostgreSQL oferece o <code>DISTINCT ON (expressão)</code>, em que o
+<code>ORDER BY</code> começa pela expressão do grupo e diz qual linha fica. Sem <code>ORDER BY</code>, a escolha é
+arbitrária — e a resposta pode mudar sem a consulta mudar. Para o <code>DISTINCT</code>, <code>NULL</code> é igual a
+<code>NULL</code>: vários vazios viram um.</p>
+
+<p>Por dentro, deduplicar é ordenar (<code>Sort</code> + <code>Unique</code>) ou montar hash
+(<code>HashAggregate</code>), e os dois custam memória — e, quando não cabem, disco. Um índice na coluna ajuda muito. E
+o alerta final: se o <code>DISTINCT</code> está escondendo linhas repetidas de um <code>JOIN</code> errado, o
+problema não é o <code>DISTINCT</code> — é o join. Na próxima aula a Ana começa a filtrar texto por padrão, com
+<code>LIKE</code> e <code>ILIKE</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

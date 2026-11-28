@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Índices | Guia PostgreSQL</title>
+<meta name="description" content="Os índices do PostgreSQL em tabela: btree, hash, gin, gist e brin, quando cada um serve, a lista de condições para a consulta usar o índice e os erros comuns.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Índices</span></h1>
+<p class="intro">A Ana reclamou que a lista de produtos demorava para abrir, e o filho dela respondeu
+“cria um índice”. Ela criou, e a consulta continuou demorando — porque índice não é um botão de acelerar:
+é uma estrutura com tipo, ordem e regras de uso. Esta página é o catálogo delas: os cinco tipos que o
+PostgreSQL oferece, para que serve cada um, a lista de condições que fazem a consulta realmente usar o
+índice e o custo que ele cobra em troca.</p>
+
+<div class="note">
+<strong>Como usar esta página</strong>
+<ul>
+  <li>Qual tipo escolher? Primeira tabela da seção 4.</li>
+  <li>O índice existe e a consulta não usa? Seção 5.</li>
+  <li>A mensagem falou de coluna inexistente? Seção 6.</li>
+  <li>Quer praticar dois minutos? As caixas da seção 7 rodam no painel.</li>
+  <li>Quer o plano de execução completo? <a href="ref-planos.html">Planos</a>.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página</h2>
+
+<p>Um índice é uma lista ordenada à parte da tabela, com atalho para a linha original. Sem ele, para
+achar os produtos de padaria o banco lê as quatro linhas e testa uma por uma — é o <code>Seq Scan</code>
+que aparece no plano. Com um índice na coluna certa, o banco vai direto ao pedaço que interessa. Em
+tabela de quatro linhas a diferença é invisível; em tabela de quatro milhões, é a diferença entre
+esperar e desistir.</p>
+
+<p>O índice não guarda a tabela inteira: guarda o valor da coluna e um ponteiro para a linha. Por isso ele
+ocupa espaço, precisa ser atualizado a cada <code>insert</code>, <code>update</code> e
+<code>delete</code>, e pode ficar desatualizado a ponto de o planejador preferir não usá-lo. Criar índice
+é fácil; criar o índice certo, na coluna certa, com o tipo certo, é o assunto desta página.</p>
+
+<p>A padaria tem três consultas que valem índice: buscar produto por nome, filtrar pedidos por status e
+listar o cardápio por preço. As três usam <code>btree</code>, e nenhuma delas precisa de nada exótico.
+Índice <code>gin</code>, <code>gist</code> e <code>brin</code> existem para outros problemas — texto
+longo, geometria, série temporal — e aparecem aqui para você reconhecer o nome quando o vir.</p>
+
+<p>Se você nunca criou um índice, a leitura em ordem ajuda: a seção 2 é a lista do essencial, a 3 explica
+as palavras que aparecem no <code>create index</code>, a 4 e a 5 são as tabelas de consulta, a 6 traz as
+mensagens de erro e a 7 tem duas caixas para praticar. As aulas narrativas sobre o mesmo assunto estão em
+<a href="indices-intro.html">para que serve um índice</a>, <a href="btree.html">a árvore btree</a> e
+<a href="indice-composto.html">índice composto</a>.</p>
+
+<p>Uma analogia que ajuda quem nunca viu um banco por dentro: a tabela é o caderno de receitas, com as
+páginas na ordem em que foram escritas; o índice é o índice remissivo do fim do livro, com os assuntos em
+ordem alfabética e o número da página. Procurar “fermento” no índice remissivo é rápido; procurar no
+caderno inteiro é <code>Seq Scan</code>. E, como todo índice de livro, ele ocupa páginas, precisa ser
+refeito quando o livro muda e não ajuda em nada se você procura por uma palavra que aparece em todas as
+páginas.</p>
+
+<h2>2. O essencial em dez linhas</h2>
+
+<ol>
+  <li>Índice acelera leitura e atrasa escrita: cada <code>insert</code> passa a atualizar também o
+  índice.</li>
+  <li>O tipo padrão é <code>btree</code>, e ele resolve igualdade, faixa e ordenação.</li>
+  <li>O nome do índice é escolha sua. Um padrão útil é <code>tabela_coluna_idx</code>.</li>
+  <li><code>create index</code> não muda o resultado de nenhuma consulta: muda o caminho até ele.</li>
+  <li>O planejador decide sozinho se usa. Em tabela pequena, quase sempre escolhe
+  <code>Seq Scan</code>.</li>
+  <li>Índice em coluna com função aplicada — <code>where lower(nome) = …</code> — só serve se o índice
+  for de expressão.</li>
+  <li>Índice parcial (<code>where status = 'aberto'</code>) só é usado quando a consulta repete a mesma
+  condição.</li>
+  <li><code>create unique index</code> é a forma de impor unicidade em coluna que não é chave primária.</li>
+  <li>Índice não serve para tudo: <code>like '%fubá'</code> com curinga no começo não usa
+  <code>btree</code>.</li>
+  <li>Índice sem uso custa espaço e escrita. <code>pg_indexes</code> lista os que existem.</li>
+</ol>
+
+<h2>3. Anatomia de um índice</h2>
+
+<p>O comando tem três partes: o nome, a tabela e a coluna. As palavras abaixo são as que aparecem no
+<code>create index</code>, no <code>\d</code> e no plano de execução.</p>
+
+<dl class="anatomy">
+<dt>índice</dt>
+<dd>A estrutura auxiliar que aponta para as linhas. Existe no banco, não na tabela: dá para apagar sem
+perder dado.</dd>
+<dt>chave</dt>
+<dd>A coluna indexada, entre parênteses no <code>create index</code>. Pode ser mais de uma — é o índice
+composto.</dd>
+<dt>btree</dt>
+<dd>O tipo padrão: uma árvore ordenada, boa para <code>=</code>, <code>&lt;</code>, <code>&gt;</code>,
+<code>between</code> e <code>order by</code>.</dd>
+<dt>seletividade</dt>
+<dd>Quanto o filtro reduz o resultado. Índice em coluna que separa poucas linhas (um <code>status</code>
+com três valores) ajuda pouco.</dd>
+<dt>plano</dt>
+<dd>O caminho escolhido: <code>Seq Scan</code> lê a tabela inteira; <code>Index Scan</code> vai pelo
+índice.</dd>
+<dt>estatística</dt>
+<dd>O que o banco sabe sobre a distribuição dos valores. É com ela que o planejador decide, e é o
+<code>analyze</code> que a atualiza.</dd>
+</dl>
+
+<p>Depois de criar, o <code>\d</code> mostra o índice na lista — e é a conferência mais rápida de que o
+comando pegou. O exemplo abaixo cria o índice de categoria e imprime a tabela:</p>
+
+<pre class="term">loja=# create index produtos_categoria_idx on produtos (categoria);
+CREATE INDEX
+loja=# \d produtos
+Table "public.produtos"
+Column    | Type    | Nullable | Default
+----------+---------+----------+-------------------------------------
+id        | integer | NO       | nextval('produtos_id_seq'::regclass)
+nome      | text    | NO       |
+categoria | text    | NO       |
+preco     | numeric | NO       |
+estoque   | integer | NO       | 0
+(5 rows)
+Indexes:
+    "produtos_categoria_idx"
+    "produtos_pkey"
+Constraints:
+    produtos_pkey PRIMARY KEY (id)
+    produtos_preco_check CHECK ((preco &gt; (0)::numeric))</pre>
+
+<p>Repare em duas coisas. A primeira é que a chave primária também é um índice, com nome
+<code>produtos_pkey</code>, criado junto com a tabela. A segunda é que a restrição
+<code>produtos_preco_check</code> aparece em <em>Constraints</em>, não em <em>Indexes</em>: só
+<code>primary key</code> e <code>unique</code> viram índice automaticamente; <code>check</code> não.</p>
+
+<h2>4. Os cinco tipos</h2>
+
+<p>O tipo vai depois de <code>using</code> — e, quando você omite, o PostgreSQL usa <code>btree</code>. A
+tabela resume para que cada um serve; a coluna da direita é o operador ou a situação que faz o índice
+valer a pena.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Tipos de índice e quando usar</caption>
+<thead>
+<tr><th>Tipo</th><th>Para que serve</th><th>Use quando a consulta tem</th></tr>
+</thead>
+<tbody>
+<tr><td><code>btree</code></td><td>Ordem: igualdade, faixa, ordenação e prefixo de texto</td><td><code>=</code>, <code>&lt;</code>, <code>between</code>, <code>order by</code></td></tr>
+<tr><td><code>hash</code></td><td>Só igualdade, em uma coluna</td><td><code>=</code> e nada mais</td></tr>
+<tr><td><code>gin</code></td><td>Vários valores na mesma linha: array, jsonb, texto de busca</td><td><code>@&gt;</code>, <code>?&gt;</code> e o operador de texto cheio</td></tr>
+<tr><td><code>gist</code></td><td>Formas, intervalos e proximidade</td><td><code>&amp;&amp;</code>, <code>&lt;@</code>, <code>&lt;-&gt;</code></td></tr>
+<tr><td><code>brin</code></td><td>Resumo de blocos, para tabela enorme e ordenada</td><td>faixa em coluna que cresce, como data de pedido</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Para a padaria, <code>btree</code> resolve tudo: preço é faixa, nome é igualdade e categoria é
+igualdade. O <code>hash</code> é tentador por parecer menor, mas só atende <code>=</code> — e
+<code>btree</code> também atende <code>=</code>. Na prática, <code>hash</code> aparece em casos de valor
+muito longo, onde a árvore fica grande demais. A diferença entre os dois, em uma frase: <code>btree</code>
+sabe responder “quais vêm antes”, <code>hash</code> só sabe responder “é igual?”. O comando é o mesmo,
+com <code>using hash</code>:</p>
+
+<pre class="sql">create index clientes_email_hash
+  on clientes using hash (email);</pre>
+
+<p>Ele roda e devolve <code>CREATE INDEX</code>, igual ao <code>btree</code>. O que muda é o que a consulta
+pode pedir depois: com esse índice, <code>where email = 'ana@loja.test'</code> tem caminho;
+<code>where email &gt; 'a'</code> não tem, e o banco volta a ler a tabela inteira.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Comandos de índice do dia a dia</caption>
+<thead>
+<tr><th>Comando</th><th>O que faz</th><th>Cuidado</th></tr>
+</thead>
+<tbody>
+<tr><td><code>create index nome on t (col)</code></td><td>Cria o índice e trava a tabela para escrita durante a construção</td><td>Em produção, prefira <code>concurrently</code></td></tr>
+<tr><td><code>create index concurrently …</code></td><td>Constrói sem bloquear escrita</td><td>Demora mais e não roda dentro de transação</td></tr>
+<tr><td><code>create unique index …</code></td><td>Além de acelerar, proíbe repetição</td><td>Falha se já houver duplicata na tabela</td></tr>
+<tr><td><code>create index … where cond</code></td><td>Indexa só parte das linhas</td><td>Só serve para consulta com a mesma condição</td></tr>
+<tr><td><code>drop index nome</code></td><td>Apaga o índice</td><td>Não apaga dado; a consulta só fica mais lenta</td></tr>
+<tr><td><code>select * from pg_indexes</code></td><td>Lista índices com o <code>create</code> que os gerou</td><td>É a vista mais direta para auditar</td></tr>
+<tr><td><code>analyze t</code></td><td>Atualiza a estatística que o planejador usa</td><td>Sem ela, o plano pode ser ruim mesmo com índice</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A vista <code>pg_indexes</code> merece um exemplo, porque ela devolve o comando pronto. Rodando na
+padaria antes de qualquer índice extra, aparece uma linha só:</p>
+
+<pre class="sql">select indexname, indexdef
+  from pg_indexes
+ where tablename = 'produtos';</pre>
+
+<p>E o resultado é <code>produtos_pkey</code> com a definição
+<code>CREATE UNIQUE INDEX produtos_pkey ON public.produtos USING btree (id)</code>. Aí está o
+<code>unique</code>, o <code>btree</code> e o <code>public</code> — as três palavras que o
+<code>create index</code> escreveu por você quando a tabela foi criada.</p>
+
+<p>Há também o caminho inverso: situações em que o índice é dinheiro jogado fora. A tabela abaixo é a
+lista de recusa — se a sua consulta cair em uma das linhas, o ganho é pequeno e o custo de escrita é
+certo.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Quando não vale criar o índice</caption>
+<thead>
+<tr><th>Situação</th><th>Por quê</th></tr>
+</thead>
+<tbody>
+<tr><td>Tabela com poucas linhas</td><td>Ler tudo custa menos que consultar a estrutura extra</td></tr>
+<tr><td>Coluna com dois ou três valores</td><td>O filtro não reduz o bastante: metade da tabela continua sendo lida</td></tr>
+<tr><td>Tabela que recebe muita escrita e quase nenhuma leitura</td><td>Cada <code>insert</code> paga a manutenção do índice</td></tr>
+<tr><td>Coluna usada só dentro de função</td><td>Só serve se o índice for de expressão, com a mesma função</td></tr>
+<tr><td>Consulta com curinga na frente do texto</td><td><code>btree</code> não sabe procurar sufixo; seria preciso outro recurso</td></tr>
+<tr><td>Índice repetido</td><td>Dois índices na mesma coluna, na mesma ordem, é peso sem ganho</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Essa lista explica por que “cria um índice” não é conselho universal. O caso da coluna com poucos
+valores é o mais comum na padaria: <code>status</code> tem quatro valores possíveis, e indexar
+<code>status</code> sozinho quase nunca compensa. O que funciona é o índice parcial — indexar só as
+linhas de <code>status = 'aberto'</code>, que são poucas, e deixar o resto de fora.</p>
+
+<h2>5. A consulta usa este índice se…</h2>
+
+<p>Esta é a tabela que economiza depuração. Índice existir não é o mesmo que índice ser usado; o
+planejador só o aproveita quando a consulta combina com ele. Cada linha é uma condição que precisa valer
+ao mesmo tempo.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Condições para o índice ser usado</caption>
+<thead>
+<tr><th>A consulta usa o índice se…</th><th>Não usa quando…</th></tr>
+</thead>
+<tbody>
+<tr><td>A coluna do <code>where</code> é a coluna indexada</td><td>O filtro é em <code>lower(nome)</code> e o índice é em <code>nome</code></td></tr>
+<tr><td>O valor comparado é do mesmo tipo</td><td><code>where codigo = 123</code> com <code>codigo</code> de texto</td></tr>
+<tr><td>O operador pertence à família do tipo do índice</td><td><code>&gt;</code> em índice <code>hash</code></td></tr>
+<tr><td>O padrão de <code>like</code> começa com texto fixo</td><td><code>like '%fubá'</code>, com curinga na frente</td></tr>
+<tr><td>O índice é parcial e a condição aparece na consulta</td><td><code>where status = 'aberto'</code> sem citar o status</td></tr>
+<tr><td>A tabela é grande o bastante para compensar</td><td>Tabela de quatro linhas: o <code>Seq Scan</code> sai mais barato</td></tr>
+<tr><td>O índice não está inválido nem inchado</td><td>Construção interrompida ou <code>vacuum</code> atrasado</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A honestidade que a tabela exige: no banco da padaria, com quatro produtos, <code>explain</code> continua
+dizendo <code>Seq Scan on produtos</code> mesmo depois de o índice existir. O que muda é o custo estimado
+— antes <code>0.00..18.88</code> com quatro linhas, depois <code>0.00..1.05</code> com uma. O plano não
+mudou porque ler quatro linhas em sequência é mais barato que consultar um índice. É por isso que “criei
+o índice e não melhorou nada” quase sempre significa “a tabela é pequena” ou “a consulta não combina”.</p>
+
+<p>Para saber o que o plano faria em tabela grande sem criar a tabela grande, existe o
+<code>explain</code> com estimativa forçada — mas o caminho mais honesto é medir com dado de verdade:
+<code>explain analyze</code> mostra o tempo real de cada passo, e <a href="explain-analyze.html">a aula de
+explain analyze</a> ensina a ler a saída. Se o plano insistir no <code>Seq Scan</code> em tabela grande,
+o problema pode ser estatística velha: <code>analyze</code> primeiro, índice depois.</p>
+
+<h2>6. Erros e mensagens</h2>
+
+<p>O erro mais comum de quem está começando é errar o nome da coluna — e acentuar, porque em português a
+palavra tem acento e o identificador não. A mensagem aponta o lugar exato:</p>
+
+<pre class="term">loja=# create index produtos_preco_idx on produtos (preço);
+ERROR:  column "preço" does not exist
+LINE 1: create index produtos_preco_idx on produtos (preço)
+                                                     ^</pre>
+
+<p>A correção é escrever <code>preco</code>, sem acento, como está na tabela. Vale a regra geral: nome de
+coluna em banco não leva acento nem espaço, e o <code>\d</code> é a fonte da verdade. Depois de corrigir,
+o comando devolve <code>CREATE INDEX</code> e o índice aparece no <code>\d</code>.</p>
+
+<p>O segundo erro clássico é apagar um índice que pertence a uma restrição. A chave primária não é só um
+índice; é uma regra, e o banco protege a regra:</p>
+
+<pre class="term">loja=# drop index produtos_pkey;
+ERROR:  cannot drop index produtos_pkey because constraint produtos_pkey on table produtos requires it
+HINT:  You can drop constraint produtos_pkey on table produtos instead.</pre>
+
+<p>A dica da última linha é a resposta: para remover a chave primária, o comando é
+<code>alter table produtos drop constraint produtos_pkey</code> — e ele vai reclamar se houver chave
+estrangeira apontando para ela. Índice comum, criado com <code>create index</code>, sai com
+<code>drop index</code> sem drama.</p>
+
+<p>O terceiro erro é o do índice <code>unique</code> criado depois do dado. Se a tabela já tem repetição,
+o comando não consegue construir o índice e a mensagem é diferente da do <code>insert</code> recusado — ela
+fala em <em>criar</em> o índice:</p>
+
+<pre class="term">loja=# create table codigos (codigo text not null);
+CREATE TABLE
+loja=# insert into codigos (codigo) values ('A1'), ('A1');
+INSERT 0 2
+loja=# create unique index codigos_codigo_uidx on codigos (codigo);
+ERROR:  could not create unique index "codigos_codigo_uidx"
+DETAIL:  Key (codigo)=(A1) is duplicated.</pre>
+
+<p>O <code>DETAIL</code> entrega o valor culpado: <code>A1</code> aparece duas vezes. Não é defeito do
+índice — é o índice fazendo o trabalho dele e se recusando a nascer sobre dado inconsistente. A saída é
+limpar a duplicata antes (com <code>delete</code> ou com <code>distinct</code> em uma tabela nova) e rodar
+o comando de novo; se o objetivo era só acelerar a busca, o comando certo é o mesmo sem
+<code>unique</code>.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa cria o índice de preço que a Ana pediu. O código inicial tem o erro de acento
+descrito na seção 6; a meta é ter o índice criado, com o nome combinado.</p>
+
+<div class="trypg" data-goal="existe:indice:produtos_preco_idx">
+  <p class="try-task">Crie um índice chamado <code>produtos_preco_idx</code> na coluna de preço da tabela
+  <code>produtos</code>.</p>
+<pre class="sql">create index produtos_preco_idx
+  on produtos (preço);</pre>
+<pre class="out">
+ERROR:  column "preço" does not exist
+LINE 2:   on produtos (preço)
+                       ^
+</pre>
+<pre class="solucao">create index produtos_preco_idx
+  on produtos (preco);</pre>
+</div>
+
+<p>Depois de rodar, confira com <code>\d produtos</code>: o nome aparece na lista de <em>Indexes</em>, ao
+lado de <code>produtos_pkey</code>. E repare que nada mudou no resultado de
+<code>select * from produtos</code> — índice não altera dado, só o caminho.</p>
+
+<p>A segunda caixa mostra para que serve o <code>unique</code>. O código inicial cria a tabela
+<code>codigos</code> e insere o mesmo código duas vezes, sem reclamar; a meta é que a segunda inserção
+seja recusada, com o índice criado antes.</p>
+
+<div class="trypg" data-goal="erro:duplicate key value violates unique constraint;;existe:indice:codigos_codigo_uidx">
+  <p class="try-task">Crie a tabela <code>codigos</code> com a coluna <code>codigo</code> de texto,
+  obrigatória, crie um índice único chamado <code>codigos_codigo_uidx</code> nessa coluna e tente inserir
+  <code>'A1'</code> duas vezes. A segunda tentativa tem de falhar.</p>
+<pre class="sql">create table codigos (
+  codigo text not null
+);
+insert into codigos (codigo)
+values ('A1'), ('A1');</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+</pre>
+<pre class="solucao">create table codigos (
+  codigo text not null
+);
+create unique index codigos_codigo_uidx
+  on codigos (codigo);
+insert into codigos (codigo)
+values ('A1'), ('A1');</pre>
+</div>
+
+<p>A ordem importa: o índice vem antes da inserção. Se você inserir primeiro e criar o índice depois, o
+<code>insert</code> fica com as duas linhas e o <code>create unique index</code> é que falha — mesmo erro,
+outro comando. Com o índice no lugar desde o começo, nenhuma duplicata entra na tabela, e o
+<code>select count(*)</code> devolve uma linha.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>Índice com mais de uma coluna é outro raciocínio: a ordem das colunas decide quem aproveita o índice,
+e isso está em <a href="indice-composto.html">índice composto</a>. Índice sobre expressão —
+<code>lower(nome)</code>, <code>preco * 1.1</code> — está em
+<a href="indice-de-expressao.html">índice de expressão</a>, e é a solução para o caso da tabela 5 em que a
+função no <code>where</code> derruba o índice.</p>
+
+<p>Para medir o efeito de verdade, a ordem é sempre a mesma: <code>explain analyze</code> antes,
+<code>create index</code>, <code>analyze</code> e <code>explain analyze</code> depois. Comparar tempo de
+relógio sem o plano engana, porque a segunda execução pode vir do cache. E, se o assunto for por que a
+consulta ficou lenta sem nada ter mudado, <a href="lento-demais.html">lento demais</a> percorre as causas
+na ordem certa.</p>
+
+<p>Índice também é o assunto de quem cuida do banco no tempo: <code>vacuum</code> mantém a visibilidade
+das linhas, <code>analyze</code> mantém a estatística, e os dois juntos evitam que um índice perfeito seja
+ignorado pelo planejador. Em tabela que só cresce, índice <code>brin</code> na coluna de data costuma
+resolver com uma fração do espaço — mas só quando os dados entram em ordem, como pedido com
+<code>feito_em default now()</code>.</p>
+
+<p>Depois de um tempo com índices, a pergunta deixa de ser “qual crio” e passa a ser “qual apago”. O
+PostgreSQL conta quantas vezes cada índice foi usado na vista <code>pg_stat_user_indexes</code>, coluna
+<code>idx_scan</code>: índice com zero depois de um mês de uso normal é candidato a sair. Antes de apagar,
+confira se ele não sustenta uma restrição — os de <code>primary key</code> e <code>unique</code> sempre
+sustentam, e apagar esses exige <code>alter table … drop constraint</code>.</p>
+
+<h2>Resumo</h2>
+
+<p>Índice é lista ordenada à parte da tabela, com ponteiro para a linha: acelera leitura, atrasa escrita e
+ocupa espaço. O tipo padrão é <code>btree</code>, que atende igualdade, faixa e ordenação; os outros
+quatro existem para problemas específicos — <code>hash</code> para igualdade pura, <code>gin</code> para
+array e jsonb, <code>gist</code> para geometria e intervalos, <code>brin</code> para tabela enorme e
+ordenada.</p>
+
+<p>Criar é <code>create index nome on tabela (coluna)</code>, e o <code>\d</code> confirma. Usar depende de
+três coisas ao mesmo tempo: a coluna do filtro ser a coluna indexada, o operador pertencer ao tipo do
+índice e a tabela ser grande o bastante para o planejador preferir o atalho. Em tabela pequena o
+<code>Seq Scan</code> ganha, e isso não é erro.</p>
+
+<p>As armadilhas são de nome e de ordem: coluna acentuada que não existe, <code>unique</code> em tabela
+que já tem repetição, <code>drop index</code> em índice de chave primária — que exige
+<code>alter table … drop constraint</code>. Com essas três evitadas, índice deixa de ser superstição e
+passa a ser escolha.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

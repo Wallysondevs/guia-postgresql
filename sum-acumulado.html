@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Soma acumulada | Guia PostgreSQL</title>
+<meta name="description" content="Soma acumulada no PostgreSQL: sum() over (order by), o frame padrão que junta empates, o acumulado que reinicia com partition by e o total geral na mesma linha.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Soma <span class="hl">acumulada</span></h1>
+<p class="intro">No caderno da padaria, a Ana anota o valor de cada pedido e, na margem, vai somando: 24,90
+no primeiro, 36,90 no segundo, 73,90 no terceiro, 83,80 no quarto. É o total que cresce — o acumulado. No
+banco, essa coluna tem nome e uma armadilha. O nome é <code>sum(total) over (order by …)</code>; a
+armadilha é que, quando o <code>over</code> ganha um <code>order by</code>, a soma muda de comportamento
+sem avisar ninguém: deixa de somar tudo e passa a somar “até aqui”. Nesta aula a Ana aprende o que é o
+<em>frame</em> — o pedaço da janela que a conta enxerga —, por que o padrão dele junta linhas empatadas e
+como fazer o acumulado andar linha por linha.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que <code>sum(total) over ()</code> repete o total geral e não acumula.</li>
+  <li>O que o <code>order by</code> muda dentro do <code>over</code>.</li>
+  <li>O frame padrão do PostgreSQL, escrito por extenso, e o que ele faz com empates.</li>
+  <li>Como reiniciar o acumulado por cliente com <code>partition by</code>.</li>
+  <li>Como fazer o total geral e o acumulado aparecerem na mesma linha.</li>
+  <li>Que <code>count</code> e <code>avg</code> acumulam do mesmo jeito, e quando isso engana.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o total que precisa crescer</h2>
+
+<p>O contador pediu à Ana uma tabela com os pedidos de novembro em ordem de data e uma coluna a mais: o
+total acumulado até ali. “Quero ver a padaria engordando ao longo do mês”, ele disse. A Ana já sabe somar
+com <code>sum</code> e já sabe que <code>sum(total) over ()</code> repete o total geral em todas as linhas
+— foi o que ela aprendeu na aula de janelas. Só que repetir não é acumular: <code>83.80</code> em todas as
+linhas é o retrato do fim do mês, e não do caminho até lá.</p>
+
+<p>O que ela quer é uma coluna que começa pequena e termina no total: <code>24.90</code>,
+<code>36.90</code>, <code>73.90</code>, <code>83.80</code>. Cada linha traz a soma de tudo o que veio
+antes — inclusive ela mesma. É o mesmo raciocínio do extrato bancário: o saldo de cada linha é o saldo
+anterior mais o movimento do dia. Quem já olhou um extrato entendeu o conceito; falta só a sintaxe.</p>
+
+<p>E a sintaxe é uma palavra: <code>order by</code>, dentro do <code>over</code>. Pode parecer pouco para
+mudar tanta coisa, mas é justamente esse <code>order by</code> que transforma “a soma de tudo” em “a soma
+até aqui”. A seção 4 explica o mecanismo com o nome técnico — o <em>frame</em> —, porque é ele que
+explica os resultados estranhos que aparecem quando duas linhas empatam.</p>
+
+<h2>2. Sem order by, a soma é a do grupo inteiro</h2>
+
+<p>Vale começar pelo que a Ana já sabe, para ver a fronteira. Uma agregação com <code>over</code> e sem
+<code>order by</code> calcula o valor sobre a partição inteira e repete em cada linha. É o comportamento
+da aula de janelas, e ele continua valendo aqui:</p>
+
+<pre class="term">loja=# select id, total, sum(total) over () as acumulado from pedidos order by feito_em;
+ id | total | acumulado
+----+-------+-----------
+  1 | 24.90 |     83.80
+  2 | 12.00 |     83.80
+  3 | 37.00 |     83.80
+  4 |  9.90 |     83.80
+(4 rows)</pre>
+
+<p>Quatro linhas, um único valor. Nada de errado: sem ordem declarada, não existe “antes” nem “depois”,
+então a única soma possível é a de todas as linhas. O banco não escolhe uma ordem por conta própria —
+ele não tem como saber se você quer acumular por data, por valor ou por id.</p>
+
+<p>Acrescentar o <code>order by</code> resolve isso, e a mudança é grande: a soma passa a considerar só as
+linhas que vêm antes da atual, mais a própria. É o acumulado. O detalhe que ninguém conta no começo é que
+o banco faz isso por meio de um <strong>frame</strong> — uma faixa de linhas que a função enxerga —, e o
+frame padrão tem uma regra própria para empates.</p>
+
+<dl class="anatomy">
+<dt>acumulado</dt>
+<dd>A soma de todas as linhas até a atual, na ordem declarada. Também chamado de soma corrente ou
+<em>running total</em>.</dd>
+<dt>frame</dt>
+<dd>A faixa de linhas que a função de janela enxerga para calcular o valor da linha atual. Vem depois do
+<code>order by</code>, dentro do <code>over</code>.</dd>
+<dt>frame padrão</dt>
+<dd>Sem nada escrito, com <code>order by</code> a faixa é
+<code>range between unbounded preceding and current row</code> — do começo até a linha atual, incluindo
+os empates dela.</dd>
+<dt>linhas pares</dt>
+<dd>Linhas com o mesmo valor na coluna da ordem. No frame padrão, todas entram juntas na conta, e por
+isso recebem o mesmo acumulado.</dd>
+<dt>partition by</dt>
+<dd>Divide a janela em grupos; dentro de cada grupo o acumulado recomeça do zero.</dd>
+<dt>total geral</dt>
+<dd><code>sum(total) over ()</code>, sem ordem: o total da janela inteira, repetido em cada linha.</dd>
+</dl>
+
+<h2>3. Missão 1: fazer o acumulado andar</h2>
+
+<p>Na caixa, a consulta mostra o total geral em todas as linhas. A missão é dar uma ordem à janela, para a
+soma crescer junto com as datas: <code>sum(total) over (order by feito_em)</code>. Depois de rodar, a
+última linha tem de continuar em <code>83.80</code> — o total não muda, só passa a aparecer no lugar
+certo do caminho.</p>
+
+<div class="trypg" data-goal="texto:36.90;;texto:73.90">
+  <p class="try-task">O acumulado está repetindo <code>83.80</code> em todas as linhas. Acrescente
+  <code>order by feito_em</code> dentro do <code>over</code> e clique em Rodar: os valores têm de virar
+  <code>24.90</code>, <code>36.90</code>, <code>73.90</code> e <code>83.80</code>.</p>
+<pre class="sql">select id, feito_em::date as dia, total,
+       sum(total) over () as acumulado
+  from pedidos
+ order by feito_em;</pre>
+<pre class="out">
+id | dia        | total | acumulado
+---+------------+-------+----------
+ 1 | 2026-11-20 | 24.90 |     83.80
+ 2 | 2026-11-22 | 12.00 |     83.80
+ 3 | 2026-11-23 | 37.00 |     83.80
+ 4 | 2026-11-25 |  9.90 |     83.80
+(4 rows)
+</pre>
+<pre class="solucao">select id, feito_em::date as dia, total,
+       sum(total) over (order by feito_em) as acumulado
+  from pedidos
+ order by feito_em;</pre>
+</div>
+
+<p>O painel mostra a soma crescendo linha por linha, e a última fecha exatamente no total geral — é uma
+conferência que vale fazer sempre: <strong>o acumulado da última linha tem de ser igual ao total sem
+ordem</strong>. Se não for, alguma coisa no filtro ou na partição não está como você pensa.</p>
+
+<p>Repare também que o <code>order by feito_em</code> aparece duas vezes: uma dentro do
+<code>over</code>, mandando acumular naquela ordem, e outra no fim, mandando exibir naquela ordem. As duas
+são necessárias por motivos diferentes. Se você apagar a de fora, os números continuam certos, mas a
+tabela pode sair em qualquer ordem — e um acumulado fora de ordem não faz sentido nenhum para quem
+lê.</p>
+
+<h2>4. O frame padrão, escrito por extenso</h2>
+
+<p>Agora o mecanismo. Toda função de janela com <code>order by</code> trabalha sobre um frame, e o
+PostgreSQL tem um frame padrão. Escrito por extenso, ele é:</p>
+
+<pre class="file" data-file="frame-padrao.sql">sum(total) over (
+  order by feito_em
+  range between unbounded preceding and current row
+)</pre>
+
+<p>Leia em voz alta: <code>range</code> quer dizer “faixa de valores”; <code>unbounded preceding</code> é
+“desde o começo, sem limite”; <code>current row</code> é “até a linha atual”. Ou seja, a soma vai do
+primeiro pedido até o valor da data da linha atual. Quando as datas são todas diferentes, isso dá
+exatamente o acumulado linha por linha — e é por isso que a missão 1 funcionou sem você escrever frame
+nenhum.</p>
+
+<p>O problema aparece quando duas linhas têm o <em>mesmo</em> valor na coluna da ordem. Em <code>range</code>,
+“até a linha atual” significa “até o valor da linha atual”, e todas as linhas que têm aquele valor entram
+juntas na conta. Elas são pares (a mesma palavra da aula de <code>rank</code>), e o frame padrão não
+escolhe entre elas: soma todas e devolve o mesmo resultado para todas. Com <code>rows</code> — a outra
+palavra —, a conta é por linha física, e o resultado seria diferente para cada uma.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os dois jeitos de recortar o acumulado</caption>
+<thead><tr><th>Frame</th><th>Conta o quê</th><th>Com empate na ordem</th></tr></thead>
+<tbody>
+<tr><td><code>range between unbounded preceding and current row</code> (padrão)</td><td>do começo até o valor da linha atual</td><td>todos os pares recebem o mesmo acumulado</td></tr>
+<tr><td><code>rows between unbounded preceding and current row</code></td><td>do começo até esta linha, física</td><td>cada linha recebe um valor, na ordem em que o banco as processar</td></tr>
+<tr><td><code>rows between 2 preceding and current row</code></td><td>só as duas anteriores e esta</td><td>vira média/ soma móvel, não acumulado</td></tr>
+<tr><td><code>rows between unbounded preceding and unbounded following</code></td><td>a partição inteira</td><td>é o mesmo que não ter <code>order by</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A última linha da tabela explica o começo da aula: sem <code>order by</code>, o frame é a partição
+inteira, e a soma repete o total. Com <code>order by</code>, o frame encolhe até a linha atual, e a soma
+vira acumulado. As outras duas linhas são variações que a aula de frames vai detalhar — aqui elas servem
+para você reconhecer o nome quando aparecer.</p>
+
+<h2>5. Missão 2: o acumulado que reinicia por cliente</h2>
+
+<p>O contador gostou e pediu a mesma coisa por cliente: “para cada cliente, o acumulado dos pedidos
+dele”. Agora não basta ordenar; é preciso separar. O <code>partition by cliente_id</code> divide a janela
+em um grupo por cliente, e o acumulado recomeça do zero em cada grupo — a mesma ideia que a aula de
+janelas usou para somar por cliente, só que agora com ordem dentro de cada grupo.</p>
+
+<div class="trypg" data-goal="texto:37.00;;texto:9.90">
+  <p class="try-task">O acumulado está correndo pelo banco inteiro. Acrescente
+  <code>partition by cliente_id</code> antes do <code>order by</code> e clique em Rodar: o primeiro pedido
+  de cada cliente tem de recomeçar em <code>37.00</code> e <code>9.90</code>.</p>
+<pre class="sql">select cliente_id, id,
+       sum(total) over (order by feito_em) as acumulado
+  from pedidos
+ order by cliente_id, id;</pre>
+<pre class="out">
+cliente_id | id | acumulado
+-----------+----+----------
+         1 |  1 |     24.90
+         1 |  2 |     36.90
+         2 |  3 |     73.90
+         3 |  4 |     83.80
+(4 rows)
+</pre>
+<pre class="solucao">select cliente_id, id,
+       sum(total) over (partition by cliente_id order by feito_em) as acumulado
+  from pedidos
+ order by cliente_id, id;</pre>
+</div>
+
+<p>O resultado tem quatro linhas e dois recomeços: o cliente 1 acumula <code>24.90</code> e depois
+<code>36.90</code>; o cliente 2 aparece uma vez só, com <code>37.00</code>; o cliente 3, com
+<code>9.90</code>. Antes da mudança, o cliente 2 mostrava <code>73.90</code> — a soma dos pedidos dele
+<em>mais</em> os dos clientes anteriores, o que não quer dizer nada para ninguém.</p>
+
+<p>A ordem dentro do <code>over</code> é sempre <code>partition by</code> primeiro,
+<code>order by</code> depois — e depois deles, se houver, o frame. Trocar a ordem das duas cláusulas é
+erro de sintaxe, não questão de estilo. E a ordem do <code>order by</code> de fora (aqui,
+<code>cliente_id, id</code>) não interfere nos valores: ela só arruma a leitura.</p>
+
+<p>Uma armadilha comum nessa hora: usar <code>partition by cliente_id order by cliente_id</code>. Parece
+redundante e é pior do que parece — vira o caso da próxima seção, em que todo mundo dentro da partição
+empata e o acumulado não anda.</p>
+
+<h2>6. Missão 3: o acumulado que travou</h2>
+
+<p>Este é o erro que mais engana, porque a consulta roda, não dá erro e o resultado parece quase certo. A
+Ana ordenou por <code>cliente_id</code>, pensando “quero os clientes em ordem”. O que ela pediu, sem
+saber, foi: “conta o valor de todas as linhas que têm o mesmo cliente”. Como cada cliente aparece uma ou
+duas vezes, o acumulado ficou parado — os dois pedidos do cliente 1 mostram <code>36.90</code>, que é o
+total do cliente, e não o caminho até ele.</p>
+
+<div class="trypg" data-goal="texto:24.90;;texto:36.90">
+  <p class="try-task">O acumulado está travado: os dois pedidos do cliente 1 mostram <code>36.90</code>.
+  Acrescente <code>feito_em</code> ao <code>order by</code> da janela (depois de <code>cliente_id</code>)
+  e clique em Rodar: o primeiro pedido tem de mostrar <code>24.90</code>.</p>
+<pre class="sql">select cliente_id, id,
+       sum(total) over (order by cliente_id) as acumulado
+  from pedidos
+ order by cliente_id, feito_em;</pre>
+<pre class="out">
+cliente_id | id | acumulado
+-----------+----+----------
+         1 |  1 |     36.90
+         1 |  2 |     36.90
+         2 |  3 |     73.90
+         3 |  4 |     83.80
+(4 rows)
+</pre>
+<pre class="solucao">select cliente_id, id,
+       sum(total) over (order by cliente_id, feito_em) as acumulado
+  from pedidos
+ order by cliente_id, feito_em;</pre>
+</div>
+
+<p>Depois do conserto, os valores voltam a andar: <code>24.90</code>, <code>36.90</code>,
+<code>73.90</code>, <code>83.80</code>. A causa do travamento é o frame padrão: com
+<code>order by cliente_id</code>, as duas linhas do cliente 1 são pares, e o <code>range</code> soma as
+duas juntas para as duas. Não é bug, é a regra do <code>range</code> aplicada a uma ordem grosseira.</p>
+
+<p>A lição prática: <strong>a coluna do <code>order by</code> precisa identificar a linha</strong> — ou,
+pelo menos, ser fina o bastante para que as linhas andem uma a uma. Data e hora funcionam; data sozinha
+já pode empatar (dois pedidos no mesmo dia); o mês, quase sempre empata. Quando você não tem uma coluna
+fina, dá para pedir o frame por linha explicitamente:</p>
+
+<pre class="file" data-file="por-linha.sql">sum(total) over (
+  order by date_trunc('month', feito_em)
+  rows between unbounded preceding and current row
+)</pre>
+
+<p>Com <code>rows</code>, o acumulado anda linha por linha mesmo com a ordem grosseira — mas aí a ordem
+entre as linhas empatadas é a que o banco escolher, e ela não é garantida. Ou seja: funciona como
+paliativo, não como contrato. Se o número vai para o contador, prefira a ordem fina e determinística da
+missão 3.</p>
+
+<h2>7. Contar, tirar média e dividir: tudo acumula</h2>
+
+<p>O <code>order by</code> dentro do <code>over</code> transforma qualquer agregação em acumulado, não só
+a soma. <code>count(*) over (order by feito_em)</code> devolve 1, 2, 3, 4 — é o número do pedido na
+sequência. <code>avg(total) over (order by feito_em)</code> devolve a média até ali, que é como se faz
+“a média está subindo ou descendo?”. E <code>sum(total) over ()</code> continua disponível para o total
+geral, o que permite as duas coisas na mesma linha:</p>
+
+<pre class="term">loja=# select id, total, sum(total) over (order by feito_em) as acumulado,
+loja-#        round(100 * total / sum(total) over (), 1) as participacao
+loja-#   from pedidos order by feito_em;
+ id | total | acumulado | participacao
+----+-------+-----------+--------------
+  1 | 24.90 |     24.90 |         29.7
+  2 | 12.00 |     36.90 |         14.3
+  3 | 37.00 |     73.90 |         44.2
+  4 |  9.90 |     83.80 |         11.8
+(4 rows)</pre>
+
+<p>Essa consulta é o retrato completo que o contador pediu: cada pedido, o caminho até ele e o quanto ele
+representa do mês. Repare que as duas janelas usam a mesma função <code>sum</code> — uma com ordem
+(acumulado) e outra sem (total geral) — e convivem sem problema, porque cada <code>over</code> é uma
+janela independente.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O acumulado em perguntas da padaria</caption>
+<thead><tr><th>Pergunta</th><th>Como se escreve</th></tr></thead>
+<tbody>
+<tr><td>quanto já vendemos até este pedido?</td><td><code>sum(total) over (order by feito_em)</code></td></tr>
+<tr><td>quantos pedidos até aqui?</td><td><code>count(*) over (order by feito_em)</code></td></tr>
+<tr><td>qual a média até aqui?</td><td><code>avg(total) over (order by feito_em)</code></td></tr>
+<tr><td>quanto este cliente já gastou?</td><td><code>sum(total) over (partition by cliente_id order by feito_em)</code></td></tr>
+<tr><td>quanto este pedido representa do mês?</td><td><code>round(100 * total / sum(total) over (), 1)</code></td></tr>
+<tr><td>acumular linha a linha, com ordem grosseira</td><td><code>… rows between unbounded preceding and current row</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um cuidado com <code>count</code>: ele conta linhas, e <code>count(coluna)</code> ignora
+<code>NULL</code>. Num acumulado, essa diferença aparece: <code>count(*) over (order by …)</code> conta
+todas as linhas até ali; <code>count(desconto) over (order by …)</code> conta só as que têm desconto
+preenchido. Use o primeiro para “quantos pedidos até agora” e o segundo para “quantos com desconto até
+agora” — e nunca os dois como sinônimos.</p>
+
+<h2>8. Três cuidados que evitam susto</h2>
+
+<p><strong>Precisão.</strong> <code>sum</code> de <code>numeric</code> é exato; de <code>float8</code>
+(ou <code>real</code>) acumula erro de arredondamento, e num acumulado o erro cresce linha a linha. A
+coluna <code>total</code> da padaria é <code>numeric(10,2)</code>, então a Ana está a salvo — mas se
+alguém somar uma coluna de <code>double precision</code>, o acumulado pode terminar em
+<code>83.79999999999998</code>. Em dinheiro, <code>numeric</code> sempre.</p>
+
+<p><strong>NULL.</strong> <code>sum</code> ignora <code>NULL</code> e devolve <code>NULL</code> só
+quando todas as linhas do frame são nulas. Num acumulado, isso quer dizer que uma linha nula não
+“quebra” a soma — ela só não entra. É diferente de <code>0</code>: se o relatório precisa mostrar zero,
+use <code>coalesce(sum(total) over (order by …), 0)</code>.</p>
+
+<p><strong>Ordem que muda.</strong> O acumulado depende do <code>order by</code>, e só dele. Se você
+trocar a ordem por <code>total desc</code>, o acumulado passa a ser “a soma dos maiores até aqui” — outro
+relatório, outro número. Vale escrever na consulta, ou num comentário, <em>por que</em> aquela ordem: daqui
+a três meses, ninguém lembra se era por data ou por valor.</p>
+
+<p>Há ainda o custo. O acumulado obriga o banco a ordenar as linhas, o que aparece no
+<code>explain</code> como <em>WindowAgg</em> em cima de um <em>Sort</em>. Em quatro linhas, irrelevante;
+em milhões, é a diferença entre um relatório instantâneo e um café. Se a tabela já tem índice na coluna da
+ordem, o banco pode aproveitar a ordem pronta e economizar a etapa — é o que a aula de índices explica
+com calma.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O acumulado que somava o mês inteiro na primeira linha</p>
+<p>A Ana ordenou por <code>date_trunc('month', feito_em)</code> querendo “acumular por mês”. Como todos os
+pedidos são de novembro, todas as linhas empataram — e o frame padrão devolveu o total do mês em cada uma:
+<code>83.80</code> quatro vezes. A correção é ordenar pelo momento do pedido
+(<code>feito_em</code>), não pela chave do mês. Quando você quiser <em>recomeçar</em> a cada mês, o
+caminho é <code>partition by date_trunc('month', feito_em)</code> com <code>order by feito_em</code> dentro
+— partição recorta, ordem faz acumular.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que dava 100% em qualquer filtro</p>
+<p>Num relatório de participação, a coluna de porcentagem fechava 100% em todos os filtros, e a Ana
+desconfiou. O cálculo era <code>100 * total / sum(total) over ()</code>, e o <code>where</code> filtrava
+<em>depois</em> da janela. Resultado: o denominador era sempre o mês inteiro, mesmo quando a tela mostrava
+só os pedidos de um cliente. O conserto é filtrar dentro da subconsulta, para a janela enxergar só o que
+deve. Janela não respeita filtro que roda depois dela.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A soma acumulada que começou a dar negativo</p>
+<p>Numa tabela de movimentos com entradas e saídas (venda e devolução), o acumulado do saldo ficou
+negativo na primeira semana — porque a soma estava considerando as devoluções antes das vendas, e o
+<code>order by</code> era só pela data, com várias linhas empatadas no mesmo dia. O conserto foi ordenar
+por data e hora e, para as linhas do mesmo minuto, pelo <code>id</code>. Um acumulado só é confiável
+quando a ordem é única.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que muda quando você acrescenta
+<code>order by</code> dentro do <code>over</code> de uma <code>sum</code>?</p>
+<label><input type="radio" name="q1"> nada: o resultado é sempre o total da janela inteira</label>
+<label><input type="radio" name="q1"> a soma passa a acumular até a linha atual, em vez de somar a janela
+inteira</label>
+<label><input type="radio" name="q1"> a consulta fica inválida, porque <code>sum</code> não aceita
+ordem</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Duas linhas têm a mesma data no <code>order by</code>
+do acumulado. O que o frame padrão faz?</p>
+<label><input type="radio" name="q2"> descarta uma das duas linhas</label>
+<label><input type="radio" name="q2"> dá um valor diferente para cada uma, sempre na ordem do
+<code>id</code></label>
+<label><input type="radio" name="q2"> soma as duas juntas e devolve o mesmo acumulado para as duas</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Para o acumulado recomeçar a cada cliente, o que se
+usa?</p>
+<label><input type="radio" name="q3"> <code>partition by cliente_id</code> antes do
+<code>order by</code></label>
+<label><input type="radio" name="q3"> <code>group by cliente_id</code> no fim da consulta</label>
+<label><input type="radio" name="q3"> <code>distinct cliente_id</code> dentro do <code>over</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o acumulado por cliente</p>
+<div class="ex-code">select cliente_id, id,
+       sum(total) over (<input data-answer="partition by cliente_id"> order by feito_em) as acumulado
+  from pedidos
+ order by cliente_id, feito_em;</div>
+<p class="ex-dica">Dica: falta a cláusula que divide a janela em um grupo por cliente, antes da ordem. São
+três palavras mais o nome da coluna.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>sum</code> com <code>over</code> e sem <code>order by</code> devolve o total da janela repetido em
+todas as linhas. Com <code>order by</code>, devolve o acumulado até a linha atual — e o que define “até a
+linha atual” é o frame. O frame padrão é
+<code>range between unbounded preceding and current row</code>: ele soma do começo até o valor da linha
+atual e, por isso, todas as linhas empatadas na ordem recebem o mesmo acumulado. Para andar linha por
+linha, a ordem precisa identificar a linha; quando não der, existe
+<code>rows between unbounded preceding and current row</code>, com a ressalva de que a ordem entre pares
+não é garantida.</p>
+
+<p>Com <code>partition by</code>, o acumulado recomeça em cada grupo. Misturar as duas janelas — uma com
+ordem, outra sem — dá o acumulado e o total geral na mesma linha, que é o relatório que o contador da
+padaria pediu. E os cuidados finais são os de sempre: <code>numeric</code> em vez de
+<code>float</code> para dinheiro, <code>coalesce</code> quando o zero precisa aparecer, e uma ordem
+única quando o número vai ser publicado. Depois desta aula, o bloco de janelas segue com
+<code>lag</code> e <code>lead</code> — comparar uma linha com a anterior, que é o outro jeito de ver o
+tempo passando.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

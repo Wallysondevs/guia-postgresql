@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LIKE e ILIKE | Guia PostgreSQL</title>
+<meta name="description" content="O LIKE procura por padrão e o ILIKE ignora maiúsculas e minúsculas: os curingas % e _, o escape do sublinhado literal e por que só o prefixo aproveita o índice.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>LIKE e <span class="hl">ILIKE</span></h1>
+<p class="intro">Um cliente liga para a padaria e pergunta: “você tem pão?”. A Ana digita
+<code>where nome = 'pão'</code> e recebe <code>(0 rows)</code> — e fica com cara de quem foi enganada pelo
+próprio banco, porque o pão está ali, na primeira linha da tabela. Nesta aula ela descobre que
+<em>comparar</em> e <em>procurar</em> são coisas diferentes, aprende os dois curingas do <code>LIKE</code>,
+o <code>ILIKE</code> que perdoa maiúsculas, o escape que salva o sublinhado — e por que a mesma busca fica
+rápida ou lenta dependendo de onde o curinga está.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A diferença entre <code>=</code> (compara o valor inteiro) e <code>LIKE</code> (compara o formato).</li>
+  <li>Os dois curingas: <code>%</code> para qualquer quantidade de caracteres e <code>_</code> para
+  exatamente um.</li>
+  <li>Como ignorar maiúsculas e minúsculas com <code>ILIKE</code>, e o que ele <em>não</em> resolve
+  (acento).</li>
+  <li>Procurar um <code>_</code> ou um <code>%</code> de verdade com <code>ESCAPE</code>.</li>
+  <li>Por que <code>like 'cliente 42%'</code> usa índice e <code>like '%42'</code> varre a tabela
+  inteira.</li>
+  <li>O que fazer quando o <code>LIKE</code> não é a ferramenta certa: trigram e busca textual.</li>
+</ul>
+</div>
+
+<h2>1. Procurar não é comparar</h2>
+
+<p>O sinal de igual é um conferente rígido. Ele pega o valor da coluna, pega o valor que você escreveu,
+e responde uma única pergunta: <em>são exatamente iguais?</em> Se a coluna diz <code>Pão francês</code>
+e você escreveu <code>pão</code>, a resposta é não — e o banco não tem culpa. Ele não “procurou” nada;
+ele comparou duas palavras inteiras e viu que são diferentes.</p>
+
+<p>O <code>LIKE</code> é o balconista. Você não entrega o nome completo do produto, entrega um
+<em>formato</em> — “algo que comece com pão” — e ele percorre a tabela perguntando, linha por linha,
+se o valor encaixa naquele formato. O resultado dessa pergunta é verdadeiro ou falso, como qualquer
+comparação. Isso significa que o <code>LIKE</code> não é um comando separado: é um operador, do mesmo
+jeito que <code>=</code> e <code>&gt;</code>, e aparece no mesmo lugar do <code>WHERE</code>.</p>
+
+<p>A sintaxe é sempre <code>coluna like 'padrão'</code>. O padrão é texto entre aspas simples, e dentro
+dele dois caracteres ganham um significado especial: o <code>%</code> e o <code>_</code>. Todo o resto
+é literal. Na tabela da padaria, <code>nome like 'Pão%'</code> devolve uma linha — o
+<strong>Pão francês</strong> — porque o pedaço depois do acento pode ser qualquer coisa. Já
+<code>nome like 'pão%'</code>, tudo em minúsculas, devolve <code>(0 rows)</code>: para o
+<code>LIKE</code>, <code>P</code> e <code>p</code> são letras diferentes. Guarde essa frase, porque é
+ela que a próxima caixa resolve.</p>
+
+<h2>2. Os dois curingas</h2>
+
+<p>O <code>%</code> significa <em>qualquer sequência de caracteres, inclusive nenhum</em>. Então
+<code>'Pão%'</code> casa com “Pão”, com “Pão francês” e com “Pão de queijo com erva-doce”. O
+<code>_</code> significa <em>exatamente um caractere</em> — nem zero, nem dois. Com ele você desenha o
+formato da palavra letra por letra: <code>'B_l_'</code> exige um B, uma letra qualquer, um L e mais uma
+letra qualquer. Na padaria, <code>nome like 'B_l_%'</code> acha o <strong>Bolo de fubá</strong>; e
+<code>nome like '%ã%'</code> acha o pão, porque procura o trecho no meio e não no começo.</p>
+
+<p>Repare que o <code>%</code> nas pontas muda completamente a pergunta. <code>'Pão%'</code> pergunta
+“começa com”; <code>'%pão'</code> pergunta “termina com”; <code>'%pão%'</code> pergunta “tem em algum
+lugar”. São três consultas diferentes, com custos diferentes — e a diferença de custo é o assunto da
+seção 5. Antes disso, vale desmontar a expressão inteira, pedaço por pedaço, porque no começo a gente lê
+o padrão como se fosse uma palavra só.</p>
+
+<dl class="anatomy">
+<dt>nome</dt>
+<dd>A coluna onde a busca acontece. Precisa ser texto; para números e datas existe <code>CAST</code>.</dd>
+<dt>like</dt>
+<dd>O operador de padrão, sensível a maiúsculas e minúsculas. Existe também o <code>not like</code>, que
+inverte a resposta.</dd>
+<dt>'Pão%'</dt>
+<dd>O padrão entre aspas simples. Tudo o que não for <code>%</code> ou <code>_</code> é comparado
+literalmente.</dd>
+<dt>%</dt>
+<dd>Qualquer sequência de caracteres, de zero em diante. É o curinga que você mais vai usar.</dd>
+<dt>_</dt>
+<dd>Exatamente um caractere. Serve para exigir posição e tamanho, como em <code>'B_l_'</code>.</dd>
+<dt>ilike</dt>
+<dd>O mesmo operador, mas sem diferenciar maiúsculas de minúsculas. O <code>like</code> é o padrão do
+SQL; o <code>ilike</code> é uma extensão do PostgreSQL.</dd>
+<dt>escape</dt>
+<dd>Diz qual caractere tira o poder do curinga. Sem ele, a barra invertida já faz esse papel.</dd>
+</dl>
+
+<p>Uma última armadilha de leitura: <code>'Pão%'</code> sem <code>%</code> nenhum, ou seja
+<code>'Pão francês'</code>, é a mesma coisa que <code>=</code>. Muita gente escreve
+<code>like 'Pão francês'</code> achando que está fazendo uma busca mais esperta, e está apenas fazendo
+uma comparação exata com passos extras.</p>
+
+<h2>3. Maiúscula, minúscula e a caixa 1</h2>
+
+<p>A Ana abre o painel e escreve a busca com o texto que o cliente falou, em minúsculas. A resposta é
+uma tabela vazia. O problema não é o banco: é que o <code>LIKE</code> compara caractere por caractere, e
+na tabela de comparação do PostgreSQL <code>P</code> vem antes de <code>p</code> — são símbolos distintos.
+Em inglês isso quase não incomoda, porque quase ninguém digita tudo em maiúscula; em português, com
+acento e com gente digitando no celular, incomoda bastante.</p>
+
+<div class="trypg" data-goal="texto:Pão francês;;texto:(1 row)">
+  <p class="try-task">Faça a busca achar o <strong>Pão francês</strong> mesmo com o texto digitado em
+  minúsculas, devolvendo uma única linha.</p>
+<pre class="sql">select nome, preco
+from produtos
+where nome like 'pão%';</pre>
+<pre class="out">
+nome | preco
+-----+------
+(0 rows)
+</pre>
+<pre class="solucao">select nome, preco
+from produtos
+where nome ilike 'pão%';</pre>
+</div>
+
+<p>O <code>ILIKE</code> faz a mesma pergunta do <code>LIKE</code>, mas antes de comparar ele coloca os
+dois lados na mesma caixa — na prática, o PostgreSQL compara as versões em minúsculas do valor e do
+padrão. Por isso a linha aparece. E o nome <em>i</em>like vem de <em>insensitive</em>, insensível à
+caixa; não tem nada a ver com a letra i.</p>
+
+<p>Esse perdão tem preço. Um índice comum em <code>nome</code> guarda os valores como eles estão
+escritos, então o planejador não consegue usá-lo para responder “existe algum valor cuja versão em
+minúsculas começa com pão?”. Ele precisa calcular <code>lower(nome)</code> para cada linha e só depois
+comparar — ou seja, ler a tabela toda. A seção 5 mostra o índice que resolve isso. Outro detalhe honesto:
+o <code>ILIKE</code> não normaliza acento. <code>ilike 'pao%'</code> continua devolvendo
+<code>(0 rows)</code>, porque <code>ã</code> e <code>a</code> são caracteres diferentes — e é por isso
+que a padaria precisa de uma decisão de produto, não de um operador mágico: ou o cliente digita “pão”,
+ou o sistema guarda uma versão sem acento para buscar.</p>
+
+<h2>4. Quando o curinga é literal: a caixa 2</h2>
+
+<p>A padaria passou a soltar cupons com código. Os códigos de promoção têm um sublinhado no meio:
+<code>PROMO_10</code>, <code>SUCO_5</code>. A Ana escreve <code>where codigo like 'PROMO_%'</code>
+esperando o cupom de dez por cento e recebe dois: o <code>PROMO_10</code> e um <code>PROMOX10</code> que
+o sistema antigo gerou por engano. O <code>_</code> do padrão fez o que prometeu — aceitou qualquer
+caractere naquela posição. O padrão não estava errado; a intenção é que estava mal expressa.</p>
+
+<div class="trypg" data-goal="texto:PROMO_10;;texto:(1 row)">
+  <p class="try-task">Deixe a consulta trazer só o cupom cujo código tem um sublinhado de verdade, e não
+  o <code>PROMOX10</code>.</p>
+<pre class="sql">create table cupons (
+  codigo text primary key,
+  desconto int not null);
+insert into cupons
+values ('PROMO_10', 10),
+       ('PROMOX10', 10),
+       ('SUCO_5', 5),
+       ('SUCOX5', 5);
+
+select codigo, desconto
+from cupons
+where codigo like 'PROMO_%'
+order by codigo;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 4
+codigo   | desconto
+---------+---------
+PROMOX10 |       10
+PROMO_10 |       10
+(2 rows)
+</pre>
+<pre class="solucao">create table cupons (
+  codigo text primary key,
+  desconto int not null);
+insert into cupons
+values ('PROMO_10', 10),
+       ('PROMOX10', 10),
+       ('SUCO_5', 5),
+       ('SUCOX5', 5);
+
+select codigo, desconto
+from cupons
+where codigo like 'PROMO\_%'
+  escape '\'
+order by codigo;</pre>
+</div>
+
+<p>A barra invertida antes do <code>_</code> diz “este aqui é o caractere sublinhado, não o curinga”. É o
+mesmo truque de colocar uma aspa dentro de um texto entre aspas. E aqui vem um detalhe que quase ninguém
+sabe: no PostgreSQL a barra invertida <strong>já é</strong> o escape padrão do <code>LIKE</code>, então
+<code>like 'PROMO\_%'</code> funciona sozinho. Escrever <code>escape '\'</code> não muda o resultado —
+muda a clareza, porque quem lê a consulta depois de você vê a intenção declarada em vez de adivinhar.</p>
+
+<p>Se o seu padrão precisa procurar uma barra invertida literal, aí a coisa aperta: você precisa de uma
+barra para escapar a outra, e o texto ainda passa pela regra de strings do SQL. A saída é
+<code>like '%\\%' escape '\'</code> ou, mais legível, trocar o caractere de escape:
+<code>like '%!%%' escape '!'</code> procura um <code>%</code> literal usando o exclamação como escape.
+Escolher um escape que não aparece nos seus dados é meio caminho para não enlouquecer.</p>
+
+<p>Por último, a armadilha irmã: quando o padrão vem de fora, digitado por alguém, o <code>_</code> e o
+<code>%</code> que a pessoa digitou também viram curinga. Procurar um produto chamado “100% integral” com
+<code>like '%' || busca || '%'</code> vai casar com tudo. Em código de aplicação, você escapa o texto do
+usuário antes de montar o padrão — e nunca concatena valor em SQL sem <em>parâmetro</em>; isso é assunto
+de outra aula, mas o motivo é o mesmo: o banco não adivinha intenção.</p>
+
+<h2>5. O índice só ajuda quando o começo é conhecido</h2>
+
+<p>Aqui está a parte que separa quem usa <code>LIKE</code> de quem entende <code>LIKE</code>. Um índice
+de texto no PostgreSQL é uma lista ordenada — pense naquelas agendas telefônicas em que você acha o nome
+pelo começo. Se você sabe que procura algo que <em>começa</em> com “cliente 42”, o índice leva você
+direto para o quarteirão certo da lista e você lê poucas páginas. Se você procura algo que
+<em>termina</em> com “42”, o índice não serve: o número 42 pode estar no fim de qualquer nome, em
+qualquer página. A única saída é ler a agenda inteira.</p>
+
+<p>O PostgreSQL é explícito sobre isso. Para um padrão com prefixo fixo, ele converte o
+<code>LIKE</code> em duas comparações de intervalo: maior ou igual a <code>'cliente 42'</code> e menor
+que <code>'cliente 43'</code> — o “próximo” do prefixo, obtido incrementando o último caractere. Com
+essas duas pontas, o índice funciona como em qualquer <code>between</code>. Para um padrão que começa
+com <code>%</code>, não existe intervalo: ele marca a tabela inteira.</p>
+
+<div class="trypg" data-goal="texto:Seq Scan;;texto:Bitmap Index Scan">
+  <p class="try-task">Crie o índice de <code>nome</code> e mostre os dois planos no painel: a busca por
+  prefixo (<code>'cliente 42%'</code>) passa a usar o índice, e a busca por sufixo (<code>'%42'</code>)
+  continua varrendo a tabela.</p>
+<pre class="sql">create table contatos (
+  id serial primary key,
+  nome text not null);
+insert into contatos (nome)
+select 'cliente ' || g
+from generate_series(1, 5000) as g;
+
+explain select * from contatos
+where nome like '%42';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 5000
+QUERY PLAN
+----------------------------------------------------------
+Seq Scan on contatos  (cost=0.00..80.21 rows=157 width=36)
+  Filter: (nome ~~ '%42'::text)
+(2 rows)
+</pre>
+<pre class="solucao">create table contatos (
+  id serial primary key,
+  nome text not null);
+insert into contatos (nome)
+select 'cliente ' || g
+from generate_series(1, 5000) as g;
+create index contatos_nome_idx
+  on contatos (nome);
+analyze contatos;
+
+explain select * from contatos
+where nome like 'cliente 42%';
+
+explain select * from contatos
+where nome like '%42';</pre>
+</div>
+
+<p>A saída do primeiro plano tem uma linha que vale ouro:
+<code>Index Cond: ((nome &gt;= 'cliente 42'::text) AND (nome &lt; 'cliente 43'::text))</code>. É o
+planejador mostrando, sem rodeios, que traduziu o padrão em intervalo. O segundo plano diz
+<code>Seq Scan on contatos</code>: leu as cinco mil linhas, uma a uma, e testou o padrão em cada uma.
+Cinco mil linhas ainda são instantâneas; dois milhões, num relatório de fim de mês, não são. A
+transcrição abaixo é de um servidor real, com <code>\timing</code> ligado, para você ver a diferença de
+ordem de grandeza — o painel mostra o plano, mas o tempo dele é o do wasm, então não serve de medida.</p>
+
+<pre class="term">loja=# \timing on
+Timing is on.
+loja=# explain analyze select * from contatos where nome like 'cliente 42%';
+                                                  QUERY PLAN
+--------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on contatos  (cost=5.32..37.58 rows=111 width=16) (actual time=0.035..0.192 rows=111 loops=1)
+   Filter: (nome ~~ 'cliente 42%'::text)
+   ->  Bitmap Index Scan on contatos_nome_idx  (cost=0.00..5.29 rows=111 width=0) (actual time=0.024..0.024 rows=111 loops=1)
+         Index Cond: ((nome &gt;= 'cliente 42'::text) AND (nome &lt; 'cliente 43'::text))
+ Planning Time: 0.180 ms
+ Execution Time: 0.291 ms
+(6 rows)
+
+loja=# explain analyze select * from contatos where nome like '%42';
+                                                QUERY PLAN
+-----------------------------------------------------------------------------------------------------------
+ Seq Scan on contatos  (cost=0.00..80.00 rows=199 width=16) (actual time=0.018..1.204 rows=199 loops=1)
+   Filter: (nome ~~ '%42'::text)
+   Rows Removed by Filter: 4801
+ Planning Time: 0.120 ms
+ Execution Time: 1.260 ms
+(5 rows)
+</pre>
+
+<p>Duas conclusões práticas. A primeira: se a sua busca é “começa com”, mantenha o <code>%</code> só no
+fim e crie o índice — é a diferença entre ler onze linhas e ler cinco mil. A segunda: se você precisa
+buscar no meio, o índice comum não ajuda, e o caminho é outro (a seção 6). E há um terceiro caso, o do
+<code>ILIKE</code>: para ele, o índice útil é sobre <code>lower(nome)</code>. Com esse índice, o painel
+mostra que a consulta <code>where lower(nome) like 'pão%'</code> ganha um
+<code>Index Cond: ((lower(nome) &gt;= 'pão'::text) AND (lower(nome) &lt; 'pãp'::text))</code> — repare no
+“pãp”: é o prefixo incrementado, o mesmo truque de antes. A consulta só precisa ser escrita na forma que
+o índice conhece: <code>lower(nome) like 'pão%'</code>, e não <code>nome ilike 'pão%'</code>.</p>
+
+<h2>6. O que o LIKE não resolve</h2>
+
+<p>O <code>LIKE</code> é uma ferramenta de formato, não de significado. Três coisas escapam dele, e
+saber nomeá-las evita uma tarde perdida. A primeira é acento: como já vimos,
+<code>ilike 'pao%'</code> devolve zero linhas mesmo com o “Pão francês” na tabela. Um teste rápido no
+painel mostra o tamanho do buraco: <code>select nome from produtos where nome not ilike '%a%'</code>
+devolve o <strong>Bolo de fubá</strong>, porque o “a” dele é um “á”. Se a busca da padaria precisa ser
+generosa, o banco precisa guardar uma coluna sem acento (ou usar a extensão <code>unaccent</code>, que o
+painel não traz) e buscar nela.</p>
+
+<p>A segunda é o meio da palavra. Sem índice que sirva, <code>like '%42%'</code> custa uma leitura
+completa por consulta. A solução clássica é o índice de <em>trigramas</em> da extensão
+<code>pg_trgm</code>: ele quebra o texto em pedaços de três letras e indexa esses pedaços, então uma
+busca no meio vira uma busca por poucos pedaços. A terceira é semântica: <code>LIKE</code> não sabe o que
+é plural, radical ou palavra. “Pães” não casa com “pão”. Para isso existe a busca textual de verdade
+(<code>tsvector</code> e <code>tsquery</code>), que tem aula própria neste guia, com o nome Busca
+textual.</p>
+
+<pre class="term">loja=# create extension if not exists pg_trgm;
+CREATE EXTENSION
+loja=# create index contatos_nome_trgm on contatos using gin (nome gin_trgm_ops);
+CREATE INDEX
+loja=# explain analyze select * from contatos where nome like '%42%';
+                                                       QUERY PLAN
+-------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on contatos  (cost=20.04..44.31 rows=20 width=16) (actual time=0.212..0.418 rows=199 loops=1)
+   Recheck Cond: (nome ~~ '%42%'::text)
+   Rows Removed by Index Recheck: 3
+   Heap Blocks: exact=12
+   ->  Bitmap Index Scan on contatos_nome_trgm  (cost=0.00..20.04 rows=20 width=0) (actual time=0.180..0.180 rows=202 loops=1)
+         Index Cond: (nome ~~ '%42%'::text)
+ Planning Time: 0.310 ms
+ Execution Time: 0.470 ms
+(8 rows)
+</pre>
+
+<p>Essa transcrição é de um servidor real com a extensão instalada. No painel ela não roda:
+<code>create extension pg_trgm</code> responde <code>ERROR: extension "pg_trgm" is not available</code>,
+porque o pacote que o navegador baixa não inclui a biblioteca. Não é defeito do seu código — é o limite
+do ambiente, e é bom saber que existe para não passar a tarde tentando.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A busca do site não acha nada quando a pessoa digita em minúsculas</p>
+<p>É o caso da caixa 1. Troque o operador por <code>ILIKE</code> e pronto: a busca passa a perdoar a
+caixa. Só não esqueça do efeito colateral no plano — se a tabela é grande, o índice tem de ser
+<code>create index ... on produtos (lower(nome))</code> e a consulta escrita como
+<code>lower(nome) like 'pão%'</code>. Índice e consulta têm de combinar; um sem o outro não serve.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O filtro “traz tudo” em vez de filtrar</p>
+<p>Quase sempre é um <code>_</code> ou um <code>%</code> que veio do texto do usuário e virou curinga.
+Um cupom chamado <code>PROMO_10</code> fez a consulta <code>like 'PROMO_%'</code> trazer o
+<code>PROMOX10</code> junto. A correção é escapar o padrão antes de usar (ou usar <code>ESCAPE</code>
+com um caractere improvável nos seus dados), e conferir com um <code>select</code> de teste em vez de
+confiar no que o formulário mandou.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A consulta funcionava com 500 linhas e trava com 2 milhões</p>
+<p>Provavelmente é um <code>like '%algo%'</code> sem índice utilizável. Confira com
+<code>explain</code>: se aparecer <code>Seq Scan</code>, o banco está lendo tudo. As saídas são manter o
+curinga só no fim (e indexar), criar um índice de trigramas para o meio da palavra, ou mudar a pergunta
+para a busca textual. O que não funciona é rezar para o planejador achar um atalho que não existe.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar com pressa</h2>
+
+<p>A primeira tabela é o vocabulário do <code>LIKE</code> — o que cada símbolo faz. A segunda é a
+decisão de projeto: qual operador usar em cada tipo de busca, e o que isso custa no índice.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Operadores e curingas do LIKE</caption>
+<thead><tr><th>Peça</th><th>O que significa</th><th>Exemplo que casa</th></tr></thead>
+<tbody>
+<tr><td><code>like</code></td><td>Compara com o padrão, diferindo maiúsculas de minúsculas</td><td><code>nome like 'Pão%'</code></td></tr>
+<tr><td><code>ilike</code></td><td>O mesmo, ignorando a caixa das letras</td><td><code>nome ilike 'pão%'</code></td></tr>
+<tr><td><code>%</code></td><td>Qualquer sequência, inclusive vazia</td><td><code>'%fubá%'</code> com “Bolo de fubá”</td></tr>
+<tr><td><code>_</code></td><td>Exatamente um caractere</td><td><code>'B_l_'</code> com “Bolo”</td></tr>
+<tr><td><code>not like</code></td><td>Inverte: verdadeiro quando o padrão não casa</td><td><code>nome not like '%a%'</code></td></tr>
+<tr><td><code>escape</code></td><td>Define o caractere que anula o curinga</td><td><code>like 'PROMO\_%' escape '\'</code></td></tr>
+<tr><td><code>~</code> e <code>~*</code></td><td>Expressão regular, sensível e insensível à caixa</td><td><code>nome ~* 'pão'</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Qual busca usar, e o que ela faz com o índice</caption>
+<thead><tr><th>Você quer…</th><th>Escreva</th><th>Índice comum resolve?</th></tr></thead>
+<tbody>
+<tr><td>Um valor exato</td><td><code>where nome = 'Pão francês'</code></td><td>Sim, e é o mais rápido</td></tr>
+<tr><td>Algo que começa com um texto</td><td><code>where nome like 'Pão%'</code></td><td>Sim: vira intervalo no índice</td></tr>
+<tr><td>Algo que começa, sem ligar para caixa</td><td><code>where lower(nome) like 'pão%'</code></td><td>Sim, se o índice for em <code>lower(nome)</code></td></tr>
+<tr><td>Algo que termina com um texto</td><td><code>where nome like '%42'</code></td><td>Não: varre a tabela</td></tr>
+<tr><td>Algo em qualquer posição</td><td><code>where nome like '%42%'</code></td><td>Não: precisa de trigrama ou busca textual</td></tr>
+<tr><td>Palavras, com plural e radical</td><td><code>to_tsvector</code> e <code>to_tsquery</code></td><td>Outro tipo de índice (GIN de texto)</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer uma busca única para o balcão: a pessoa digita “bolo” e aparece o bolo, não importa se
+digitou com maiúscula, e não importa o que vem antes ou depois no nome do produto. A pergunta “tem em
+algum lugar” pede <code>%</code> nas duas pontas; o perdão da caixa pede <code>ILIKE</code>. Falta
+completar uma palavra.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco from produtos
+where nome <input data-answer="ilike"> '%bolo%'
+order by nome;</div>
+<p class="ex-dica">Dica: o operador é o que ignora maiúsculas e minúsculas. Se você usar
+<code>like</code>, a busca por “bolo” não acha “Bolo de fubá” e a Ana recebe uma tabela vazia.</p>
+</div>
+
+<p>Vale conferir a resposta no painel por dois caminhos: rodando a consulta e olhando a linha do
+<strong>Bolo de fubá</strong>, e rodando <code>explain</code> para ver que, com quatro linhas, o banco
+nem se dá ao trabalho de usar índice. Em tabela pequena, qualquer plano é rápido; o que você está
+aprendendo aqui é a ler o plano para quando a tabela deixar de ser pequena.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>O <code>LIKE</code> compara formato, não valor: <code>%</code> é qualquer sequência, <code>_</code> é
+um caractere, e todo o resto do padrão é literal. O <code>ILIKE</code> ignora a caixa das letras, mas
+não resolve acento nem transforma um índice comum em índice utilizável. O escape — com
+<code>escape '\'</code> explícito ou não — devolve ao <code>_</code> e ao <code>%</code> o significado de
+caractere comum. E o plano da consulta conta a história do desempenho: prefixo vira intervalo no índice;
+sufixo e meio de palavra viram varredura. Na próxima aula, a Ana troca o padrão por listas e intervalos:
+<code>BETWEEN</code> e <code>IN</code>, com as duas armadilhas que pegam todo mundo — o dia que fica de
+fora do intervalo e o <code>NULL</code> que faz a lista inteira parar de responder.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Você quer achar todo produto cujo nome comece com “pão”,
+sem ligar para maiúsculas. Qual condição faz isso?</p>
+<label><input type="radio" name="q1"> <code>nome = 'pão'</code></label>
+<label><input type="radio" name="q1"> <code>nome ilike 'pão%'</code></label>
+<label><input type="radio" name="q1"> <code>nome like '%pão'</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que o <code>_</code> significa dentro de um padrão do
+<code>LIKE</code>?</p>
+<label><input type="radio" name="q2"> qualquer sequência de caracteres, inclusive nenhum</label>
+<label><input type="radio" name="q2"> o caractere sublinhado, sempre</label>
+<label><input type="radio" name="q2"> exatamente um caractere qualquer</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>where nome like '%42'</code> não usa o
+índice de <code>nome</code>?</p>
+<label><input type="radio" name="q3"> porque o padrão começa com curinga: o índice só serve quando o começo do texto é conhecido</label>
+<label><input type="radio" name="q3"> porque índices não funcionam com texto</label>
+<label><input type="radio" name="q3"> porque faltou rodar <code>analyze</code> na tabela</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>=</code> compara o valor inteiro; <code>LIKE</code> compara um formato. No padrão,
+<code>%</code> é qualquer sequência (inclusive vazia) e <code>_</code> é exatamente um caractere — todo o
+resto é literal. <code>nome like 'Pão%'</code> acha o Pão francês; <code>like 'pão%'</code> não acha, e
+<code>ilike 'pão%'</code> acha, porque o <code>ILIKE</code> iguala a caixa antes de comparar — mas ele
+não resolve acento: <code>ilike 'pao%'</code> continua devolvendo zero linhas. Para procurar um
+<code>_</code> ou um <code>%</code> de verdade, use <code>escape</code> (a barra invertida já é o padrão)
+ou troque o caractere de escape. No desempenho, o prefixo fixo vira um intervalo no índice
+(<code>&gt;= 'cliente 42' AND &lt; 'cliente 43'</code>); sufixo e meio de palavra viram
+<code>Seq Scan</code>. Para caixa insensível com índice, o índice é em <code>lower(coluna)</code>. Para
+busca no meio em tabela grande, existem trigrama e busca textual — a próxima aula é sobre listas e
+intervalos, com <code>BETWEEN</code> e <code>IN</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

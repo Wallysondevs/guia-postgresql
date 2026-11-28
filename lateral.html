@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LATERAL | Guia PostgreSQL</title>
+<meta name="description" content="LATERAL no PostgreSQL: o join que enxerga a linha da esquerda, top-N por grupo, a diferença para a subconsulta no from e o custo de rodar uma vez por linha.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">LATERAL</span></h1>
+<p class="intro">A Ana quer os dois pedidos mais recentes de cada cliente, o produto mais caro de cada categoria e
+o total de cada cliente — inclusive dos que ainda não compraram. As três perguntas têm a mesma forma: “para cada
+linha da esquerda, faça uma conta que depende dela”. A subconsulta no <code>from</code> não consegue ver a linha
+da esquerda; o <strong>LATERAL</strong> consegue. É o assunto desta aula.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>lateral</code> muda num <code>join</code> comum.</li>
+  <li>Por que <code>on true</code> aparece tanto junto dele.</li>
+  <li>O erro que acontece quando o <code>lateral</code> falta, e como ler a mensagem.</li>
+  <li>Montar top-N por grupo com <code>order by … limit</code> dentro do lateral.</li>
+  <li>Usar <code>left join lateral</code> com <code>coalesce</code> para quem não tem linha.</li>
+  <li>Quando o lateral custa caro e o que fazer para não pagar.</li>
+</ul>
+</div>
+
+<h2>1. A cena: uma conta por linha da esquerda</h2>
+
+<p>A pergunta “quais são os dois pedidos mais recentes de cada cliente?” parece simples, mas junta duas coisas
+que o SQL normal separa: uma lista de clientes e uma conta que depende de cada cliente. A tabela de pedidos tem
+todos os pedidos; para cada cliente, é preciso olhar só os dele, ordenar e cortar.</p>
+
+<p>O caminho que a Ana já conhece é a subconsulta no <code>from</code>, que vira uma tabela derivada. Só que ela
+tem uma limitação de nascença: a subconsulta é calculada sozinha, antes de saber qual linha da esquerda está
+sendo processada. Ela não pode citar <code>c.id</code>, porque não existe “o cliente da vez” do lado de
+dentro.</p>
+
+<p>O <code>lateral</code> levanta essa proibição. Ele diz ao banco: “esta subconsulta pode olhar para as tabelas
+que estão à esquerda do join, e deve ser executada para cada linha delas”. É o mesmo espírito da subconsulta
+escalar — uma execução por linha —, com uma diferença: o resultado pode ter várias linhas e várias colunas, e
+entra no <code>from</code> como tabela.</p>
+
+<p>A analogia: a lista de clientes é a fila do balcão. Sem lateral, o padeiro prepara um único pacote igual para
+todos. Com lateral, ele olha a ficha de cada cliente da fila e prepara um pacote diferente — e é isso que
+permite “os dois pedidos mais recentes <em>deste</em> cliente”.</p>
+
+<h2>2. O que o <code>lateral</code> faz</h2>
+
+<p>Na prática, o <code>lateral</code> é uma palavra colocada entre <code>join</code> e o parênteses da
+subconsulta. A subconsulta passa a poder citar as tabelas que vêm antes dela no <code>from</code>. O
+<code>on</code> do join normalmente é <code>on true</code>, porque a condição de ligação já está dentro da
+subconsulta.</p>
+
+<dl class="anatomy">
+<dt><code>join lateral ( … ) t</code></dt>
+<dd>A forma básica. O <code>lateral</code> autoriza a subconsulta a citar as tabelas à esquerda; o
+<code>t</code> é o alias que dá nome ao resultado.</dd>
+<dt>a subconsulta</dt>
+<dd>Uma consulta completa, com <code>where</code>, <code>order by</code> e <code>limit</code>. É ela que
+carrega a condição de ligação (<code>where p.cliente_id = c.id</code>).</dd>
+<dt><code>on true</code></dt>
+<dd>A condição do join. Como a ligação já foi feita dentro da subconsulta, o <code>on</code> não tem o que
+filtrar; <code>true</code> aceita todas as linhas que a subconsulta devolveu.</dd>
+<dt><code>cross join lateral</code></dt>
+<dd>A versão sem <code>on</code>, usada quando você quer todas as linhas que a subconsulta produzir — por
+exemplo, uma função que gera três valores por linha.</dd>
+<dt><code>left join lateral</code></dt>
+<dd>Mantém a linha da esquerda mesmo quando a subconsulta não devolve nada. É o que permite mostrar cliente sem
+pedido, com <code>NULL</code> ou <code>coalesce</code>.</dd>
+<dt>execução</dt>
+<dd>Conceitualmente, uma vez por linha da esquerda. É o que dá poder e o que cobra o preço: com mil clientes,
+mil execuções.</dd>
+</dl>
+
+<p>O <code>on true</code> assusta na primeira vez porque parece gambiarra. Não é: o join precisa de uma
+condição, e a condição já foi aplicada lá dentro. Se você escrever <code>on t.cliente_id = c.id</code> sem ter
+essa coluna na subconsulta, o erro é de coluna inexistente — sinal de que a ligação está no lugar errado.</p>
+
+<h2>3. O erro de quem esquece o <code>lateral</code></h2>
+
+<p>O sintoma é uma mensagem comprida, com <code>DETAIL</code> e <code>HINT</code>, que assusta mais do que
+deveria. Ela aparece quando a subconsulta cita uma tabela da esquerda sem a autorização:</p>
+
+<pre class="term">loja=# select c.nome, t.total
+loja-# from clientes c
+loja-# join (select total from pedidos p
+loja(#       where p.cliente_id = c.id
+loja(#       order by total desc limit 1) t on true;
+ERROR:  invalid reference to FROM-clause entry for table "c"
+DETAIL:  There is an entry for table "c", but it cannot be referenced from this part of the query.
+HINT:  To reference that table, you must mark this subquery with LATERAL.</pre>
+
+<p>Traduzindo: “referência inválida à entrada <code>c</code> da cláusula <code>from</code>”; o detalhe diz que
+existe uma entrada para <code>c</code>, mas ela não pode ser referenciada “desta parte da consulta”; e a dica
+entrega o conserto: marque a subconsulta com <code>LATERAL</code>. É uma das mensagens mais úteis do
+PostgreSQL.</p>
+
+<div class="trypg" data-goal="texto:37.00;;texto:(3 rows)">
+  <p class="try-task">A consulta quer o maior pedido de cada cliente, mas o banco recusa a referência. Marque a
+  subconsulta com <code>lateral</code>.</p>
+<pre class="sql">select c.nome, t.total
+from clientes c
+join (select total
+      from pedidos p
+      where p.cliente_id = c.id
+      order by total desc
+      limit 1) t on true
+order by c.id;</pre>
+<pre class="out">
+ERROR:  invalid reference to FROM-clause entry for table "c"
+DETAIL:  There is an entry for table "c", but it cannot be referenced from this part of the query.
+HINT:  To reference that table, you must mark this subquery with LATERAL.
+LINE 5:       where p.cliente_id = c.id
+                                   ^
+</pre>
+  <pre class="solucao">select c.nome, t.total
+from clientes c
+join lateral (select total
+      from pedidos p
+      where p.cliente_id = c.id
+      order by total desc
+      limit 1) t on true
+order by c.id;</pre>
+</div>
+
+<p>Com o <code>lateral</code>, o resultado aparece: Ana 24,90, Bia 37,00 e Caio 9,90. Para cada linha de
+<code>clientes</code>, o banco executa a subconsulta com aquele <code>c.id</code>, ordena os pedidos daquele
+cliente e pega o primeiro. Três clientes, três execuções.</p>
+
+<p>Repare na posição do <code>limit 1</code>: ele está dentro da subconsulta, e é isso que faz o corte por
+cliente. Se ele ficasse fora, cortaria o resultado inteiro para uma linha — erro clássico de quem está começando
+com top-N.</p>
+
+<h2>4. Top-N por grupo</h2>
+
+<p>O caso mais comum de <code>lateral</code> é o top-N por grupo: o produto mais caro de cada categoria, os dois
+pedidos mais recentes de cada cliente, as três últimas notas de cada aluno. O desenho é sempre: uma tabela com
+os grupos, um <code>join lateral</code> com <code>order by</code> e <code>limit</code> dentro, e a condição de
+ligação no <code>where</code> da subconsulta.</p>
+
+<div class="trypg" data-goal="texto:Suco de laranja;;texto:(2 rows)">
+  <p class="try-task">A consulta mostra o produto mais caro do catálogo para todas as categorias. Faça o corte
+  acontecer dentro de cada categoria, com <code>lateral</code>.</p>
+<pre class="sql">select p.categoria, x.nome, x.preco
+from (select distinct categoria
+      from produtos) p
+join (select nome, preco
+      from produtos
+      order by preco desc
+      limit 1) x on true
+order by p.categoria;</pre>
+<pre class="out">
+categoria | nome         | preco
+----------+--------------+------
+bebidas   | Bolo de fubá | 18.50
+padaria   | Bolo de fubá | 18.50
+(2 rows)
+</pre>
+  <pre class="solucao">select p.categoria, x.nome, x.preco
+from (select distinct categoria
+      from produtos) p
+join lateral (select nome, preco
+      from produtos q
+      where q.categoria = p.categoria
+      order by preco desc
+      limit 1) x on true
+order by p.categoria;</pre>
+</div>
+
+<p>O resultado agora faz sentido: em bebidas, o mais caro é o suco de laranja (9,90); em padaria, é o bolo de
+fubá (18,50). O que mudou foi a condição <code>q.categoria = p.categoria</code> dentro da subconsulta — só
+possível por causa do <code>lateral</code> — e o <code>limit 1</code>, que passa a valer para cada
+categoria.</p>
+
+<p>Para pegar os dois primeiros, basta <code>limit 2</code>. Para ordenar por data em vez de preço, troca-se o
+<code>order by</code>. O desenho não muda: o que muda é o critério e o número. É por isso que vale decorar a
+forma em vez de decorar a consulta.</p>
+
+<p>Um cuidado: sem a condição de ligação, o <code>lateral</code> não “sabe” a qual grupo pertence e devolve o
+mesmo resultado para todos. O sintoma é o da caixa acima antes da correção — todas as categorias com o mesmo
+produto. Sempre confira se o <code>where</code> da subconsulta cita a coluna da esquerda.</p>
+
+<h2>5. <code>left join lateral</code>: quem não tem nada</h2>
+
+<p>Num relatório de “total por cliente”, a linha de quem não comprou costuma ser a mais interessante — e é
+justamente a que some com facilidade. Às vezes ela desaparece porque o <code>join lateral</code> é interno;
+às vezes porque alguém escreveu <code>where t.soma &gt; 0</code> para “limpar” o resultado. O
+<code>left join lateral</code> mantém a linha de qualquer jeito e preenche o lado direito com
+<code>NULL</code>.</p>
+
+<div class="trypg" data-goal="texto:Duda;;texto:(4 rows)">
+  <p class="try-task">A Duda acabou de se cadastrar e ainda não tem pedido, e o relatório a esconde: a consulta
+  corta as linhas em que a soma veio vazia. Mostre todo mundo, com zero para quem não comprou, usando
+  <code>left join lateral</code> e <code>coalesce</code>.</p>
+<pre class="sql">insert into clientes (nome) values ('Duda');
+
+select c.nome, t.soma
+from clientes c
+join lateral (select sum(total) as soma
+      from pedidos p
+      where p.cliente_id = c.id) t
+  on true
+where t.soma &gt; 0
+order by c.id;</pre>
+<pre class="out">
+INSERT 0 1
+nome |  soma
+-----+------
+Ana  | 36.90
+Bia  | 37.00
+Caio |  9.90
+(3 rows)
+</pre>
+  <pre class="solucao">insert into clientes (nome) values ('Duda');
+
+select c.nome, coalesce(t.soma, 0) as soma
+from clientes c
+left join lateral (select sum(total) as soma
+      from pedidos p
+      where p.cliente_id = c.id) t
+  on true
+order by c.id;</pre>
+</div>
+
+<p>O resultado tem quatro linhas, e a última é <code>Duda | 0</code>. Sem o <code>coalesce</code>, a coluna
+viria <code>NULL</code> — que na tela é um espaço em branco e nas contas contamina tudo. Com ele, zero é zero:
+uma informação de verdade.</p>
+
+<p>Repare que o zero sai como <code>0</code>, sem casas decimais: o <code>coalesce</code> entrega o número na
+forma do segundo argumento, e o literal <code>0</code> não tem casas. Se quiser a coluna alinhada com os outros
+valores, escreva <code>0.00</code> no lugar — o valor é o mesmo, só a apresentação muda.</p>
+
+<p>Vale notar que a subconsulta do lateral com <code>sum</code> sempre devolve uma linha (a agregação sem
+<code>group by</code> devolve uma linha, mesmo sem dados). Nesse caso, o <code>left join</code> não é para
+“faltar linha”, é para o <code>NULL</code> da soma vazia. Já no top-N com <code>limit</code>, o
+<code>left join</code> é essencial: quem não tem pedido não tem linha nenhuma para devolver.</p>
+
+<h2>6. LATERAL, derivada e subconsulta escalar</h2>
+
+<p>As três formas resolvem “uma conta por linha”, e a diferença é o que cada uma devolve e o que consegue
+enxergar. A tabela é o resumo; a prosa explica os detalhes que importam na hora de escolher.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Três jeitos de fazer uma conta por linha</caption>
+<thead><tr><th>Forma</th><th>Enxerga a linha da esquerda?</th><th>Devolve</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td>subconsulta escalar</td><td>sim, quando correlacionada</td><td>um valor</td><td>uma coluna calculada por linha</td></tr>
+<tr><td>tabela derivada</td><td>não</td><td>uma tabela</td><td>conta independente que entra no <code>from</code></td></tr>
+<tr><td><code>lateral</code></td><td>sim</td><td>uma tabela</td><td>várias colunas ou várias linhas por linha da esquerda</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A diferença entre a escalar e o lateral é a forma do resultado: a escalar devolve um valor só, o lateral
+devolve uma tabela — pode ter <code>limit</code>, pode ter várias colunas, pode devolver zero linhas. Foi
+exatamente isso que permitiu o top-N: uma subconsulta escalar não consegue devolver “os dois pedidos mais
+recentes”.</p>
+
+<p>Já a diferença entre a derivada e o lateral é o que cada uma enxerga. A derivada é avaliada uma vez, sem
+saber da linha da esquerda; o lateral é avaliado por linha. Se a sua subconsulta não precisa citar a esquerda,
+não use lateral: o join comum é mais simples e o planejador pode reorganizar as coisas com mais liberdade.</p>
+
+<h2>7. O custo de rodar uma vez por linha</h2>
+
+<p>Lateral é um join com execução repetida: uma vez por linha da esquerda. Com três clientes, três execuções; com
+cem mil, cem mil. Cada execução precisa achar os pedidos daquele cliente — e é aqui que o índice decide entre
+milissegundos e minutos.</p>
+
+<pre class="term">loja=# create index on pedidos (cliente_id);
+CREATE INDEX
+loja=# explain select c.nome, t.total
+loja-# from clientes c
+loja-# join lateral (select total from pedidos p
+loja(#       where p.cliente_id = c.id
+loja(#       order by total desc limit 1) t on true;
+                          QUERY PLAN
+---------------------------------------------------------------
+ Nested Loop  (cost=1.06..661.00 rows=600 width=48)
+   -&gt;  Seq Scan on clientes c  (cost=0.00..16.00 rows=600 width=36)
+   -&gt;  Limit  (cost=1.06..1.06 rows=1 width=16)
+         -&gt;  Sort  (cost=1.06..1.06 rows=1 width=16)
+               Sort Key: p.total DESC
+               -&gt;  Seq Scan on pedidos p  (cost=0.00..1.05 rows=1 width=16)
+                     Filter: (cliente_id = c.id)
+(7 rows)</pre>
+
+<p>O plano mostra o desenho e também um detalhe honesto: mesmo depois de criar o índice, o planejador preferiu
+varrer a tabela de pedidos em vez de usar o índice. Com quatro pedidos na tabela, varrer é mais barato do que
+consultar um índice — e o <code>Filter: (cliente_id = c.id)</code> faz o trabalho a cada volta.</p>
+
+<p>O que importa ler no plano: o <code>Nested Loop</code> na primeira linha, que é o “para cada cliente, faça”;
+o <code>Limit</code> logo abaixo, que é o corte; o <code>Sort Key: p.total DESC</code>, que é a ordenação por
+cliente; e a varredura de <code>pedidos</code> com o filtro. Numa tabela grande, esse mesmo desenho vira
+<code>Index Scan</code> com <code>Index Cond</code> — e é aí que o índice em <code>pedidos (cliente_id)</code>
+passa a valer o custo de existir.</p>
+
+<p>Quando o lateral não vale a pena? Quando o número de linhas da esquerda é grande e a subconsulta é cara por
+si só. Um relatório de todos os clientes de uma base com milhões de linhas, cada um com uma agregação pesada, é
+o caso em que o <code>join</code> com agregação única (agrupar tudo e juntar depois) ganha. A regra prática:
+teste as duas formas com <code>explain analyze</code> e olhe o tempo total, não o plano bonito.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O “último pedido” que vinha repetido</p>
+<p>O relatório mostrava o último pedido do banco para todos os clientes. A subconsulta tinha
+<code>order by feito_em desc limit 1</code>, mas sem condição de ligação — e o <code>lateral</code> estava lá,
+só que sem o <code>where</code> que cita a linha da esquerda. O conserto foi uma linha dentro da subconsulta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O cliente novo que sumia do relatório</p>
+<p>O relatório de totais usava <code>join lateral</code>, e a cliente recém-cadastrada não aparecia — porque sem
+pedido não há linha no lado direito. A troca para <code>left join lateral</code> com
+<code>coalesce(…, 0)</code> resolveu, e a linha passou a ser exatamente a que o time precisava ver.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O top-3 que demorava 40 segundos</p>
+<p>Um top-3 por produto rodava em 40 segundos porque não havia índice na coluna de ligação: cada uma das 20 mil
+linhas da esquerda varria a tabela de preços inteira. O índice em <code>precos (produto_id, data)</code> derrubou
+a consulta para menos de um segundo — o plano virou <code>Nested Loop</code> com <code>Index Scan</code> e
+<code>Limit</code>.</p>
+</div>
+
+<h2>9. As duas tabelas de referência</h2>
+
+<p>A primeira é das formas de join lateral e do que cada uma preserva. A segunda é dos erros, com a mensagem e o
+conserto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três formas de lateral</caption>
+<thead><tr><th>Forma</th><th>O que faz</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>join lateral ( … ) t on true</code></td><td>uma linha por linha da esquerda, só quando a subconsulta devolve algo</td><td>top-N por grupo, última compra por cliente</td></tr>
+<tr><td><code>left join lateral ( … ) t on true</code></td><td>mantém a linha da esquerda mesmo sem resultado</td><td>relatório que não pode esconder quem não tem dado</td></tr>
+<tr><td><code>cross join lateral ( … ) t</code></td><td>todas as linhas que a subconsulta devolver, sem condição</td><td>funções por linha, <code>generate_series</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros comuns com lateral</caption>
+<thead><tr><th>Mensagem</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>invalid reference to FROM-clause entry for table "c"</code></td><td>faltou <code>lateral</code> na subconsulta</td><td>escrever <code>join lateral</code></td></tr>
+<tr><td><code>column "total" does not exist</code></td><td>a subconsulta não devolveu essa coluna</td><td>conferir o <code>select</code> de dentro</td></tr>
+<tr><td><code>syntax error at or near "lateral"</code></td><td><code>lateral</code> fora do lugar</td><td>vem depois de <code>join</code>, antes do parênteses</td></tr>
+<tr><td>resultado igual para todas as linhas</td><td>a subconsulta não cita a tabela da esquerda</td><td>acrescentar a condição no <code>where</code> de dentro</td></tr>
+<tr><td>linha da esquerda desapareceu</td><td><code>join</code> interno com subconsulta vazia</td><td><code>left join lateral</code> + <code>coalesce</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A terceira linha é a que aparece quando alguém tenta escrever <code>lateral</code> depois do
+<code>on</code> ou dentro do <code>select</code>. A palavra tem lugar fixo: entre <code>join</code> e o
+parênteses da subconsulta. Fora dali, o banco não reconhece.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p><code>lateral</code> é a autorização para a subconsulta do <code>from</code> citar as tabelas à esquerda, e a
+promessa de que ela será executada uma vez por linha delas. É o que permite top-N por grupo, última compra por
+cliente e qualquer conta que dependa da linha da esquerda e devolva mais de um valor.</p>
+
+<p>O <code>on true</code> é a condição vazia, porque a ligação já está dentro da subconsulta. Use
+<code>left join lateral</code> quando a linha da esquerda não pode sumir, e <code>cross join lateral</code>
+quando quer todas as linhas de uma função. O custo é uma execução por linha: índice na coluna de ligação é o
+que separa a consulta rápida da lenta.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select c.nome, t.total
+from clientes c
+join <input data-answer="lateral"> (select total
+      from pedidos p
+      where p.cliente_id = c.id
+      order by total desc
+      limit 1) t on true
+order by c.id;</div>
+<p class="ex-dica">Dica: é a palavra que autoriza a subconsulta a citar <code>c.id</code> — sem ela, o banco
+responde <code>invalid reference to FROM-clause entry</code>.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>lateral</code> autoriza?</p>
+<label><input type="radio" name="q1"> que a subconsulta rode só uma vez</label>
+<label><input type="radio" name="q1"> que a subconsulta cite as tabelas à esquerda do join</label>
+<label><input type="radio" name="q1"> que a subconsulta devolva várias colunas</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Para que serve o <code>on true</code>?</p>
+<label><input type="radio" name="q2"> para ordenar o resultado</label>
+<label><input type="radio" name="q2"> para impedir linhas repetidas</label>
+<label><input type="radio" name="q2"> para aceitar todas as linhas que a subconsulta devolveu, já que a ligação
+está dentro dela</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Quando usar <code>left join lateral</code>?</p>
+<label><input type="radio" name="q3"> quando a linha da esquerda não pode desaparecer por falta de
+resultado</label>
+<label><input type="radio" name="q3"> quando a subconsulta não devolve colunas</label>
+<label><input type="radio" name="q3"> quando se quer rodar a subconsulta uma vez só</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>lateral</code> deixa a subconsulta do <code>from</code> citar as tabelas à esquerda e ser executada uma
+vez por linha delas. A ligação vai dentro da subconsulta (<code>where p.cliente_id = c.id</code>), e o
+<code>on true</code> apenas aceita o que ela devolveu. Sem a palavra, o banco responde
+<code>invalid reference to FROM-clause entry</code> e a dica diz o que fazer.</p>
+
+<p>Os três usos que aparecem todo dia: top-N por grupo (<code>order by … limit</code> dentro do lateral), última
+linha por cliente e relatório com <code>left join lateral</code> e <code>coalesce</code> para quem não tem
+dado. <code>cross join lateral</code> serve para funções que geram linhas por linha.</p>
+
+<p>O custo é o de sempre que se executa algo por linha: com índice na coluna de ligação, é rápido; sem ele, cada
+linha da esquerda varre a tabela da direita. Na dúvida, <code>explain analyze</code> nas duas formas — lateral e
+join com agregação — e compare o tempo total. Na próxima aula começam as funções de janela, que resolvem top-N
+sem repetir consulta.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

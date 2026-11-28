@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roles | Guia PostgreSQL</title>
+<meta name="description" content="Role é usuário e grupo ao mesmo tempo: como criar, dar login e senha, quem é o superusuário postgres e por que o mínimo privilégio protege a padaria.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Roles</span></h1>
+<p class="intro">O sobrinho da Ana vai ajudar com o site no fim de semana. Ela precisa dar acesso ao banco
+— mas não quer dar a senha do <code>postgres</code>, que é a chave mestra de tudo. Quer que ele veja os
+produtos e nada mais, e que, se ele fizer besteira, o estrago seja pequeno. No PostgreSQL, esse
+personagem tem nome: <strong>role</strong>. E a boa notícia é que a mesma palavra serve para o usuário que
+entra com senha e para o grupo de permissões que ele carrega junto.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que o PostgreSQL tem <em>um</em> conceito (role) onde outros bancos têm dois.</li>
+  <li>Como criar uma role que entra no banco e outra que só agrupa permissões.</li>
+  <li>Quem é o superusuário <code>postgres</code> e por que ele não se usa no dia a dia.</li>
+  <li>Senha, autenticação e o que o banco <em>não</em> decide sozinho.</li>
+  <li>Pertencer a um grupo: <code>grant caixa to dona</code> e o <code>set role</code>.</li>
+  <li>O princípio do mínimo privilégio aplicado a gente de verdade.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a senha que todo mundo sabe</h2>
+
+<p>O sistema da padaria roda com uma única role: <code>postgres</code>. O site conecta com ela, o
+relatório conecta com ela, o sobrinho vai conectar com ela. Funciona — até o dia em que alguém apaga a
+tabela de pedidos &quot;sem querer&quot; e não há como saber quem foi. Ou até o dia em que uma senha vaza
+num grupo de mensagens e o banco inteiro está exposto.</p>
+
+<p>O problema não é a senha forte nem o firewall. É que <strong>todo mundo é a mesma pessoa</strong> para o
+banco. Sem roles separadas, o banco não tem como distinguir &quot;o site precisa ler produtos&quot; de
+&quot;o sobrinho quer brincar&quot;. Ele só tem um botão: tudo ou nada.</p>
+
+<p>Roles resolvem isso em duas camadas. A primeira é identificação: cada pessoa ou programa entra com seu
+próprio nome. A segunda é autorização: cada nome carrega um conjunto de permissões. As duas coisas usam o
+mesmo objeto, e é isso que confunde no começo.</p>
+
+<h2>2. Role é usuário e grupo ao mesmo tempo</h2>
+
+<p>Em outros bancos, &quot;usuário&quot; e &quot;grupo&quot; são objetos diferentes, e você aprende dois
+conjuntos de comandos. O PostgreSQL juntou os dois: <strong>role</strong> é qualquer coisa que pode ter
+permissões — gente, programa ou grupo. Uma role que pode entrar no banco é um usuário. Uma role que não
+pode entrar, mas que agrupa permissões, é um grupo. Uma role também pode ser as duas coisas.</p>
+
+<dl class="anatomy">
+<dt>role</dt>
+<dd>O nome de um conjunto de permissões. Vive no cluster inteiro, não dentro de um banco só — crie
+<code>ana</code> uma vez e ela existe em todos os bancos.</dd>
+<dt>login / nologin</dt>
+<dd><code>login</code> permite que a role se conecte e abra sessão. <code>nologin</code> (o padrão) cria
+uma role que só serve de grupo.</dd>
+<dt>password</dt>
+<dd>A senha da role, guardada em forma de hash. Só faz sentido com <code>login</code>.</dd>
+<dt>superuser</dt>
+<dd>Ignora todos os controles de permissão. Pode ler, apagar, desligar. Existe uma: a que você criou ao
+instalar o banco.</dd>
+<dt>createrole / createdb</dt>
+<dd>Permitem criar outras roles e outros bancos. É quase um superusuário com menos poderes — não dê de
+graça.</dd>
+<dt>pertinência (membership)</dt>
+<dd>&quot;Esta role é membro daquela&quot;. É o que faz uma pessoa herdar as permissões de um grupo. Fica
+na tabela <code>pg_auth_members</code>.</dd>
+</dl>
+
+<p>Se você já viu <code>create user</code> em algum tutorial, não se assuste: é apelido de
+<code>create role</code> com <code>login</code> ligado. O PostgreSQL aceita os dois, mas pensa em roles.
+Nesta aula uso sempre <code>create role</code>, porque é o comando que mostra as opções de verdade.</p>
+
+<h2>3. O superusuário postgres</h2>
+
+<p>Quem instala o PostgreSQL cria uma role inicial, quase sempre chamada <code>postgres</code>. Ela é
+superusuário: as checagens de permissão simplesmente não se aplicam a ela. É a chave mestra — necessária
+para criar bancos, instalar extensões e administrar, e perigosa para todo o resto.</p>
+
+<p>Você vê todas as roles do cluster em <code>pg_roles</code>. A saída abaixo é do motor deste guia; a
+última linha é a chave mestra:</p>
+
+<pre class="term">loja=# select rolname, rolsuper, rolcanlogin
+loja-# from pg_roles order by rolname;
+rolname               | rolsuper | rolcanlogin
+----------------------+----------+-------------
+pg_monitor            | f        | f
+pg_read_all_data      | f        | f
+pg_read_all_settings  | f        | f
+pg_signal_backend     | f        | f
+pg_write_all_data     | f        | f
+postgres              | t        | t
+(17 rows)</pre>
+
+<p>As roles que começam com <code>pg_</code> são de sistema: grupos prontos que o PostgreSQL mantém para
+você não precisar conceder permissão uma por uma. <code>pg_read_all_data</code> dá leitura em todas as
+tabelas; <code>pg_monitor</code> dá acesso às visões de monitoramento. Você não deve criar, renomear nem
+apagar nenhuma delas.</p>
+
+<p>O hábito certo: ninguém conecta como <code>postgres</code> no dia a dia. Você usa <code>postgres</code>
+para criar as roles e conceder o que cada uma precisa, e depois trabalha com a role do seu nome. O
+programa do site conecta com uma role própria, com os privilégios mínimos — assunto da próxima aula. E a
+senha do <code>postgres</code> fica guardada em um lugar só, como a chave do cofre.</p>
+
+<h2>4. Criando a role que não entra</h2>
+
+<p>Uma role de grupo nasce <code>nologin</code>, que é o padrão. Ela não tem senha, não abre sessão e não
+aparece para ninguém — serve só para você dizer &quot;quem for do caixa tem estas permissões&quot;. A
+caixa abaixo cria esse grupo e confere o atributo no catálogo.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_roles where rolname = 'caixa' and rolcanlogin = false=1">
+  <p class="try-task">A role <code>caixa</code> foi criada com <code>login</code> por engano: ela entraria
+  no banco sem precisar. Recrie com <code>nologin</code> — é um grupo, não uma pessoa.</p>
+<pre class="sql">drop role if exists caixa;
+
+create role caixa login;
+
+select rolname, rolcanlogin
+from pg_roles
+where rolname = 'caixa';</pre>
+<pre class="out">
+DROP
+CREATE TABLE
+rolname | rolcanlogin
+--------+------------
+caixa   | t
+(1 row)
+</pre>
+<pre class="solucao">drop role if exists caixa;
+
+create role caixa nologin;
+
+select rolname, rolcanlogin
+from pg_roles
+where rolname = 'caixa';</pre>
+</div>
+
+<p>Se a role já existe, recriar dá erro: <code>role &quot;caixa&quot; already exists</code>. Nesse caso o
+comando é <code>alter role caixa nologin;</code>, que muda o atributo sem apagar nada. É a diferença entre
+<code>create</code> (nasce) e <code>alter</code> (cresce): nunca apague uma role para corrigir um
+atributo, porque as permissões dela vão junto.</p>
+
+<p>Note também que o comando não devolve &quot;CREATE ROLE&quot; no painel do guia: o motor mostra um
+rótulo genérico. Não se guie pela mensagem — confira no catálogo, como a caixa faz.</p>
+
+<p>Duas convenções que economizam confusão daqui a um ano. A primeira é o nome dizer de que lado ele
+está: <code>caixa</code>, <code>conferente</code>, <code>convidado</code> para grupos;
+<code>ana</code>, <code>bruno</code> para pessoas; <code>app_site</code>, <code>app_relatorio</code> para
+programas. Quando alguém abre o banco e vê uma lista, precisa saber na hora o que é gente e o que é
+serviço. A segunda é <strong>uma role por programa</strong>: o site não compartilha role com o robô de
+backup nem com o painel do contador. Se um dia um deles vazar credencial, você sabe exatamente qual
+fechar — e os outros dois continuam funcionando.</p>
+
+<p>E um cuidado com nomes: role não se renomeia com a mesma naturalidade com que se cria. O comando existe
+(<code>alter role antigo rename to novo</code>), mas tudo que estiver escrito com o nome velho — script de
+conexão, arquivo de configuração, rotina de backup — passa a falhar de uma vez. Escolher bem o nome na
+criação custa trinta segundos; trocar depois custa uma tarde.</p>
+
+<h2>5. A role que entra: login e senha</h2>
+
+<p>Agora a pessoa. Uma role com <code>login</code> pode abrir sessão, e para isso precisa de uma senha —
+ou de outro método de autenticação, como o certificado ou o <code>peer</code> do Linux, que confia no
+usuário do sistema. O comando cabe em uma linha:</p>
+
+<pre class="term">loja=# create role dona login password 'segredo';
+CREATE ROLE
+loja=# alter role dona password 'outra-senha';
+ALTER ROLE
+loja=# select rolname, rolcanlogin, rolpassword is not null as tem_senha
+loja-# from pg_roles where rolname = 'dona';
+ rolname | rolcanlogin | tem_senha
+---------+-------------+-----------
+ dona    | t           | t
+(1 row)</pre>
+
+<p>A senha nunca é guardada em texto puro: o banco aplica um hash (por padrão
+<code>scram-sha-256</code>) e guarda o resultado. Você pode conferir o algoritmo com
+<code>show password_encryption</code>. E note que a senha sozinha não garante nada: quem decide
+<em>como</em> a autenticação acontece é o arquivo <code>pg_hba.conf</code>, do lado do servidor. Ele diz,
+linha por linha, de quais endereços se pode conectar, com qual banco, usando qual método. Se o arquivo
+exige senha e a role não tem, a conexão é recusada mesmo com a role certa.</p>
+
+<p>Os métodos que aparecem nesse arquivo valem conhecer, porque cada um responde uma pergunta diferente.
+<code>trust</code> confia em quem chegou e não pede nada — só faz sentido em máquina de teste isolada.
+<code>peer</code> confia no usuário do sistema operacional: se você entrou no Linux como <code>ana</code>,
+o banco deixa entrar como <code>ana</code>; é o padrão do pacote em muitas distribuições e o motivo de
+&quot;funciona no terminal e não funciona na aplicação&quot;. <code>md5</code> e <code>scram-sha-256</code>
+pedem senha; o segundo é o moderno, e é o que o PostgreSQL usa por padrão para guardar a senha nova. A
+diferença entre os dois não é cosmética: o <code>md5</code> permite ataques mais baratos com o hash
+capturado, e por isso é considerado legado.</p>
+
+<p>O painel deste guia não tem servidor de rede nem esse arquivo: ele abre uma sessão interna e pronto. Por
+isso, autenticação aqui é conceito. No servidor da Ana, a linha do <code>pg_hba.conf</code> que libera o
+site é parecida com <code>host loja site 192.0.2.10/32 scram-sha-256</code> — só o endereço do servidor
+do site entra, e só no banco <code>loja</code>.</p>
+
+<h2>6. Grupos: uma role dentro da outra</h2>
+
+<p>Aqui está a parte que economiza mais trabalho na vida real. Você cria um grupo, concede as permissões
+<em>ao grupo</em> e coloca as pessoas dentro dele. Quando alguém sai, você tira do grupo; quando as
+permissões mudam, você muda em um lugar só. A caixa mostra a pertinência sendo gravada em
+<code>pg_auth_members</code>.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_auth_members m join pg_roles r on r.oid = m.member join pg_roles g on g.oid = m.roleid where r.rolname = 'repositor' and g.rolname = 'caixa'=1">
+  <p class="try-task">As duas roles existem, mas ninguém é membro de ninguém. Faça <code>repositor</code>
+  pertencer ao grupo <code>caixa</code> com <code>grant caixa to dona;</code> — e confirme no catálogo
+  que o vínculo foi gravado.</p>
+<pre class="sql">drop role if exists repositor;
+drop role if exists caixa;
+
+create role caixa nologin;
+create role repositor login
+  password 'segredo';
+
+select r.rolname as membro,
+       g.rolname as grupo
+from pg_auth_members m
+join pg_roles r on r.oid = m.member
+join pg_roles g on g.oid = m.roleid
+where r.rolname = 'repositor';</pre>
+<pre class="out">
+DROP
+DROP
+CREATE TABLE
+CREATE TABLE
+membro | grupo
+-------+------
+(0 rows)
+</pre>
+<pre class="solucao">drop role if exists repositor;
+drop role if exists caixa;
+
+create role caixa nologin;
+create role repositor login
+  password 'segredo';
+
+grant caixa to repositor;
+
+select r.rolname as membro,
+       g.rolname as grupo
+from pg_auth_members m
+join pg_roles r on r.oid = m.member
+join pg_roles g on g.oid = m.roleid
+where r.rolname = 'repositor';</pre>
+</div>
+
+<p>Depois do <code>grant</code>, a Ana pode <em>vestir</em> a role do grupo para testar o que ele enxerga:
+<code>set role caixa;</code> troca o chapéu, <code>reset role;</code> volta ao seu. Enquanto o chapéu está
+posto, toda permissão é avaliada como se você fosse a outra role — e o contrário também: o que a Ana podia
+fazer, o chapéu não pode. É a melhor forma de responder &quot;fulano consegue ver isso?&quot; sem pedir a
+senha de fulano.</p>
+
+<h2>7. Mínimo privilégio, na prática</h2>
+
+<p>O princípio tem nome chato e ideia simples: cada role recebe <strong>só</strong> o que precisa para
+fazer o seu trabalho, e nada mais. O site precisa ler produtos e escrever pedidos — não precisa apagar
+clientes. O relatório precisa ler tudo — não precisa escrever nada. O sobrinho precisa ver produtos — não
+precisa ver telefone de cliente.</p>
+
+<p>O erro mais comum é o atalho: dar <code>superuser</code> para resolver um problema de permissão que
+daria um <code>grant</code>. Funciona na hora e cria uma bomba: um erro de digitação nessa sessão pode
+apagar o banco, e nenhum log vai te dizer que foi falta de cuidado, porque para o banco estava tudo
+autorizado.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_roles where rolname = 'estagiario' and rolsuper = false=1">
+  <p class="try-task">A role do estagiário nasceu <code>superuser</code> — resolve qualquer permissão e dispensa
+  qualquer cuidado. Recrie-a sem esse atributo, só com <code>login</code>, e confira no catálogo.</p>
+<pre class="sql">drop role if exists estagiario;
+
+create role estagiario login superuser
+  password 'segredo';
+
+select rolname, rolsuper, rolcanlogin
+from pg_roles
+where rolname = 'estagiario';</pre>
+<pre class="out">
+DROP
+CREATE TABLE
+rolname    | rolsuper | rolcanlogin
+-----------+----------+------------
+estagiario | t        | t
+(1 row)
+</pre>
+<pre class="solucao">drop role if exists estagiario;
+
+create role estagiario login
+  password 'segredo';
+
+select rolname, rolsuper, rolcanlogin
+from pg_roles
+where rolname = 'estagiario';</pre>
+</div>
+
+<p>Uma consequência que surpreende: role não é por banco. <code>dona</code> existe no cluster inteiro, em
+todos os bancos daquela instalação. O que muda de um banco para outro são as permissões <em>dentro</em>
+dele — e o <code>connect</code>, que também é uma permissão. Ou seja: criar a role é o começo; dizer o que
+ela pode fazer em cada banco é o resto, e é o assunto de <a href="grant-e-revoke.html">GRANT e REVOKE</a>.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O sobrinho com a senha do postgres</p>
+<p>Ele pediu acesso &quot;só para dar uma olhada&quot;. A Ana criou uma role com <code>login</code>, deu
+<code>select</code> apenas na tabela <code>produtos</code> e mandou a senha. Duas semanas depois, ele
+esbarrou numa consulta e pediu mais acesso; ela concedeu ao grupo <code>convidado</code>, com prazo
+mental de uma semana. Quando ele parou de aparecer, ela só tirou do grupo — a role continuou lá, sem
+permissão nenhuma.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A role que ninguém sabia que existia</p>
+<p>Uma consultoria antiga criou <code>suporte</code> com <code>createrole</code> e esqueceu. Dois anos
+depois, um teste automático descobriu que aquela role podia criar outras roles, inclusive uma
+superusuário. O conserto foi <code>alter role suporte nologin, nocreaterole;</code>. Auditoria de roles é
+chata e barata; auditoria depois do incidente é caríssima.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O site que conectava como postgres</p>
+<p>O programador não sabia criar role e usou a que já existia. O site funcionava perfeitamente — e por
+isso ninguém trocou. Até o dia de um <code>delete</code> com <code>where</code> errado, feito por engano
+em um console conectado com a mesma role: sem permissão negada, sem freio. Depois disso, a role do site
+passou a ter o que precisava e nada mais, e o erro virou <code>permission denied for table pedidos</code>
+— que é o banco te salvando.</p>
+</div>
+
+<h2>9. Referência rápida</h2>
+
+<p>A primeira tabela é a lista de atributos que você vai usar. Todos aparecem em <code>pg_roles</code> com
+o prefixo <code>rol</code>, e todos podem ser ligados ou desligados com <code>alter role</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Atributos de uma role</caption>
+<thead><tr><th>Atributo</th><th>O que permite</th><th>Quem deve ter</th></tr></thead>
+<tbody>
+<tr><td><code>login</code></td><td>abrir sessão no banco</td><td>pessoas e programas que conectam</td></tr>
+<tr><td><code>nologin</code></td><td>nada: só existir para agrupar permissões</td><td>grupos</td></tr>
+<tr><td><code>password</code></td><td>autenticar com senha (guardada em hash)</td><td>roles com login</td></tr>
+<tr><td><code>superuser</code></td><td>ignorar todas as checagens de permissão</td><td>a role administrativa, só ela</td></tr>
+<tr><td><code>createrole</code></td><td>criar, alterar e apagar outras roles</td><td>quem administra o cluster</td></tr>
+<tr><td><code>createdb</code></td><td>criar bancos</td><td>quem administra o cluster</td></tr>
+<tr><td><code>inherit</code></td><td>herdar automaticamente as permissões dos grupos</td><td>o padrão; quase ninguém mexe</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A segunda é a das roles de sistema que já existem quando você instala o PostgreSQL. Elas são grupos
+prontos, e usar uma delas é melhor que conceder permissão por permissão:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Roles de sistema que valem conhecer</caption>
+<thead><tr><th>Role</th><th>Dá</th><th>Para quem</th></tr></thead>
+<tbody>
+<tr><td><code>pg_read_all_data</code></td><td>leitura em todas as tabelas</td><td>relatórios, exportações</td></tr>
+<tr><td><code>pg_write_all_data</code></td><td>escrita em todas as tabelas</td><td>cargas de dados</td></tr>
+<tr><td><code>pg_monitor</code></td><td>acesso às visões de monitoramento</td><td>ferramentas de observação</td></tr>
+<tr><td><code>pg_signal_backend</code></td><td>cancelar consultas de outras sessões</td><td>plantão de emergência</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma auditoria de roles cabe em uma consulta: liste as que <em>não</em> são de sistema e olhe uma por
+uma. Quem tem <code>rolsuper</code> verdadeiro? Quem tem <code>createrole</code> e não deveria? Quem tem
+<code>rolcanlogin</code> mas nunca aparece no log de conexões? Essas três perguntas pegam a maior parte
+dos problemas reais, e são baratas de responder. A resposta não precisa ser imediata — mas precisa
+existir antes do incidente, não depois.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select rolname, rolcanlogin
+from pg_roles
+where rolsuper = <input data-answer="false">
+order by rolname;</div>
+<p class="ex-dica">Dica: você quer listar todas as roles que <em>não</em> são chave mestra. Um booleano em
+SQL se escreve assim mesmo, com todas as letras — e <code>pg_roles</code> tem a coluna pronta.</p>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. No PostgreSQL, o que é uma role?</p>
+<label><input type="radio" name="q1"> Um usuário ou um grupo — o mesmo objeto para os dois papéis</label>
+<label><input type="radio" name="q1"> Sempre um usuário que pode abrir sessão</label>
+<label><input type="radio" name="q1"> Um banco de dados separado para cada pessoa</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. A role foi criada com <code>nologin</code>. O que ela
+consegue fazer?</p>
+<label><input type="radio" name="q2"> entrar no banco, mas só para leitura</label>
+<label><input type="radio" name="q2"> nada, porque <code>nologin</code> deixa a role inativa</label>
+<label><input type="radio" name="q2"> existir para agrupar permissões, sem abrir sessão</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Por que não dar <code>superuser</code> à role do
+site?</p>
+<label><input type="radio" name="q3"> porque o site ficaria mais lento</label>
+<label><input type="radio" name="q3"> porque a role do site ignora as permissões e amplia o estrago de qualquer erro</label>
+<label><input type="radio" name="q3"> porque o PostgreSQL só aceita um superusuário por banco</label>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>Você não precisa decorar sinônimos: role é o objeto, e o que muda é o atributo. Com <code>login</code>,
+ela entra no banco; com <code>nologin</code>, ela agrupa. Com <code>password</code>, ela se autentica
+(quem decide o método é o <code>pg_hba.conf</code>). Com <code>superuser</code>, ela ignora as
+verificações — e por isso quase nunca deve ter.</p>
+
+<p>Uma última ideia, que muda como você lê tudo isso: a role não é uma etiqueta na pessoa, é uma
+<em>credencial</em>. Pessoas mudam de função, saem da empresa, entram de férias; programas são
+substituídos. O que não muda é o trabalho a ser feito: alguém precisa ler pedidos, alguém precisa emitir
+relatório, alguém precisa administrar. Desenhe as roles pelo trabalho, não pelo nome de quem está lá hoje,
+e o desenho sobrevive à rotatividade.</p>
+
+<p>O caminho que organiza tudo: uma role por pessoa e por programa, grupos para permissões comuns, uma
+administrativa usada só quando necessário. E a pergunta que fecha o desenho: <em>se esta role fizer a
+pior besteira possível, o que acontece?</em> Se a resposta for &quot;perde o banco inteiro&quot;, ela tem
+poder demais.</p>
+
+<h2>Resumo</h2>
+
+<p>No PostgreSQL, role é usuário e grupo no mesmo objeto, e vive no cluster inteiro — não dentro de um
+banco. <code>create role caixa nologin;</code> cria um grupo; <code>create role dona login password
+'segredo';</code> cria alguém que conecta; <code>grant caixa to dona;</code> coloca uma dentro da outra e
+o vínculo fica em <code>pg_auth_members</code>. <code>set role</code> veste o chapéu de outra role para
+conferir o que ela enxerga. A role <code>postgres</code> é superusuário e não deve ser usada no dia a dia,
+e as roles <code>pg_*</code> são grupos de sistema que já vêm prontos. O princípio que amarra tudo:
+mínimo privilégio — cada role com o que precisa, e nada mais.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Funções | Guia PostgreSQL</title>
+<meta name="description" content="As funções do PostgreSQL em tabelas: texto, número, data, agregação e nulo, com um exemplo de uso em cada linha e as armadilhas de arredondamento e de valor nulo.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Funções</span></h1>
+<p class="intro">A Ana precisou do cardápio em maiúsculas, da média de preço com duas casas e da data do
+primeiro pedido do mês. Cada uma dessas tarefas tem uma função pronta, e o problema nunca é a falta de
+função: é não saber o nome nem o que a função devolve quando o valor é nulo. Esta página é o catálogo
+por família — texto, número, data, agregação e nulo — com o uso em uma linha e as armadilhas que fazem a
+conta sair diferente do esperado.</p>
+
+<div class="note">
+<strong>Como usar esta página</strong>
+<ul>
+  <li>Precisa formatar texto? Primeira tabela da seção 4.</li>
+  <li>Conta com número ou dinheiro? Segunda tabela da seção 4.</li>
+  <li>Data, mês, diferença de dias? Seção 4, tabela 3 (junto com agregação e nulo).</li>
+  <li>O resultado veio nulo ou com dezesseis casas? Seção 5.</li>
+  <li>Quer praticar dois minutos? As caixas da seção 7 rodam no painel.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página</h2>
+
+<p>Função é uma operação com nome. Em vez de escrever a conta que transforma “pão de queijo” em “Pão De
+Queijo”, você chama <code>initcap()</code> e passa o texto entre parênteses. O PostgreSQL traz centenas
+delas, e a boa notícia é que umas trinta resolvem o dia a dia de uma padaria — as desta página.</p>
+
+<p>Uma vantagem do SQL sobre uma linguagem de programação: você não precisa lembrar a assinatura.
+Dentro do <code>psql</code>, <code>\df round</code> lista as versões de <code>round</code> que existem,
+com os tipos de argumento e de retorno. É o mesmo comando que responde “será que existe
+<code>date_trunc</code> para semana?” — e a resposta certa vem da versão instalada, não de um blog.</p>
+
+<p>O catálogo está dividido por família, porque é assim que a memória funciona: quando você precisa
+“mexer num texto”, olha a tabela de texto; quando precisa “somar”, olha a de agregação. Cada linha tem o
+nome, o que devolve e um exemplo que roda no banco da padaria. Se você já sabe o que quer e só esqueceu
+o nome, o Ctrl+F resolve.</p>
+
+<p>O que esta página não cobre: funções de janela (<code>row_number</code>, <code>lag</code>,
+<code>sum over</code>), que têm página própria em <a href="ref-janelas.html">Funções de janela</a>; e a
+sintaxe das consultas, que está em <a href="ref-sql.html">A linguagem SQL</a>. Também não cobre função
+criada por você — isso é <code>create function</code>, assunto de outro nível.</p>
+
+<h2>2. O essencial em dez linhas</h2>
+
+<ol>
+  <li>Texto: <code>upper</code>, <code>lower</code>, <code>length</code>, <code>left</code>,
+  <code>replace</code>, <code>trim</code>, <code>concat_ws</code>, <code>split_part</code>.</li>
+  <li>Número: <code>round</code>, <code>ceil</code>, <code>floor</code>, <code>abs</code>,
+  <code>mod</code>, <code>power</code>.</li>
+  <li>Data: <code>now()</code>, <code>current_date</code>, <code>age</code>, <code>extract</code>,
+  <code>date_trunc</code>.</li>
+  <li>Agregação: <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>,
+  <code>max</code>.</li>
+  <li>Agregação de texto: <code>string_agg</code>; de lista, <code>array_agg</code>.</li>
+  <li>Nulo: <code>coalesce</code> troca o nulo por um valor; <code>nullif</code> cria nulo.</li>
+  <li><code>count(*)</code> conta linhas; <code>count(coluna)</code> conta valores não nulos.</li>
+  <li>Agregação não entra no <code>where</code>; ela vai no <code>select</code> ou no
+  <code>having</code>.</li>
+  <li>Dinheiro é <code>numeric</code>: <code>round</code> com duas casas só existe para ele.</li>
+  <li>Nulo contaminou a conta? <code>coalesce(valor, 0)</code> antes de somar.</li>
+</ol>
+
+<p>Funções se aninham, e é aí que a leitura fica difícil. <code>round(avg(preco), 2)</code> tem uma
+agregação dentro de uma função de número; <code>upper(left(nome, 4))</code> recorta e depois sobe a
+caixa. O jeito de ler é de dentro para fora, como uma conta de matemática: primeiro o colchete mais
+interno. Se a expressão tiver três níveis, vale quebrar em duas etapas com uma subconsulta — o banco não
+liga para a elegância, e quem lê o relatório agradece.</p>
+
+<p>Duas regras de leitura que evitam erro. A primeira: toda função recebe os argumentos entre parênteses,
+na ordem documentada, e devolve <strong>um</strong> valor — <code>upper('pão')</code> devolve
+<code>PÃO</code>. A segunda: função que recebe nulo, em geral, devolve nulo. <code>upper(null)</code> é
+nulo, <code>length(null)</code> é nulo, e uma soma com nulo no meio também vira nulo. Metade das
+surpresas com função nasce daí, e é o assunto da seção 5.</p>
+
+<h2>3. Anatomia de uma chamada</h2>
+
+<p>A forma é sempre a mesma, e os seis termos abaixo aparecem nas mensagens de erro quando algo sai
+errado.</p>
+
+<dl class="anatomy">
+<dt>função</dt>
+<dd>O nome da operação: <code>upper</code>, <code>round</code>, <code>date_trunc</code>.</dd>
+<dt>argumento</dt>
+<dd>O que vai entre parênteses, separado por vírgula. <code>round(preco, 2)</code> tem dois: o valor e
+o número de casas.</dd>
+<dt>retorno</dt>
+<dd>O tipo do que sai. <code>length</code> devolve <code>integer</code>; <code>round</code> devolve o
+mesmo tipo do número que recebeu.</dd>
+<dt>sobrecarga</dt>
+<dd>O mesmo nome com assinaturas diferentes: <code>round(numeric, int)</code> existe,
+<code>round(float8, int)</code> não. É a causa do erro <code>function … does not exist</code>.</dd>
+<dt>agregação</dt>
+<dd>Função que resume muitas linhas em uma: <code>sum</code>, <code>avg</code>,
+<code>count</code>.</dd>
+<dt>nulo</dt>
+<dd>O “sem valor”. Não é zero nem texto vazio, e quase toda função o propaga.</dd>
+</dl>
+
+<p>Nem tudo que parece função é função. <code>||</code> é operador, como <code>+</code>; <code>is
+null</code> é comparação; <code>between</code> é açúcar sintático. A diferença prática aparece na
+documentação e na mensagem de erro: operador não tem “assinatura de função”, e o erro fala de
+<code>operator does not exist</code> em vez de <code>function does not exist</code>. Para quem está
+começando, os dois se usam do mesmo jeito: nome, argumentos e um resultado.</p>
+
+<p>Uma distinção que confunde no começo: <code>now()</code> tem parênteses e <code>current_date</code>
+não. As duas são funções; a segunda é uma forma especial que o SQL permite sem parênteses. Vale para
+<code>current_date</code>, <code>current_user</code> e <code>current_timestamp</code>. O resultado é o
+mesmo das versões com parênteses.</p>
+
+<p>Para experimentar uma função, você não precisa de tabela. <code>select upper('pão');</code> roda
+sozinho e devolve <code>PÃO</code>: é um <code>select</code> sem <code>from</code>, e serve para testar
+qualquer chamada antes de colocá-la na consulta de verdade. É assim que se descobre, em segundos, se
+<code>round</code> aceita duas casas naquele tipo, se <code>age</code> devolve o que você espera e o que
+<code>coalesce</code> faz com dois nulos.</p>
+
+<h2>4. O que se usa todo dia</h2>
+
+<p>A primeira tabela é a de texto. Ela resolve acentuação de exibição, recorte, busca de pedaço e
+concatenação — as quatro coisas que aparecem em qualquer relatório.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Funções de texto</caption>
+<thead><tr><th>Função</th><th>O que devolve</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>upper</code> / <code>lower</code></td><td>tudo em maiúscula / minúscula</td><td><code>upper('pão')</code> → <code>PÃO</code></td></tr>
+<tr><td><code>initcap</code></td><td>primeira letra de cada palavra em maiúscula</td><td><code>initcap('pão de queijo')</code> → <code>Pão De Queijo</code></td></tr>
+<tr><td><code>length</code></td><td>número de caracteres (não de bytes)</td><td><code>length('Pão')</code> → 3</td></tr>
+<tr><td><code>left</code> / <code>right</code></td><td>os <em>n</em> primeiros / últimos caracteres</td><td><code>left('Bolo de fubá', 4)</code> → <code>Bolo</code></td></tr>
+<tr><td><code>substring</code></td><td>pedaço a partir de uma posição</td><td><code>substring('2026-11', 6, 2)</code> → <code>11</code></td></tr>
+<tr><td><code>position</code></td><td>posição de um trecho dentro do texto</td><td><code>position('quentinho' in 'pão quentinho')</code> → 5</td></tr>
+<tr><td><code>replace</code></td><td>troca todas as ocorrências</td><td><code>replace('pão', 'pão', 'broa')</code> → <code>broa</code></td></tr>
+<tr><td><code>trim</code></td><td>tira espaços das pontas</td><td><code>trim('  pão  ')</code> → <code>pão</code></td></tr>
+<tr><td><code>concat_ws</code></td><td>junta com separador, ignorando nulos</td><td><code>concat_ws(' / ', 'doce', 'salgado')</code> → <code>doce / salgado</code></td></tr>
+<tr><td><code>split_part</code></td><td>pedaço de um texto dividido</td><td><code>split_part('2026-11-20', '-', 2)</code> → <code>11</code></td></tr>
+<tr><td><code>||</code></td><td>concatena (operador, não função)</td><td><code>'pão' || ' quente'</code> → <code>pão quente</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um detalhe de <code>||</code> que aparece em relatório: ele converte número para texto sozinho.
+<code>'R$ ' || preco</code> funciona e devolve <code>R$ 18.50</code>, com ponto decimal — porque a
+conversão usa o formato do banco, não o do Brasil. Quem troca ponto por vírgula é o
+<code>to_char</code>, que formata número como texto e depende da configuração regional do banco; a
+alternativa é formatar na aplicação. O banco guarda número; a tela é que decide como mostrar.</p>
+
+<p>A segunda é a de número. Repare que todas operam sobre o valor que você passa, e que
+<code>round</code> aparece duas vezes — com uma e com duas casas. Quando o assunto é dinheiro, é esta
+tabela que vale.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Funções de número</caption>
+<thead><tr><th>Função</th><th>O que devolve</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>round</code></td><td>arredonda para o inteiro ou para <em>n</em> casas</td><td><code>round(8.825, 2)</code> → <code>8.83</code></td></tr>
+<tr><td><code>ceil</code></td><td>menor inteiro maior ou igual</td><td><code>ceil(8.1)</code> → 9</td></tr>
+<tr><td><code>floor</code></td><td>maior inteiro menor ou igual</td><td><code>floor(8.9)</code> → 8</td></tr>
+<tr><td><code>trunc</code></td><td>corta as casas, sem arredondar</td><td><code>trunc(8.829, 2)</code> → <code>8.82</code></td></tr>
+<tr><td><code>abs</code></td><td>valor sem sinal</td><td><code>abs(-3)</code> → 3</td></tr>
+<tr><td><code>mod</code></td><td>resto da divisão</td><td><code>mod(10, 3)</code> → 1</td></tr>
+<tr><td><code>power</code> / <code>sqrt</code></td><td>potência / raiz quadrada</td><td><code>power(2, 10)</code> → 1024</td></tr>
+<tr><td><code>greatest</code> / <code>least</code></td><td>o maior / o menor de uma lista</td><td><code>greatest(1, 5, 3)</code> → 5</td></tr>
+<tr><td><code>random</code></td><td>número entre 0 e 1</td><td><code>random()</code> → <code>0.42…</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A terceira tabela junta data, agregação e nulo, porque na prática eles aparecem na mesma consulta — o
+relatório do mês tem <code>date_trunc</code>, <code>sum</code> e <code>coalesce</code> na mesma
+linha.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Data, agregação e nulo</caption>
+<thead><tr><th>Função</th><th>O que devolve</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>now()</code></td><td>data e hora do início da transação</td><td><code>now()</code> → <code>2026-11-27 …</code></td></tr>
+<tr><td><code>current_date</code></td><td>o dia de hoje, sem hora</td><td><code>current_date</code> → <code>2026-11-27</code></td></tr>
+<tr><td><code>age</code></td><td>intervalo entre duas datas</td><td><code>age('2026-11-25', '2026-11-20')</code> → <code>5 days</code></td></tr>
+<tr><td><code>extract</code></td><td>um campo da data: ano, mês, dia</td><td><code>extract(day from date '2026-11-20')</code> → 20</td></tr>
+<tr><td><code>date_trunc</code></td><td>corta a data para o início do período</td><td><code>date_trunc('month', now())</code> → primeiro dia do mês</td></tr>
+<tr><td><code>to_char</code></td><td>formata data ou número como texto</td><td><code>to_char(now(), 'DD/MM/YYYY')</code></td></tr>
+<tr><td><code>count(*)</code></td><td>quantas linhas</td><td><code>count(*)</code> → 4 na tabela de produtos</td></tr>
+<tr><td><code>count(coluna)</code></td><td>quantos valores não nulos</td><td><code>count(email)</code> → 3</td></tr>
+<tr><td><code>sum</code> / <code>avg</code></td><td>soma / média dos valores não nulos</td><td><code>sum(estoque)</code> → 332</td></tr>
+<tr><td><code>min</code> / <code>max</code></td><td>menor / maior valor</td><td><code>max(preco)</code> → <code>18.50</code></td></tr>
+<tr><td><code>string_agg</code></td><td>junta os textos em uma linha</td><td><code>string_agg(nome, ' · ')</code></td></tr>
+<tr><td><code>coalesce</code></td><td>o primeiro argumento não nulo</td><td><code>coalesce(null, 'sem valor')</code> → <code>sem valor</code></td></tr>
+<tr><td><code>nullif</code></td><td>nulo quando os dois são iguais</td><td><code>nullif(1, 1)</code> → nulo</td></tr>
+<tr><td><code>filter (where …)</code></td><td>agrega só as linhas que passam</td><td><code>count(*) filter (where categoria = 'padaria')</code> → 2</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma função que merece exemplo próprio é a que junta várias linhas em um texto só. A padaria quer
+o cardápio em uma linha, separado por um ponto médio — e é exatamente isso que <code>string_agg</code>
+faz:</p>
+
+<pre class="term">loja=# select string_agg(nome, ' · ') as cardapio from produtos;
+                        cardapio
+---------------------------------------------------------
+Bolo de fubá · Café coado · Pão francês · Suco de laranja
+(1 row)</pre>
+
+<p>A ordem dos nomes, nesse exemplo, é a que o banco devolveu — e ordem não é garantida sem
+<code>order by</code> dentro da agregação. A forma <code>string_agg(nome, ' · ' order by nome)</code>
+resolve isso e é a que você usa em relatório. O separador é seu: vírgula, quebra de linha
+(<code>E'\n'</code>) ou o que a tela pedir.</p>
+
+<h2>5. Os detalhes que confundem</h2>
+
+<p>A primeira confusão é o <code>round</code> em cima de uma média. <code>avg(preco)</code> em uma coluna
+<code>numeric</code> devolve um número com dezesseis casas — a divisão não é exata. É por isso que o
+relatório mostra <code>8.8250000000000000</code> e o contador pede duas casas. A resposta é
+<code>round(avg(preco), 2)</code>, que dá <code>8.83</code>. Se você esquecer o <code>round</code> e
+tentar “consertar” na formatação, a diferença aparece na soma do mês.</p>
+
+<pre class="term">loja=# select avg(preco) as media from produtos;
+             media
+------------------
+8.8250000000000000
+(1 row)</pre>
+
+<p>A segunda é o <code>count</code>. <code>count(*)</code> conta linhas; <code>count(coluna)</code>
+conta valores não nulos naquela coluna. Na tabela de clientes da padaria os dois dão o mesmo número,
+porque todos têm e-mail — mas basta um cadastro sem e-mail para os números divergirem. Quando a
+pergunta é “quantos cadastros têm e-mail”, use <code>count(email)</code>; quando é “quantos clientes”,
+use <code>count(*)</code>.</p>
+
+<p>A terceira é o nulo nas agregações, e ela engana até quem já programa. <code>sum</code>,
+<code>avg</code>, <code>min</code> e <code>max</code> ignoram nulos — somam o que existe. Já uma
+<em>expressão</em> com nulo devolve nulo: <code>preco * quantidade</code> é nulo se qualquer um dos dois
+for nulo, e aí a soma daquela linha some da conta sem avisar. O conserto é
+<code>coalesce(quantidade, 0)</code> antes da multiplicação, ou resolver o nulo na origem.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que confunde, o certo e por quê</caption>
+<thead><tr><th>Você quer</th><th>O certo</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td>duas casas no dinheiro</td><td><code>round(valor, 2)</code></td><td>a coluna é <code>numeric</code>; o resultado continua numérico</td></tr>
+<tr><td>somar ignorando nulo</td><td><code>sum(coalesce(valor, 0))</code></td><td><code>sum</code> já ignora nulo, mas a expressão não</td></tr>
+<tr><td>contar cadastros com e-mail</td><td><code>count(email)</code></td><td><code>count(*)</code> conta linhas, com ou sem e-mail</td></tr>
+<tr><td>juntar nomes em uma linha</td><td><code>string_agg(nome, ', ')</code></td><td><code>concat</code> junta colunas, não linhas</td></tr>
+<tr><td>filtrar por soma</td><td><code>having sum(total) &gt; 30</code></td><td>agregação não pode ir no <code>where</code></td></tr>
+<tr><td>mês sem hora</td><td><code>date_trunc('month', data)</code></td><td><code>extract(month …)</code> devolve número, não data</td></tr>
+<tr><td>texto em maiúscula</td><td><code>upper(nome)</code></td><td><code>initcap</code> capitaliza cada palavra</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Sobre o <code>filter (where …)</code> da última tabela: ele é a forma de fazer duas contagens
+diferentes na mesma consulta, sem <code>case</code> e sem subconsulta. <code>count(*) filter (where
+categoria = 'padaria')</code> conta só as linhas de padaria; repetindo a expressão com outra condição,
+você tem o total por categoria em colunas separadas. É o truque que simplifica relatório de uma linha
+por dia, uma coluna por status.</p>
+
+<p>A quarta confusão é de nome parecido. <code>length</code> e <code>char_length</code> são a mesma
+função com dois nomes; <code>substring</code> e <code>substr</code> também. Já <code>concat</code> e
+<code>||</code> diferem no tratamento do nulo: <code>concat('pão', null)</code> devolve
+<code>pão</code>, enquanto <code>'pão' || null</code> devolve nulo. E <code>initcap</code> não é “tudo
+maiúsculo”: ele capitaliza cada palavra e deixa o resto minúsculo — <code>initcap('PÃO')</code> devolve
+<code>Pão</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Pares que parecem iguais e não são</caption>
+<thead><tr><th>Par</th><th>Diferença</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>length</code> / <code>char_length</code></td><td>sinônimos: mesma função, dois nomes</td><td><code>length('Pão')</code> = 3</td></tr>
+<tr><td><code>concat</code> / <code>||</code></td><td><code>concat</code> ignora nulo; <code>||</code> propaga</td><td><code>concat('a', null)</code> → <code>a</code></td></tr>
+<tr><td><code>round</code> / <code>trunc</code></td><td>arredonda / corta</td><td><code>round(8.829, 2)</code> = 8.83; <code>trunc</code> = 8.82</td></tr>
+<tr><td><code>coalesce</code> / <code>nullif</code></td><td>troca nulo por valor / troca valor por nulo</td><td><code>nullif(1, 1)</code> → nulo</td></tr>
+<tr><td><code>extract</code> / <code>date_trunc</code></td><td>número do campo / data cortada</td><td><code>extract(month …)</code> = 11</td></tr>
+<tr><td><code>count(*)</code> / <code>count(col)</code></td><td>linhas / valores não nulos</td><td><code>count(email)</code> = 3</td></tr>
+<tr><td><code>now()</code> / <code>current_date</code></td><td>data e hora / só o dia</td><td><code>current_date</code> → <code>2026-11-27</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>6. Erros e mensagens</h2>
+
+<p><code>function round(double precision, integer) does not exist</code> é o erro mais instrutivo da
+família: o nome existe, mas não com aqueles tipos. A assinatura com duas casas só aceita
+<code>numeric</code>. O conserto é converter — <code>round(valor::numeric, 2)</code> — ou guardar o
+valor como <code>numeric</code> desde a criação da tabela, que é o certo para dinheiro.</p>
+
+<p><code>function upper(text, integer) does not exist</code> é o mesmo problema por outro motivo: você
+passou um argumento a mais. A mensagem lista os tipos entre parênteses, e é isso que você compara com a
+documentação. Errar a quantidade de argumentos é comum com <code>substring</code> (que aceita duas ou
+três formas) e <code>to_char</code> (valor e formato).</p>
+
+<p><code>aggregate functions are not allowed in WHERE</code> acontece quando a soma entra no filtro:
+<code>where sum(total) &gt; 30</code>. A agregação só existe depois do agrupamento, então o lugar dela é
+o <code>having</code>. A mensagem não sugere o conserto, mas o conserto é sempre esse.</p>
+
+<p>Quando a mensagem de função não fizer sentido, há um caminho mais rápido que a internet:
+<code>\df</code> com o nome, no <code>psql</code>, mostra as assinaturas; <code>\df+</code> mostra até o
+código-fonte das funções internas. E, em SQL puro, a vista <code>pg_proc</code> guarda todas — é dela que
+o <code>\df</code> lê. Para o dia a dia, saber que “a função existe, mas não com esses tipos” é o que a
+mensagem quer dizer já resolve nove em cada dez casos.</p>
+
+<p><code>column "produtos.nome" must appear in the GROUP BY clause</code> é o par do anterior: você
+agrupou por categoria e pediu nome sem agregar. Escolha uma das saídas — agrupar por nome também, ou
+usar uma agregação como <code>min(nome)</code>. E, se o resultado vier nulo sem explicação, desconfie de
+<code>coalesce</code> faltando: nulo em expressão contamina a conta inteira.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>Nas duas caixas, o código inicial é uma consulta que já roda — só não responde à pergunta. Leia
+antes de mexer: ele mostra quais colunas existem e qual é o filtro. O seu trabalho é trocar a lista de
+colunas por chamadas de função, mantendo <code>from</code> e <code>where</code> como estão. Se o
+resultado não bater com a meta, o erro costuma estar no nome da função ou no número de argumentos.</p>
+
+<p>A primeira caixa mostra três funções de texto na mesma consulta. O código inicial devolve o nome como
+está; a meta pede o nome em maiúsculas e o número de letras, que é 12 para “Bolo de fubá”.</p>
+
+<div class="trypg" data-goal="texto:BOLO DE FUBÁ;;texto:12">
+  <p class="try-task">Mostre o produto 3 com o nome em maiúsculas, o número de letras e os quatro
+  primeiros caracteres. Use <code>upper</code>, <code>length</code> e <code>left</code>.</p>
+<pre class="sql">select nome, preco
+from produtos
+where id = 3;</pre>
+<pre class="out">
+nome         | preco
+-------------+------
+Bolo de fubá | 18.50
+(1 row)
+</pre>
+<pre class="solucao">select upper(nome) as maiusculo,
+       length(nome) as letras,
+       left(nome, 4) as recorte
+from produtos
+where id = 3;</pre>
+</div>
+
+<p>Repare que o <code>as</code> só dá nome à coluna da resposta — <code>maiusculo</code>,
+<code>letras</code>, <code>recorte</code> — e que a função não mudou nada na tabela. Função de texto é
+leitura: o dado continua como estava, e a transformação existe só na resposta.</p>
+
+<p>A segunda caixa é o arredondamento da média. O código inicial devolve a média crua, com dezesseis
+casas; a meta pede <code>8.83</code>.</p>
+
+<div class="trypg" data-goal="texto:8.83">
+  <p class="try-task">Calcule a média de preço dos produtos com duas casas decimais. A consulta inicial
+  devolve a média crua.</p>
+<pre class="sql">select avg(preco) as media
+from produtos;</pre>
+<pre class="out">
+             media
+------------------
+8.8250000000000000
+(1 row)
+</pre>
+<pre class="solucao">select round(avg(preco), 2)
+  as media
+from produtos;</pre>
+</div>
+
+<p>A média sai <code>8.825</code> e o <code>round</code> com duas casas devolve <code>8.83</code> — o
+terceiro decimal é 5, então arredonda para cima. Se você precisasse cortar em vez de arredondar, a
+função seria <code>trunc</code>, e o resultado seria <code>8.82</code>. A diferença de um centavo é
+exatamente o tipo de coisa que o contador encontra no fim do mês.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>A família numérica tem aula própria, com a história do centavo que sobra:
+<a href="funcoes-numericas.html">Funções numéricas</a>. Para agrupar e resumir, o caminho é
+<a href="agrupando-por-varios.html">agrupando com GROUP BY</a> e
+<a href="select-colunas.html">Escolhendo colunas</a>, que explica o <code>as</code>.</p>
+
+<p>Para as funções que numeram e comparam linhas dentro de um grupo, <a href="ref-janelas.html">Funções
+de janela</a>. Para escolher o tipo certo de cada coluna antes de chamar a função,
+<a href="ref-tipos.html">Tipos</a>. E, para lembrar a ordem das cláusulas quando a agregação brigar com
+o filtro, <a href="ref-sql.html">A linguagem SQL</a>.</p>
+
+<p>Vale conhecer também o caminho inverso: transformar texto em data. <code>'2026-11-20'::date</code>
+é conversão de tipo, não função; e <code>to_date('20/11/2026', 'DD/MM/YYYY')</code> existe para quando o
+texto vem no formato brasileiro e não no ISO. O detalhe é que <code>to_date</code> obedece à máscara e
+reclama quando o dia não existe: para <code>31/02/2026</code> a mensagem é <code>date/time field value
+out of range</code>. O banco avisa — só não diz que o problema começou no formulário que aceitou a data
+errada.</p>
+
+<h2>Resumo</h2>
+
+<p>Função é operação com nome, e o PostgreSQL traz todas as que uma padaria precisa: texto
+(<code>upper</code>, <code>length</code>, <code>left</code>, <code>replace</code>,
+<code>concat_ws</code>), número (<code>round</code>, <code>ceil</code>, <code>floor</code>,
+<code>trunc</code>, <code>abs</code>), data (<code>now</code>, <code>current_date</code>,
+<code>age</code>, <code>extract</code>, <code>date_trunc</code>) e agregação (<code>count</code>,
+<code>sum</code>, <code>avg</code>, <code>min</code>, <code>max</code>, <code>string_agg</code>).</p>
+
+<p>As armadilhas vêm em três grupos: nulo contamina expressão (<code>coalesce</code> resolve),
+agregação não entra no <code>where</code> (vai no <code>having</code>) e o <code>round</code> com casas
+só existe para <code>numeric</code> — dinheiro é <code>numeric</code>. Com essas três, o resto é
+consultar a tabela e conferir o resultado contra o que a padaria sabe.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

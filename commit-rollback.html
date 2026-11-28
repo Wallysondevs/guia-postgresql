@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>COMMIT e ROLLBACK | Guia PostgreSQL</title>
+<meta name="description" content="COMMIT e ROLLBACK no PostgreSQL: o que cada um publica e desfaz, até onde o rollback alcança, a transação implícita de cada comando e o que ele não consegue desfazer.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>COMMIT e <span class="hl">ROLLBACK</span></h1>
+<p class="intro">A Ana corrigiu o preço do pão no sistema da padaria, apertou o botão e foi tomar café. No dia
+seguinte, descobriu que o pão devia ser 1,10 e não 1,00. “Desfaz”, ela pediu. Não tinha como: o programa
+havia confirmado. A aula <em>Transações</em> mostrou como abrir e fechar um grupo de comandos; esta aula
+olha para os dois botões que fecham esse grupo — <code>commit</code>, que publica, e <code>rollback</code>,
+que joga fora — e responde a pergunta que ninguém faz a tempo: <strong>até onde cada um alcança?</strong>
+A resposta tem surpresas: o rollback desfaz até a criação de uma tabela, mas não devolve o número de
+sequência que já foi usado.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que o <code>commit</code> publica e por que ele não tem volta.</li>
+  <li>O que o <code>rollback</code> desfaz — inclusive estrutura de tabela.</li>
+  <li>Que cada comando solto já é uma transação de uma linha só.</li>
+  <li>O que o rollback <em>não</em> alcança: sequências, arquivos, e-mail e o que outra sessão confirmou.</li>
+  <li>Que cada transação é uma caixa fechada e o commit de antes não se desfaz.</li>
+  <li>Por que espaço em disco não volta com rollback e quais comandos não rodam dentro de transação.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a caneta e o lápis</h2>
+
+<p>Enquanto uma transação está aberta, tudo o que você escreve é lápis. Dá para apagar com a borracha —
+o <code>rollback</code> — e o caderno volta a ser o que era. O <code>commit</code> é o momento em que a
+Ana passa a caneta: a partir dali, o que está escrito está escrito. Não existe borracha para caneta no
+banco de dados, e isso não é limitação de quem fez o programa: é a garantia que faz o banco ser confiável.
+Se houvesse um “desfazer” depois do commit, uma venda confirmada poderia desaparecer horas depois, e
+ninguém poderia confiar no caixa.</p>
+
+<p>Por isso o desfazer depois do commit tem outro nome: <strong>conserto</strong>. O que a Ana podia fazer
+era rodar um segundo comando que devolvesse o preço ao valor antigo — o que exige saber qual era o valor
+antigo. Numa tabela com histórico, dá para consultar. Sem histórico, o valor está perdido, e a única saída
+é perguntar para quem lembra. Bancos de dados não têm memória do que passou; eles têm o estado atual, e o
+commit é o que transforma uma mudança em estado.</p>
+
+<p>Isso explica por que a recomendação de operação perigosa é sempre a mesma: antes de um
+<code>update</code> sem <code>where</code> ou de um <code>delete</code> grande, abra a transação, rode,
+confira com um <code>select</code> e só então decida entre confirmar e desfazer. A decisão tem de ser
+tomada enquanto ainda é lápis.</p>
+
+<h2>2. COMMIT: publicar e virar a página</h2>
+
+<p><code>commit</code> faz três coisas de uma vez. Primeiro, publica: tudo o que foi feito desde o
+<code>begin</code> passa a valer para todas as sessões, de uma vez só. Segundo, libera: as travas que a
+transação segurava sobre as linhas e tabelas são soltas, e quem estava esperando pode entrar. Terceiro,
+apaga o rascunho: não há mais como voltar.</p>
+
+<p>A palavra tem apelidos. <code>end</code> faz exatamente o mesmo, e o PostgreSQL responde com a etiqueta
+<code>COMMIT</code> — é o que se vê numa sessão real:</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=*# update produtos set estoque = 1 where id = 1;
+UPDATE 1
+loja=*# end;
+COMMIT
+loja=#</pre>
+
+<p>O mesmo vale para o caminho inverso: <code>abort</code> é sinônimo de <code>rollback</code> e devolve a
+etiqueta <code>ROLLBACK</code>. São palavras mais curtas para quem digita muito no terminal, e aparecem
+em código antigo. Não muda nada no comportamento.</p>
+
+<p>Outro detalhe que tranquiliza: chamar <code>commit</code> sem nenhuma transação aberta não é erro. O
+banco responde <code>COMMIT</code> e segue a vida, porque na prática <em>sempre</em> há uma transação —
+mais sobre isso na seção 4. O que não dá para fazer é confirmar o que já foi confirmado e esperar que o
+banco se lembre do estado anterior: ele não guarda esse estado.</p>
+
+<p>Quando o <code>commit</code> responde, a mudança já está segura no disco. O PostgreSQL escreve um
+registro no <em>WAL</em> (o diário que todo banco sério tem) e espera o disco confirmar antes de dizer
+“pronto”. É por isso que um commit pode levar alguns milissegundos mesmo quando o comando foi instantâneo:
+o banco está esperando o hardware. Existe uma configuração, <code>synchronous_commit</code>, que permite
+relaxar essa espera em troca de velocidade — e o preço é justamente o que a Ana queria: numa queda de
+energia, o último commit pode não estar lá.</p>
+
+<dl class="anatomy">
+<dt>commit</dt>
+<dd>Publica tudo o que foi feito desde o <code>begin</code>, libera as travas e encerra a transação. Não
+tem volta.</dd>
+<dt>end</dt>
+<dd>Sinônimo de <code>commit</code>. A resposta do banco é a mesma etiqueta <code>COMMIT</code>.</dd>
+<dt>rollback</dt>
+<dd>Descarta tudo o que foi feito desde o <code>begin</code>, inclusive tabelas e índices criados no
+caminho.</dd>
+<dt>abort</dt>
+<dd>Sinônimo de <code>rollback</code>. Responde <code>ROLLBACK</code>.</dd>
+<dt>begin</dt>
+<dd>Abre a transação. É a fronteira que o rollback respeita: ele volta até aqui, e não além.</dd>
+<dt>transação implícita</dt>
+<dd>O <code>begin</code> e o <code>commit</code> automáticos em volta de cada comando solto.</dd>
+</dl>
+
+<h2>3. ROLLBACK: desfazer e voltar atrás</h2>
+
+<p><code>rollback</code> descarta tudo o que foi feito desde o último <code>begin</code> daquela sessão.
+Não é um “desfazer o último comando”: é um “desfazer a transação inteira”. Se você fez dez
+<code>update</code> antes, os dez vão embora juntos, mesmo que nove estivessem perfeitos. É o preço da
+atomicidade: ou o grupo todo vale, ou nada dele vale.</p>
+
+<p>O alcance engana quem vem de outros bancos. No PostgreSQL, o rollback desfaz também a
+<strong>estrutura</strong> — criação de tabela, alteração de coluna, índice novo. A caixa começa criando a
+tabela <code>reservas</code> direto, sem transação, e a missão é criar dentro de uma transação e desfazer:
+no fim, a tabela não pode existir.</p>
+
+<div class="trypg" data-goal="conta:select * from pg_tables where tablename = 'reservas'=0;;texto:ROLLBACK">
+  <p class="try-task">Crie a tabela <code>reservas</code> dentro de uma transação e desfaça no fim. A
+  consulta a <code>pg_tables</code> tem de voltar com zero linhas — a tabela não pode ficar.</p>
+<pre class="sql">create table reservas (
+  id int primary key,
+  nome text not null);
+select count(*) from pg_tables
+ where tablename = 'reservas';</pre>
+<pre class="out">
+CREATE TABLE
+count
+-----
+    1
+(1 row)
+</pre>
+<pre class="solucao">begin;
+create table reservas (
+  id int primary key,
+  nome text not null);
+rollback;
+select count(*) from pg_tables
+ where tablename = 'reservas';</pre>
+</div>
+
+<p>A primeira versão responde <code>1</code>: a tabela ficou, para sempre. A segunda responde
+<code>0</code>, e o <code>CREATE TABLE</code> que apareceu na tela some como se nunca tivesse existido.
+Isso é o que se chama de <em>DDL transacional</em>, e é uma das razões de o PostgreSQL ser tão usado em
+migração de esquema: dá para rodar cinco <code>alter table</code> dentro de um <code>begin</code> e, se o
+terceiro falhar, o banco volta ao esquema anterior sem ninguém precisar escrever o script de volta. Em
+vários bancos isso não funciona, e o script de “desfazer” é escrito à mão.</p>
+
+<p>O rollback também é a saída para a transação condenada: quando um comando dá erro dentro de uma
+transação, o PostgreSQL recusa todos os seguintes com <code>current transaction is aborted, commands
+ignored until end of transaction block</code>. A única porta é o <code>rollback</code> — ou um
+<code>savepoint</code>, que é o assunto da próxima aula. E, se a conexão cair no meio, o servidor faz o
+rollback sozinho: transação pertence à conexão, e conexão morta não confirma nada.</p>
+
+<h2>4. A transação implícita de cada comando</h2>
+
+<p>Aqui está o conceito que resolve metade das dúvidas de quem está começando. Quando você manda um
+comando solto — sem <code>begin</code> —, o banco abre uma transação só para ele, executa e confirma.
+<code>begin</code> … <code>commit</code> acontecem dentro do próprio comando, invisíveis. Por isso o
+comando anterior “ficou gravado” mesmo sem você ter pedido nada: ele foi confirmado antes de o próximo
+chegar.</p>
+
+<p>A consequência prática é boa: <strong>um comando que falha não deixa nada pela metade</strong>. Se um
+<code>update</code> deve mudar quatro linhas e a terceira viola uma regra, o banco desfaz as duas
+primeiras. Não existe “três linhas mudadas e uma recusada”.</p>
+
+<pre class="term">loja=# update produtos set preco = preco - 10;
+ERROR:  new row for relation "produtos" violates check constraint "produtos_preco_check"
+DETAIL:  Failing row contains (1, Pão francês, padaria, -9.10, 200).
+loja=# select nome, preco from produtos order by id;
+nome            | preco
+----------------+-------
+Pão francês     |  0.90
+Café coado      |  6.00
+Bolo de fubá    | 18.50
+Suco de laranja |  9.90
+(4 rows)</pre>
+
+<p>O comando tentou baixar dez reais de cada produto; o pão francês custa 0,90 e ficaria com preço
+negativo, o que a regra da tabela proíbe. O banco recusou o comando inteiro, e nenhum preço mudou — nem o
+do café, que nada tinha a ver com o problema. A mensagem <code>violates check constraint</code> diz qual
+regra foi quebrada, e o <code>DETAIL</code> mostra a linha recusada, com o valor que ela teria. É o tipo de
+erro que se lê em dois segundos e evita meia hora de investigação.</p>
+
+<p>Junte as duas ideias e você tem os três níveis de proteção. O <em>comando</em> é atômico por conta
+própria: falhou, nada dele fica. A <em>transação</em> é atômica quando você escreve <code>begin</code>:
+falhou um, nada do grupo fica. E a <em>sessão</em> também protege: se a conexão morre, tudo o que estava
+aberto é desfeito. O que não existe é atomicidade entre duas transações separadas — e é justamente aí que
+mora o dinheiro que some.</p>
+
+<h2>5. O que o rollback não alcança</h2>
+
+<p>O rollback desfaz dados, desfaz estrutura, mas não desfaz tudo. Quatro coisas escapam, e cada uma já
+causou um relatório errado na vida de alguém.</p>
+
+<p>A primeira são as <strong>sequências</strong>. O <code>serial</code> e o <code>generated as identity</code>
+usam um contador que entrega números sem pedir licença a ninguém, e esse contador não volta atrás. Se você
+insere um produto e desfaz, o número foi usado e queimado. A caixa demonstra com o banco da padaria: os
+produtos vão até o id 4, então a broa desfeita ocupa o 5, e a rosca — que fica — recebe o 6.</p>
+
+<div class="trypg" data-goal="texto:6 | Rosca">
+  <p class="try-task">Cadastre a broa dentro de uma transação e desfaça. Depois cadastre a rosca de
+  verdade. O id da rosca tem de ser 6 — a sequência não devolve o número 5.</p>
+<pre class="sql">insert into produtos
+  (nome, categoria, preco)
+values ('Broa', 'padaria',
+        5.00);
+select max(id) from produtos;</pre>
+<pre class="out">
+INSERT 0 1
+max
+---
+  5
+(1 row)
+</pre>
+<pre class="solucao">begin;
+insert into produtos
+  (nome, categoria, preco)
+values ('Broa', 'padaria',
+        5.00);
+rollback;
+insert into produtos
+  (nome, categoria, preco)
+values ('Rosca', 'padaria',
+        6.00);
+select id, nome from produtos
+ where nome = 'Rosca';</pre>
+</div>
+
+<p>O buraco no id é normal e não deve ser consertado. O contador é feito para não precisar de trava: dois
+programas podem pedir número ao mesmo tempo e cada um recebe um diferente. Se ele voltasse atrás no
+rollback, dois programas poderiam receber o mesmo número — e aí a chave primária estoura. Quem se
+incomoda com buracos costuma tentar “renumerar” a tabela depois, e essa é uma das piores ideias em banco
+de dados: qualquer referência guardada em outro lugar (uma nota fiscal, um e-mail, um link) passa a
+apontar para o registro errado.</p>
+
+<p>A segunda coisa que o rollback não alcança é o <strong>mundo fora do banco</strong>. Se o programa
+mandou o e-mail de confirmação e depois deu rollback, o e-mail foi. Se gravou o arquivo da nota no disco,
+o arquivo está lá. O banco não tem como desfazer o que não é dele, e essa assimetria é o motivo de a
+ordem importar: efeito externo deve vir <em>depois</em> do commit, nunca antes.</p>
+
+<p>A terceira é o que <strong>outra sessão já confirmou</strong>. O rollback desfaz a sua transação, não a
+do vizinho. Se você leu um valor que outra pessoa confirmou no meio do seu trabalho e decidiu não gravar,
+o valor do vizinho continua publicado. E a quarta é o <strong>tempo</strong>: o rollback não volta o banco
+para “como estava às dez da manhã”. Ele só descarta o que a sua transação ainda não tinha publicado.</p>
+
+<h2>6. Cada transação é uma caixa fechada</h2>
+
+<p>Um erro comum é achar que o rollback “volta tudo”. Ele volta só a caixa atual — a transação aberta
+naquele momento. O que foi confirmado antes, numa transação anterior, já saiu da caixa e não tem mais
+como ser descartado. A caixa abaixo deixa isso à vista: um produto confirmado e outro desfeito.</p>
+
+<div class="trypg" data-goal="conta:select * from produtos where nome = 'Sonho'=1;;conta:select * from produtos where nome = 'Cuca'=0">
+  <p class="try-task">Cadastre o sonho e confirme. Depois abra outra transação, cadastre a cuca e desfaça.
+  No fim o sonho tem de existir e a cuca não.</p>
+<pre class="sql">begin;
+insert into produtos
+  (nome, categoria, preco)
+values ('Sonho', 'padaria',
+        7.00);
+insert into produtos
+  (nome, categoria, preco)
+values ('Cuca', 'padaria',
+        8.00);
+rollback;
+select nome from produtos
+ where nome in ('Sonho', 'Cuca');</pre>
+<pre class="out">
+BEGIN
+INSERT 0 1
+INSERT 0 1
+ROLLBACK
+nome
+----
+(0 rows)
+</pre>
+<pre class="solucao">begin;
+insert into produtos
+  (nome, categoria, preco)
+values ('Sonho', 'padaria',
+        7.00);
+commit;
+begin;
+insert into produtos
+  (nome, categoria, preco)
+values ('Cuca', 'padaria',
+        8.00);
+rollback;
+select nome from produtos
+ where nome in ('Sonho', 'Cuca');</pre>
+</div>
+
+<p>Na versão quebrada, os dois inserts estão na mesma transação e o rollback leva os dois: a consulta não
+devolve linha nenhuma. Na solução, o <code>commit</code> do sonho fecha a primeira caixa, e o
+<code>rollback</code> só esvazia a segunda, onde estava a cuca. A lição é de desenho, não de sintaxe:
+coloque dentro do mesmo <code>begin</code> apenas o que precisa ser confirmado ou desfeito junto.</p>
+
+<p>Isso também explica por que transação longa é problema. Uma transação aberta por horas segura travas,
+impede a limpeza de linhas antigas e faz o banco crescer. O limite saudável é a duração de uma operação
+de negócio — uma venda, uma importação de arquivo, uma transferência —, não o dia inteiro de trabalho. Se
+o programa abre transação e vai pedir confirmação ao usuário, alguém vai deixar aquilo aberto no fim de
+semana.</p>
+
+<h2>7. Espaço, vacuum e o que não roda dentro de transação</h2>
+
+<p>O rollback devolve os dados, mas não devolve o espaço em disco. As linhas que você inseriu e desfez
+ficaram marcadas como mortas no arquivo; o lugar só é reaproveitado quando o <code>vacuum</code> passa. Em
+tabela pequena isso é irrelevante; em tabela de milhões de linhas, um <code>delete</code> gigante desfeito
+deixa o arquivo do mesmo tamanho. As aulas de <em>Vacuum</em> e de <em>Bloat</em> voltam ao assunto — por
+enquanto, guarde a frase: <strong>rollback desfaz dado, não desfaz tamanho</strong>.</p>
+
+<p>Existe ainda uma família de comandos que se recusa a rodar dentro de uma transação, porque a natureza
+deles é outra. Os dois mais comuns no dia a dia:</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=*# vacuum;
+ERROR:  VACUUM cannot run inside a transaction block
+loja=!# rollback;
+ROLLBACK
+loja=# begin;
+BEGIN
+loja=*# create index concurrently produtos_nome_idx on produtos (nome);
+ERROR:  CREATE INDEX CONCURRENTLY cannot run inside a transaction block
+loja=!# rollback;
+ROLLBACK</pre>
+
+<p>O <code>vacuum</code> precisa enxergar o banco inteiro e trabalhar fora do retrato que a transação
+congela; o <code>create index concurrently</code> faz o serviço em etapas, com commits no meio, para não
+travar a tabela enquanto o índice é construído. <code>create database</code> também não entra — o
+PostgreSQL responde <code>CREATE DATABASE cannot run inside a transaction block</code>. Ou seja: a regra
+“envolva tudo em begin” tem exceções, e elas são justamente os comandos de manutenção, que você roda
+sozinho, de preferência fora do horário de pico.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O programa deu erro e o dado ficou pela metade</p>
+<p>Quase sempre são dois comandos soltos em vez de uma transação: o primeiro virou uma transação implícita
+e foi confirmado, o segundo falhou e não deixou nada. O conserto é envolver o par em <code>begin</code> e
+<code>commit</code>, como a aula de transações mostrou com a transferência. O sintoma clássico é o estoque
+baixado sem a venda registrada.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Depois do rollback, os ids ficaram com buracos</p>
+<p>É a sequência fazendo o trabalho dela: o número foi entregue, não volta, e o próximo insert pega o
+seguinte. Não renumere a tabela nem tente “aproveitar” o buraco com um insert de id fixo — isso cria
+colisão mais cedo ou mais tarde. Buraco em id é sinal de saúde, não de defeito.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O rollback resolveu o erro e o banco ficou lento</p>
+<p>Transação longa ou grande volume desfeito deixa linhas mortas para o <code>vacuum</code> limpar. Se o
+banco não tem autovacuum ativo ou a transação ficou aberta por horas, o espaço não é reaproveitado e as
+consultas ficam mais lentas. O caminho é conferir as transações abertas, encerrar as esquecidas e deixar o
+<code>vacuum</code> rodar.</p>
+</div>
+
+<h2>9. Duas tabelas e um exercício</h2>
+
+<p>A primeira tabela é o resumo do alcance. Ela responde, para cada tipo de coisa, se o
+<code>rollback</code> resolve ou se só um segundo comando resolve.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que o rollback alcança</caption>
+<thead><tr><th>O que aconteceu</th><th>O rollback desfaz?</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td>Linhas inseridas, alteradas ou apagadas na transação</td><td>Sim</td><td>É o caso básico; o rascunho é descartado</td></tr>
+<tr><td>Tabela criada, coluna alterada, índice novo</td><td>Sim</td><td>No PostgreSQL a estrutura também é transacional</td></tr>
+<tr><td>Número entregue pela sequência (<code>serial</code>)</td><td>Não</td><td>O contador não volta, para não repetir número</td></tr>
+<tr><td>E-mail enviado, arquivo gravado, API chamada</td><td>Não</td><td>Está fora do banco; o banco não manda desfazer</td></tr>
+<tr><td>O que outra sessão já confirmou</td><td>Não</td><td>Cada transação é dona do próprio rascunho</td></tr>
+<tr><td>Espaço em disco ocupado pelas linhas</td><td>Não</td><td>Quem devolve é o <code>vacuum</code>, depois</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A segunda tabela lista os comandos que o PostgreSQL recusa dentro de um bloco de transação. Vale
+conhecer porque o erro aparece em script de manutenção e assusta sem motivo.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Comandos que precisam rodar fora de uma transação</caption>
+<thead><tr><th>Comando</th><th>Mensagem</th></tr></thead>
+<tbody>
+<tr><td><code>vacuum</code></td><td><code>VACUUM cannot run inside a transaction block</code></td></tr>
+<tr><td><code>create index concurrently</code></td><td><code>CREATE INDEX CONCURRENTLY cannot run inside a transaction block</code></td></tr>
+<tr><td><code>create database</code></td><td><code>CREATE DATABASE cannot run inside a transaction block</code></td></tr>
+<tr><td><code>drop database</code></td><td><code>DROP DATABASE cannot run inside a transaction block</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício fecha com o gesto mais importante da aula. A Ana mudou o preço do pão para 1,00, conferiu que
+estava tudo certo e se arrependeu — quer o preço antigo de volta. Falta a palavra que fecha a transação
+jogando o trabalho fora.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a transação</p>
+<div class="ex-code">begin;
+update produtos set preco = 1.00
+ where id = 1;
+<input data-answer="rollback|ROLLBACK|Rollback">;
+select preco from produtos where id = 1;</div>
+<p class="ex-dica">Dica: é a palavra que desfaz tudo desde o <code>begin</code>. O sinônimo curto dela,
+com quatro letras, é <code>abort</code>.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>Três perguntas sobre o que mais confunde: o que o commit garante, o que acontece quando um comando
+falha sozinho e o que o rollback não traz de volta.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>commit</code> faz?</p>
+<label><input type="radio" name="q1"> guarda uma cópia do estado anterior, para desfazer depois</label>
+<label><input type="radio" name="q1"> publica a transação, libera as travas e encerra o rascunho</label>
+<label><input type="radio" name="q1"> apaga os dados da transação, como o rollback</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Um único <code>update</code>, sem <code>begin</code>,
+falha no meio por violar uma regra. O que fica no banco?</p>
+<label><input type="radio" name="q2"> nada do comando: cada comando é uma transação e é desfeito inteiro</label>
+<label><input type="radio" name="q2"> as linhas que já tinham sido alteradas antes do erro</label>
+<label><input type="radio" name="q2"> o banco fica travado até alguém rodar commit</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">3. Depois de um rollback, o que <em>não</em> volta ao que
+era?</p>
+<label><input type="radio" name="q3"> as linhas inseridas na transação</label>
+<label><input type="radio" name="q3"> a tabela criada dentro da transação</label>
+<label><input type="radio" name="q3"> o número de sequência já entregue a uma linha</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>commit</code> publica a transação, libera as travas e apaga o rascunho: depois dele só existe
+conserto, não desfazer. <code>rollback</code> descarta tudo o que foi feito desde o último
+<code>begin</code> da sessão — inclusive tabelas e índices criados no caminho, porque no PostgreSQL a
+estrutura também é transacional. Os sinônimos são <code>end</code> para confirmar e <code>abort</code>
+para desfazer, e chamar qualquer um dos dois sem transação aberta não é erro. Cada comando solto já é uma
+transação de uma linha só, e é por isso que um comando que falha não deixa nada pela metade. O rollback
+não alcança as sequências (o número queimado fica queimado), não desfaz efeito fora do banco, não mexe no
+que outra sessão confirmou e não devolve espaço em disco. Cada transação é uma caixa fechada: o commit de
+antes não se desfaz. E alguns comandos, como <code>vacuum</code> e <code>create index concurrently</code>,
+nem entram numa transação. Na próxima aula, a Ana aprende a desfazer só um pedaço, com o
+<code>savepoint</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

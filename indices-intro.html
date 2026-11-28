@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Índices | Guia PostgreSQL</title>
+<meta name="description" content="O que é um índice no PostgreSQL, para que ele serve, como criar com CREATE INDEX, como ver no psql e por que o planejador ignora o índice numa tabela pequena.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Índices</span></h1>
+<p class="intro">O catálogo da padaria cresceu. O que era uma lista de quatro produtos virou um
+cadastro com mil nomes, importado do sistema antigo. A Ana reparou numa coisa estranha: procurar o
+“Pão 500” demorava, e procurar o “Pão 1” também — como se o banco lesse a lista inteira todas as
+vezes. Ele lê mesmo. Nesta aula ela descobre o que é um índice, cria o primeiro com
+<code>create index</code>, vê o plano da consulta mudar de <code>Seq Scan</code> para
+<code>Index Scan</code>, entende por que a tabela pequena continua sendo varrida e mede o preço que
+todo índice cobra: espaço em disco e trabalho a cada linha gravada.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um índice, com a analogia que vale para qualquer banco.</li>
+  <li>Como criar um índice com <code>create index</code> e como dar nome a ele.</li>
+  <li>Como ver os índices de uma tabela no <code>psql</code> e no catálogo.</li>
+  <li>O que muda no plano: <code>Seq Scan</code>, <code>Index Scan</code> e <code>Bitmap Index Scan</code>.</li>
+  <li>Por que uma tabela de quatro linhas não usa índice nem quando ele existe.</li>
+  <li>O custo de manter índice: espaço e tempo de escrita.</li>
+  <li>Quando o índice não resolve — e como descobrir isso antes de criar mais um.</li>
+</ul>
+</div>
+
+<h2>1. A cena: procurar um pão em mil</h2>
+
+<p>A consulta é a mais simples do mundo: encontrar o produto pelo nome.</p>
+
+<pre class="file" data-file="busca.sql">select * from catalogo where nome = 'Pão 500';</pre>
+
+<p>Sem índice, o PostgreSQL não tem como saber onde está o “Pão 500”. Ele faz o que se chama de
+varredura sequencial: lê a tabela do começo ao fim, testa a condição em cada linha e devolve as que
+casam. Para quatro linhas, isso é instantâneo. Para mil, ainda é rápido — mas o trabalho cresceu mil
+vezes, e cresce na mesma proporção quando a tabela dobrar. É o tipo de problema que ninguém nota no
+começo e que dói quando o sistema está em produção.</p>
+
+<p>A saída do comando <code>explain</code> mostra essa escolha na primeira palavra do plano. Quando
+aparece <code>Seq Scan</code>, o banco está varrendo; quando aparece <code>Index Scan</code>, ele
+achou um atalho. A aula de <code>EXPLAIN</code> ensina a ler o plano inteiro; aqui vamos usar só a
+primeira linha, como termômetro.</p>
+
+<h2>2. O que é um índice</h2>
+
+<p>Todo livro de receitas tem, no fim, um índice remissivo: uma lista de palavras em ordem alfabética,
+cada uma apontando para as páginas onde aparece. Você não folheia o livro inteiro para achar
+“fermentação” — vai ao índice, encontra a palavra e vai direto às páginas. O índice do banco é a
+mesma ideia, com uma diferença: ele é atualizado sozinho a cada receita nova.</p>
+
+<p>Tecnicamente, um índice é uma estrutura separada da tabela, mantida em ordem por uma coluna (ou
+por um conjunto de colunas), em que cada entrada guarda o valor e o endereço da linha correspondente.
+O PostgreSQL usa por padrão uma estrutura chamada B-tree, que é o assunto da próxima aula. Por ora,
+basta a imagem: uma lista ordenada, paralela à tabela, que permite pular direto para o ponto certo em
+vez de ler tudo.</p>
+
+<p>Três consequências vêm junto com essa definição, e é nelas que a maioria dos equívocos nasce. A
+primeira: o índice ocupa espaço, porque é uma cópia ordenada dos valores. A segunda: ele precisa ser
+atualizado a cada <code>insert</code>, <code>update</code> e <code>delete</code>, porque senão fica
+desatualizado. A terceira: quem decide se usa o índice é o planejador da consulta, não você — e ele
+pode muito bem decidir que ler a tabela inteira sai mais barato.</p>
+
+<dl class="anatomy">
+<dt>índice</dt>
+<dd>Estrutura auxiliar, ordenada, que aponta para as linhas da tabela. Acelera busca e ordenação ao
+preço de espaço e de trabalho na escrita.</dd>
+<dt>seq scan</dt>
+<dd>A varredura sequencial: ler a tabela inteira, linha por linha. É o que acontece quando não há
+índice útil — ou quando ler tudo sai mais barato.</dd>
+<dt>index scan</dt>
+<dd>O caminho pelo índice: achar as posições no índice e buscar as linhas correspondentes na
+tabela.</dd>
+<dt>planejador</dt>
+<dd>O componente que decide como executar cada consulta, comparando custos estimados. Ele obedece a
+estatísticas, não a desejos.</dd>
+<dt>analyze</dt>
+<dd>O comando que recalcula as estatísticas de uma tabela. Sem estatísticas atualizadas, o planejador
+chuta — e chuta errado.</dd>
+</dl>
+
+<h2>3. Criando o primeiro índice</h2>
+
+<p>A sintaxe é curta: <code>create index</code>, o nome que você escolhe, <code>on</code>, a tabela e,
+entre parênteses, a coluna.</p>
+
+<pre class="term">create index catalogo_nome_idx on catalogo (nome);
+CREATE INDEX</pre>
+
+<p>O nome é livre, mas existe uma convenção que vale seguir: <code>tabela_coluna_idx</code>. Ela não é
+obrigatória e o banco não reclama se você usar outra — mas, quando houver trinta índices no banco,
+<code>catalogo_nome_idx</code> diz tudo e <code>idx1</code> não diz nada. Depois de criar, rode um
+<code>analyze</code> na tabela: é ele que dá ao planejador as estatísticas de que ele precisa para
+confiar no índice novo.</p>
+
+<p>O comando devolve <code>CREATE INDEX</code> e pronto — sem tabela, sem aviso. O índice passa a
+existir e a ser mantido a partir dali. Para vê-lo, o caminho mais rápido é o <code>\d</code> da
+tabela, que lista os índices e as constraints juntos:</p>
+
+<pre class="term">loja=# \d produtos
+Table "public.produtos"
+Column    | Type    | Nullable | Default
+----------+---------+----------+-------------------------------------
+id        | integer | NO       | nextval('produtos_id_seq'::regclass)
+nome      | text    | NO       |
+categoria | text    | NO       |
+preco     | numeric | NO       |
+estoque   | integer | NO       | 0
+(5 rows)
+Indexes:
+    "produtos_nome_idx"
+    "produtos_pkey"
+Constraints:
+    produtos_pkey PRIMARY KEY (id)
+    produtos_preco_check CHECK ((preco > (0)::numeric))</pre>
+
+<p>Repare que <code>produtos_pkey</code> também é um índice: toda chave primária e toda coluna
+<code>unique</code> criam um índice por trás, porque o banco precisa verificar a unicidade a cada
+gravação. Ou seja, a tabela de produtos já tinha um índice antes de você criar qualquer coisa — na
+coluna <code>id</code>.</p>
+
+<h2>4. O plano muda: de Seq Scan para Index Scan</h2>
+
+<p>A caixa abaixo tem o catálogo de mil nomes e uma busca por igualdade. Rode primeiro como está e
+observe a primeira linha do plano; depois crie o índice, rode <code>analyze</code> e compare.</p>
+
+<div class="trypg" data-goal="existe:indice:catalogo_nome_idx;;texto:Index Scan">
+  <p class="try-task">A busca pelo nome varre os mil registros. Crie o índice na coluna
+  <code>nome</code>, recalcule as estatísticas e veja o plano deixar de ser <code>Seq Scan</code>.</p>
+<pre class="sql">create table catalogo (id serial primary key, nome text, preco numeric(8,2));
+insert into catalogo (nome, preco)
+select 'Pão ' || g, round((g % 90)::numeric + 0.50, 2)
+from generate_series(1, 1000) g;
+analyze catalogo;
+
+explain select * from catalogo where nome = 'Pão 500';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1000
+ANALYZE
+QUERY PLAN
+--------------------------------------------------------
+Seq Scan on catalogo  (cost=0.00..19.50 rows=1 width=18)
+  Filter: (nome = 'Pão 500'::text)
+(2 rows)
+</pre>
+<pre class="solucao">create table catalogo (id serial primary key, nome text, preco numeric(8,2));
+insert into catalogo (nome, preco)
+select 'Pão ' || g, round((g % 90)::numeric + 0.50, 2)
+from generate_series(1, 1000) g;
+analyze catalogo;
+
+create index catalogo_nome_idx on catalogo (nome);
+analyze catalogo;
+
+explain select * from catalogo where nome = 'Pão 500';</pre>
+</div>
+
+<p>Antes, o plano era <code>Seq Scan on catalogo</code> com um filtro; depois, virou
+<code>Index Scan using catalogo_nome_idx on catalogo</code> com uma condição de índice. A diferença
+entre “filtrar” e “index cond” é a diferença entre ler tudo e ir direto: o filtro só pode ser aplicado
+depois de ler a linha; a condição de índice é resolvida na própria estrutura ordenada.</p>
+
+<p>Vale ler os números entre parênteses, mesmo sem entender tudo: eles são o custo estimado, e não o
+tempo real. O primeiro número é o custo de começar a devolver a primeira linha, o segundo é o custo
+total estimado. Quando o custo do plano com índice é maior que o da varredura, o planejador escolhe a
+varredura — mesmo que o índice exista. É o que a próxima seção mostra.</p>
+
+<h2>5. A tabela pequena não usa índice</h2>
+
+<p>Este é o espanto número um de quem cria o primeiro índice: a tabela tem quatro linhas, o índice
+existe, e o plano continua <code>Seq Scan</code>. Não é bug, e não é o índice que está errado. Ler
+quatro linhas que estão todas na mesma página de disco custa menos que consultar uma estrutura
+separada e depois voltar à tabela para pegar as colunas que o índice não guarda.</p>
+
+<div class="trypg" data-goal="existe:indice:produtos_nome_idx;;texto:Seq Scan">
+  <p class="try-task">Crie um índice em <code>produtos (nome)</code> e confira o plano da busca pelo
+  café. O índice vai existir — mas o plano continua sendo varredura, porque a tabela tem quatro
+  linhas.</p>
+<pre class="sql">explain select * from produtos where nome = 'Café coado';</pre>
+<pre class="out">
+QUERY PLAN
+--------------------------------------------------------
+Seq Scan on produtos  (cost=0.00..18.88 rows=4 width=86)
+  Filter: (nome = 'Café coado'::text)
+(2 rows)
+</pre>
+<pre class="solucao">create index produtos_nome_idx on produtos (nome);
+analyze produtos;
+
+explain select * from produtos where nome = 'Café coado';</pre>
+</div>
+
+<p>Esse comportamento é uma proteção, não uma limitação. Imagine que o planejador sempre usasse
+qualquer índice disponível: uma consulta que devolve metade da tabela passaria a fazer mil visitas
+aleatórias ao disco para, no fim, ler metade das linhas de qualquer jeito. Para conjuntos grandes, a
+varredura sequencial ganha — e o planejador sabe disso porque compara custos, não porque “gosta” de
+varrer.</p>
+
+<p>A consequência prática é importante: <strong>criar índice não é o mesmo que usar índice</strong>.
+Se você criar um índice e o plano não mudar, o problema pode ser o tamanho da tabela, a seletividade
+da condição, ou as estatísticas — três assuntos das próximas aulas. O que não se faz é concluir que
+“índice não funciona” com quatro linhas de teste.</p>
+
+<h2>6. O preço: espaço e escrita</h2>
+
+<p>Um índice não é de graça, e o preço aparece em dois lugares. No disco, ele é uma estrutura extra
+que cresce junto com a tabela. Na escrita, cada linha inserida precisa ser inserida também em cada
+índice da tabela — e cada atualização de uma coluna indexada reposiciona a entrada correspondente.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from catalogo=2000;;conta:select * from pg_indexes where tablename = 'catalogo'=2">
+  <p class="try-task">O catálogo tem mil pães e um índice. Insira mais mil (a partir de
+  <code>generate_series(1, 1000)</code>) e compare o tamanho da tabela com o do índice antes e
+  depois.</p>
+<pre class="sql">create table catalogo (id serial primary key, nome text, preco numeric(8,2));
+insert into catalogo (nome, preco)
+select 'Pão ' || g, round((g % 90)::numeric + 0.50, 2)
+from generate_series(1, 1000) g;
+analyze catalogo;
+
+create index catalogo_nome_idx on catalogo (nome);
+
+select pg_size_pretty(pg_relation_size('catalogo')) as tabela,
+       pg_size_pretty(pg_relation_size('catalogo_nome_idx')) as indice;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1000
+ANALYZE
+CREATE INDEX
+tabela | indice
+-------+-------
+56 kB  | 48 kB
+(1 row)
+</pre>
+<pre class="solucao">create table catalogo (id serial primary key, nome text, preco numeric(8,2));
+insert into catalogo (nome, preco)
+select 'Pão ' || g, round((g % 90)::numeric + 0.50, 2)
+from generate_series(1, 1000) g;
+analyze catalogo;
+
+create index catalogo_nome_idx on catalogo (nome);
+
+insert into catalogo (nome, preco)
+select 'Pão especial ' || g, 2.50
+from generate_series(1, 1000) g;
+
+analyze catalogo;
+
+select pg_size_pretty(pg_relation_size('catalogo')) as tabela,
+       pg_size_pretty(pg_relation_size('catalogo_nome_idx')) as indice;</pre>
+</div>
+
+<p>Rode as duas medidas na mesma caixa e compare: o índice não fica pequeno, e cresce junto. Em uma
+tabela de texto grande, é comum o índice chegar perto do tamanho dos dados que ele indexa. Isso não é
+um defeito — é o motivo pelo qual se cria índice onde ele resolve alguma coisa, e não em todas as
+colunas “por garantia”.</p>
+
+<p>O custo de escrita é mais silencioso. Um índice a mais torna cada <code>insert</code> um pouco mais
+lento, e esse “pouco” multiplica em cargas de importação: dez índices numa tabela que recebe mil
+linhas por segundo são dez estruturas para atualizar mil vezes. Em troca, as leituras ficam rápidas. O
+equilíbrio é o trabalho de quem administra o banco, e começa com a pergunta certa: <em>quais consultas
+importam?</em></p>
+
+<h2>7. O que o índice não resolve</h2>
+
+<p>Índice não é um botão de “deixar tudo rápido”. Ele acelera o acesso por igualdade e por faixa numa
+coluna indexada, e a ordenação por essa coluna. Não acelera:</p>
+
+<ul>
+<li><strong>Busca por pedaço do meio do texto.</strong> <code>like '%pão%'</code> não tem ponto de
+partida para o índice procurar; volta a varredura. Prefixo (<code>like 'Pão 5%'</code>) é outra
+história, e tem aula própria.</li>
+<li><strong>Consultas que devolvem quase tudo.</strong> Se a condição casa com 80% das linhas,
+passar pelo índice e voltar à tabela custa mais que ler tudo de uma vez.</li>
+<li><strong>Colunas calculadas.</strong> <code>where lower(nome) = 'pão 500'</code> não usa um índice
+criado em <code>nome</code>, porque o valor procurado não é o valor guardado. Existe índice de
+expressão para isso.</li>
+<li><strong>Comparações entre tabelas sem o join certo.</strong> Índice ajuda o <code>join</code>
+quando a coluna de ligação está indexada — mas um <code>join</code> mal escrito devolve o dobro de
+linhas e nenhum índice conserta isso.</li>
+</ul>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Consultas comuns e o índice na coluna <code>nome</code></caption>
+<thead><tr><th>Condição</th><th>Usa o índice?</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td><code>where nome = 'Pão 500'</code></td><td>sim</td><td>igualdade pura: o índice sabe onde procurar</td></tr>
+<tr><td><code>where nome like 'Pão 5%'</code></td><td>sim</td><td>prefixo conhecido funciona como faixa</td></tr>
+<tr><td><code>where nome like '%500%'</code></td><td>não</td><td>sem ponto de partida, sobra a varredura</td></tr>
+<tr><td><code>where lower(nome) = 'pão 500'</code></td><td>não</td><td>o valor procurado não é o valor guardado</td></tr>
+<tr><td><code>where preco + 1 &gt; 5</code></td><td>não</td><td>conta em cima da coluna desfaz o índice</td></tr>
+<tr><td><code>order by nome</code></td><td>pode</td><td>o índice já está nessa ordem; evita ordenar</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Essa tabela é o resumo que vale colar no monitor: a coluna precisa aparecer “crua” na condição,
+e a comparação precisa ter um ponto de partida. Quando alguém escreve <code>lower(nome)</code> ou
+<code>preco + 1</code>, o banco tem que calcular o valor de cada linha antes de comparar — e aí
+nenhuma estrutura ordenada ajuda. A saída para esses casos existe (índice de expressão), mas é
+assunto de outra aula.</p>
+
+<p>Há também um limite de método nesta aula: o motor do guia roda dentro do navegador, com uma
+tabela de mil linhas. Os planos que você vê são planos de verdade, tomados pelo planejador de
+verdade, mas os tempos são de um banco pequeno em wasm — não são números de produção. O que vale
+transportar para o servidor é o raciocínio: <code>Seq Scan</code> é varrer, <code>Index Scan</code> é
+ir pelo atalho, e quem decide é o custo.</p>
+
+<h2>8. Onde criar, e como não se arrepender</h2>
+
+<p>A regra prática é criar índice nas colunas que aparecem em três lugares: no <code>where</code> das
+consultas frequentes, nas colunas de ligação do <code>join</code> e no <code>order by</code> que você
+usa com <code>limit</code>. Chave primária e <code>unique</code> já vêm indexadas; não é preciso
+criar de novo.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Comandos do dia a dia com índices</caption>
+<thead><tr><th>O que você quer</th><th>Comando</th><th>Observação</th></tr></thead>
+<tbody>
+<tr><td>criar</td><td><code>create index nome on tabela (coluna)</code></td><td>nome no padrão <code>tabela_coluna_idx</code></td></tr>
+<tr><td>ver na tabela</td><td><code>\d tabela</code></td><td>lista índices e constraints juntos</td></tr>
+<tr><td>ver com definição</td><td><code>select indexname, indexdef from pg_indexes where tablename = 'tabela'</code></td><td>mostra o SQL que criou o índice</td></tr>
+<tr><td>atualizar estatísticas</td><td><code>analyze tabela</code></td><td>fazer depois de criar e depois de carga grande</td></tr>
+<tr><td>apagar</td><td><code>drop index nome</code></td><td>some o índice, não os dados</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Antes de criar, uma pergunta que economiza índices inúteis: existe consulta que use essa coluna?
+Um índice que nunca é escolhido pelo planejador é custo puro — espaço e escrita — sem nenhum
+benefício. E, se você criar um índice e o plano não mudar numa tabela grande, o problema pode ser
+falta de <code>analyze</code>: sem estatísticas, o planejador estima errado e evita o atalho.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O índice que ninguém usava</p>
+<p>A Ana criou índices em cinco colunas da tabela de produtos, “por precaução”. As consultas do site
+filtram por <code>categoria</code> e ordenam por <code>preco</code>; as outras três colunas nunca
+apareciam em <code>where</code>. Resultado: cinco estruturas para manter, uma usada. Depois de apagar
+as quatro inúteis, a importação de produtos ficou mais rápida e nada nas consultas piorou.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O plano que não mudou</p>
+<p>Ela criou o índice na tabela de teste, com quatro linhas, e o plano continuou <code>Seq Scan</code>.
+Conclusão apressada: “índice não funciona neste banco”. A explicação estava no tamanho: com tudo em
+uma página, a varredura é imbatível. Na tabela de mil linhas, o mesmo índice foi escolhido na hora. O
+teste de um recurso de desempenho precisa de volume para valer.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A carga que ficou lenta</p>
+<p>Uma importação noturna que levava dois minutos passou a levar sete depois que alguém adicionou
+quatro índices “para acelerar os relatórios”. A importação insere 200 mil linhas e paga por cada
+índice; os relatórios rodam uma vez por dia. A solução foi manter dois índices — os que os relatórios
+realmente usam — e criar o resto na hora de gerar o relatório, quando necessário.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que um índice faz?</p>
+<label><input type="radio" name="q1"> guarda uma cópia da tabela, para consultas mais rápidas</label>
+<label><input type="radio" name="q1"> mantém uma estrutura ordenada que aponta para as linhas, para evitar ler a tabela inteira</label>
+<label><input type="radio" name="q1"> compacta os dados e reduz o espaço em disco</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que o índice não é usado numa tabela de quatro linhas?</p>
+<label><input type="radio" name="q2"> porque o índice ainda não terminou de ser criado</label>
+<label><input type="radio" name="q2"> porque índices só funcionam em colunas numéricas</label>
+<label><input type="radio" name="q2"> porque ler a tabela inteira custa menos que consultar o índice e voltar às linhas</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual é o custo de ter um índice a mais?</p>
+<label><input type="radio" name="q3"> espaço em disco e trabalho extra em cada inserção, atualização e exclusão</label>
+<label><input type="radio" name="q3"> nenhum: índices são gratuitos depois de criados</label>
+<label><input type="radio" name="q3"> ele apaga as estatísticas da tabela</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">create <input data-answer="index"> catalogo_nome_idx on catalogo (nome);</div>
+<p class="ex-dica">Dica: a palavra que falta é o tipo de objeto que estamos criando. O nome vem depois
+dela, e a tabela e a coluna vêm depois do <code>on</code>.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Índice é uma estrutura ordenada, separada da tabela, que aponta para as linhas — o índice remissivo
+do livro. Ele é criado com <code>create index nome on tabela (coluna)</code>, aparece no
+<code>\d</code> e no <code>pg_indexes</code>, e é mantido pelo banco a cada gravação. Chave primária e
+<code>unique</code> já criam índice por conta própria.</p>
+
+<p>Com índice, o plano pode trocar <code>Seq Scan</code> por <code>Index Scan</code> ou
+<code>Bitmap Index Scan</code>. Sem índice — ou com tabela pequena, ou com condição pouco seletiva —,
+a varredura continua sendo a escolha certa, e criar índice não garante que ele será usado. O preço é
+espaço e tempo de escrita; o benefício é leitura rápida nas consultas que realmente filtram por
+aquela coluna. Na próxima aula, a estrutura por trás de tudo isso: a B-tree.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

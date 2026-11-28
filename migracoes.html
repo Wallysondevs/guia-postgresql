@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Migrações | Guia PostgreSQL</title>
+<meta name="description" content="Migração no PostgreSQL com dados dentro: acrescentar coluna com padrão, preencher antes de exigir NOT NULL e validar constraint sem derrubar a padaria.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Migrações</span></h1>
+<p class="intro">A Ana vende pão há vinte anos e agora vende pela internet também. O banco da padaria
+já tem clientes, produtos, pedidos e itens. Só falta uma coisa: marcar quais produtos estão à venda
+hoje. Ela abre o psql, digita um <code>alter table</code> e o PostgreSQL responde com um erro. A tabela
+tem quatro linhas dentro — e é justamente por isso que o comando não passa. Nesta aula a Ana aprende o
+que é uma migração, por que a ordem dos comandos importa mais que a beleza deles e como mudar o esquema
+com dados dentro sem derrubar a padaria.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma migração e por que ela não é só “rodar um SQL”.</li>
+  <li>Como acrescentar uma coluna obrigatória numa tabela que já tem linhas.</li>
+  <li>Por que <code>not null</code> sem valor padrão falha, e o que fazer no lugar.</li>
+  <li>A ordem segura: acrescentar, preencher, exigir.</li>
+  <li>Como criar uma constraint sem varrer a tabela inteira agora — e validar depois.</li>
+  <li>O que cada comando bloqueia, e quanto tempo ele segura a produção.</li>
+  <li>O que fazer quando a migração falha no meio do caminho.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a coluna que faltava</h2>
+
+<p>O site da padaria mostra todos os produtos cadastrados. No sábado, o pão de queijo acabou às dez da
+manhã e continuou aparecendo como disponível até a noite. A Ana quer uma coluna para dizer “este
+produto está à venda” e desligar a chave quando a fornada acabar. Simples, no papel: uma coluna
+booleana, verdadeira ou falsa.</p>
+
+<p>Ela escreve o comando mais óbvio — <code>alter table produtos add column ativo boolean not null</code>
+— e recebe <code>ERROR: column "ativo" of relation "produtos" contains null values</code>. O erro
+parece dizer que a coluna já existe e está vazia, mas não é isso: o PostgreSQL está dizendo que, se
+ele criasse a coluna obrigatória, as quatro linhas que já estão na tabela ficariam com valor nulo — e
+a regra que a Ana pediu proíbe nulo. O banco se recusa a criar uma tabela que já nasce inválida.</p>
+
+<p>É o primeiro contato dela com um problema que tem nome: <strong>migração</strong>. Não é um comando
+difícil; é um conjunto de comandos que precisa acontecer na ordem certa, num banco que já tem dados e
+que está sendo usado por gente de verdade. Fazer isso sem parar a padaria é o assunto da aula.</p>
+
+<h2>2. O que é uma migração</h2>
+
+<p>Migração é toda mudança no <em>esquema</em> — a estrutura do banco: tabelas, colunas, tipos,
+constraints, índices. Ela é diferente de uma mudança nos <em>dados</em>: mudar o preço do pão é
+<code>update</code>, e isso a Ana já sabe fazer. Mudar a tabela para que ela aceite um preço com três
+casas decimais é migração.</p>
+
+<p>A diferença que importa é o alcance. Um <code>update</code> mexe em linhas; um <code>alter table</code>
+mexe na tabela inteira, e no caminho o PostgreSQL pode precisar ler todas as linhas, reescrever o
+arquivo ou impedir que qualquer outra sessão escreva ali. Num banco de teste vazio, nada disso
+aparece. Num banco de produção com dados e gente usando, cada comando desses tem um custo — e é esse
+custo que separa a migração tranquila do incidente de sexta-feira.</p>
+
+<p>Há também uma diferença filosófica. O banco de dados não é um arquivo que você edita no editor de
+texto: ele é um servidor com regras próprias, que guarda o esquema em catálogos internos e valida cada
+mudança. Quem manda é ele. O seu trabalho é pedir a mudança de um jeito que ele aceite, na ordem que
+ele aguenta, e deixar registrado o que foi feito. A parte do registro é a próxima aula; aqui a gente
+cuida da parte que muda o banco.</p>
+
+<dl class="anatomy">
+<dt>migração</dt>
+<dd>Uma mudança planejada no esquema do banco, feita por um script que pode ser repetido e conferido.</dd>
+<dt>ddl</dt>
+<dd><em>Data definition language</em>: os comandos que definem estrutura — <code>create</code>,
+<code>alter</code>, <code>drop</code>. Em PostgreSQL, DDL roda dentro de transação.</dd>
+<dt>backfill</dt>
+<dd>Preencher as linhas antigas com um valor depois de criar a coluna. É o passo do meio entre criar e
+exigir.</dd>
+<dt>not valid</dt>
+<dd>Uma cláusula do <code>add constraint</code> que cria a regra sem conferir as linhas que já existem.
+Vale para linhas novas desde o primeiro instante.</dd>
+<dt>access exclusive</dt>
+<dd>O bloqueio mais forte do PostgreSQL: enquanto ele dura, ninguém lê nem escreve na tabela. É o que
+um <code>alter table</code> pede.</dd>
+<dt>idempotente</dt>
+<dd>Um script que pode rodar duas vezes e deixa o banco no mesmo estado. O contrário de “rodou de novo
+e quebrou”.</dd>
+</dl>
+
+<h2>3. O primeiro passo: a coluna com padrão</h2>
+
+<p>O conserto do erro da Ana é uma palavra: um valor padrão. Se a coluna nasce com
+<code>default true</code>, as quatro linhas antigas recebem <code>true</code> no mesmo instante e a
+regra de “não aceita nulo” fica satisfeita. O comando passa, os produtos continuam à venda e ninguém
+precisa fazer mais nada.</p>
+
+<p>Esse <code>default</code> não é só um enfeite para o erro sumir. Ele passa a valer para todo
+<code>insert</code> futuro que não disser nada sobre a coluna — ou seja, o cadastro de produto que já
+existe no sistema continua funcionando sem alteração. Escolher o padrão certo é decidir o que o
+sistema faz quando ninguém decide nada, e essa decisão merece um segundo de pensamento.</p>
+
+<div class="trypg" data-goal="existe:coluna:produtos.ativo;;valor:select count(*) from produtos where ativo is true=4;;texto:ALTER">
+  <p class="try-task">Marque os produtos como à venda: acrescente a coluna <code>ativo</code> em
+  <code>produtos</code>, do tipo booleano, obrigatória, valendo <code>true</code> para as quatro linhas
+  que já existem.</p>
+<pre class="sql">
+alter table produtos
+  add column ativo
+  boolean not null;
+</pre>
+<pre class="out">
+ERROR:  column "ativo" of relation "produtos" contains null values
+</pre>
+<pre class="solucao">alter table produtos add column ativo boolean not null default true;</pre>
+</div>
+
+<p>Leia a saída da caixa antes de seguir. O primeiro comando termina em erro, e o erro é o mesmo que a
+Ana viu: <code>contains null values</code>. A solução acrescenta o <code>default true</code> e responde
+com a etiqueta <code>ALTER</code>, que é o “feito” do PostgreSQL para comandos de definição. Nada de
+“tabela reescrita”, nada de aviso: nas versões atuais, uma coluna com valor padrão não volátil é
+acrescentada sem varrer a tabela.</p>
+
+<p>Uma nota de versão que vale para quem lê tutoriais antigos: até o PostgreSQL 10, acrescentar uma
+coluna com <code>default</code> reescrevia a tabela inteira e podia levar minutos. Desde a versão 11, o
+valor padrão é guardado no catálogo e aplicado na leitura, então o comando é rápido mesmo com milhões
+de linhas. Se você encontrar um texto recomendando “criar nula, preencher e depois pôr o default” por
+causa da reescrita, o motivo mudou — o que não mudou é o cuidado com <code>not null</code> sem
+padrão.</p>
+
+<h2>4. Por que o NOT NULL sem padrão falha</h2>
+
+<p>Vale entender a recusa em vez de decorá-la. Quando o PostgreSQL aceita <code>add column x tipo not
+null</code>, ele promete que nenhuma linha da tabela terá <code>x</code> nulo. As linhas que já estão
+lá não têm esse valor em lugar nenhum — não existe “antes” para elas. A única saída seria inventar um
+valor, e o banco não inventa: quem sabe se o pão está ativo é a Ana, não o servidor.</p>
+
+<p>Sem a cláusula <code>not null</code>, a coluna nasce aceitando nulo, e todas as linhas antigas ficam
+com <code>null</code>. Isso é permitido, e muitas vezes é exatamente o primeiro passo que se quer: criar
+a coluna vazia, preencher com calma, e só então exigir. O problema é esquecer o terceiro passo e ficar
+com uma coluna que aceita nulo para sempre, o que na prática significa uma tabela onde “não sei” é um
+valor possível.</p>
+
+<p>Há um caso em que o banco aceita <code>not null</code> sem padrão: quando a tabela está vazia. Se
+não há linha, não há o que violar, e o comando passa. É por isso que o mesmo script funciona no seu
+computador de teste (tabela vazia) e falha no servidor da padaria (tabela com dados) — um clássico da
+migração que “só quebra em produção”.</p>
+
+<h2>5. Preencher antes de exigir</h2>
+
+<p>Quando o valor não pode ser o mesmo para todo mundo, o caminho é o do meio: criar a coluna aceitando
+nulo, preencher com um valor calculado e só depois aplicar a regra. É o tal <em>backfill</em>, e ele
+tem uma vantagem prática sobre o <code>default</code>: você pode calcular linha por linha, usando os
+dados que já estão na tabela.</p>
+
+<p>No caso da Ana, cada produto precisa de um código curto — P1, P2, P3, P4. Não dá para usar
+<code>default 'P1'</code>, porque aí todos ficariam iguais e a coluna não serviria para identificar
+nada. Ela cria a coluna vazia, preenche concatenando o prefixo com o <code>id</code> de cada linha, e
+só então exige o preenchimento.</p>
+
+<div class="trypg" data-goal="existe:coluna:produtos.codigo;;valor:select count(*) from produtos where codigo is null=0;;texto:UPDATE 4">
+  <p class="try-task">Dê um código a cada produto (P1, P2, P3, P4) e torne a coluna obrigatória. O
+  comando de exigir só pode vir depois do preenchimento.</p>
+<pre class="sql">
+alter table produtos
+  add column codigo text;
+alter table produtos
+  alter column codigo
+  set not null;
+</pre>
+<pre class="out">
+ALTER
+ERROR:  column "codigo" of relation "produtos" contains null values
+</pre>
+<pre class="solucao">alter table produtos add column codigo text;
+update produtos set codigo = 'P' || id;
+alter table produtos alter column codigo set not null;</pre>
+</div>
+
+<p>O inicial falha no segundo comando, com <code>contains null values</code> — a mesma frase de antes,
+agora causada pelo <code>set not null</code>. A solução põe o <code>update</code> no meio e a etiqueta
+<code>UPDATE 4</code> aparece antes do <code>ALTER</code> final. A ordem dos três comandos é a
+migração inteira: criar, preencher, exigir.</p>
+
+<p>Com muitas linhas, o <code>update</code> de uma vez também tem custo: ele grava uma versão nova de
+cada linha, segura locks de linha, enche o log de transação e deixa o autovacuum com trabalho. Em
+tabela grande, o backfill se faz em lotes — mil ou dez mil linhas por comando, com um
+<code>where id between …</code> — para que cada transação seja curta e ninguém fique esperando. O
+resultado final é o mesmo; o que muda é o tempo em que a tabela fica ocupada.</p>
+
+<h2>6. Constraint sem varrer a tabela</h2>
+
+<p>Existe uma terceira categoria de mudança: a regra nova que os dados antigos podem violar. A Ana
+decidiu que nenhum produto pode custar menos de um real — o pão francês está a noventa centavos e vai
+precisar de reajuste. Se ela criar a constraint direto, o PostgreSQL confere todas as linhas, encontra
+uma violação e recusa o comando inteiro.</p>
+
+<pre class="term">loja=# alter table produtos add constraint preco_minimo check (preco &gt;= 1);
+ERROR:  check constraint "preco_minimo" of relation "produtos" is violated by some row</pre>
+
+<p>O caminho é o mesmo do <code>not null</code>, com outro nome. Primeiro você cria a regra com
+<code>not valid</code>: ela passa a valer para toda linha nova ou alterada a partir dali, e as linhas
+antigas ficam pendentes de conferência. Depois você conserta o que estava errado — no caso, o preço do
+pão francês. Por último, o <code>validate constraint</code> confere as antigas e marca a regra como
+validada.</p>
+
+<div class="trypg" data-goal="existe:constraint:preco_minimo;;valor:select convalidated::int from pg_constraint where conname = 'preco_minimo'=1;;valor:select count(*) from produtos where preco &lt; 1=0">
+  <p class="try-task">Nenhum produto pode custar menos de um real, mas o pão francês está a 0,90. Crie
+  a regra sem varrer a tabela agora, ajuste o preço do pão e valide a constraint no fim.</p>
+<pre class="sql">
+alter table produtos
+  add constraint preco_minimo
+  check (preco &gt;= 1);
+</pre>
+<pre class="out">
+ERROR:  check constraint "preco_minimo" of relation "produtos" is violated by some row
+</pre>
+<pre class="solucao">alter table produtos add constraint preco_minimo check (preco &gt;= 1) not valid;
+update produtos set preco = 1.00 where preco &lt; 1;
+alter table produtos validate constraint preco_minimo;</pre>
+</div>
+
+<p>Repare na diferença de peso entre os dois comandos. O <code>add constraint … not valid</code> é
+rápido: ele só registra a regra no catálogo e pede o bloqueio por um instante. O
+<code>validate constraint</code> lê a tabela inteira, mas faz isso com um bloqueio mais fraco, que não
+impede <code>insert</code>, <code>update</code> nem <code>delete</code>. É a diferença entre trancar a
+porta da padaria por dez minutos e conferir o estoque com a loja aberta.</p>
+
+<p>Enquanto a constraint está <code>not valid</code>, ela já protege o futuro: um <code>insert</code>
+com preço zero é recusado na hora. O que ela não garante é o passado — e é por isso que o
+<code>validate</code> não é opcional. A consulta abaixo mostra o estado da regra, e é a prova que a
+meta da caixa usa:</p>
+
+<pre class="term">select conname, convalidated from pg_constraint where conname = 'preco_minimo';
+    conname    | convalidated
+---------------+--------------
+ preco_minimo  | t
+(1 row)</pre>
+
+<h2>7. A ordem que não derruba a padaria</h2>
+
+<p>Juntando as três seções anteriores, existe uma sequência que serve para quase toda migração de
+coluna. Ela não é uma receita de bolo sagrada, mas cada passo tem um motivo, e entender o motivo é o
+que permite adaptar quando o caso é diferente.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>A ordem que costuma funcionar</caption>
+<thead><tr><th>Passo</th><th>Comando</th><th>Por que nessa ordem</th></tr></thead>
+<tbody>
+<tr><td>1. criar</td><td><code>add column … </code> aceitando nulo, ou com <code>default</code></td><td>é rápido e não exige valor para as linhas antigas</td></tr>
+<tr><td>2. preencher</td><td><code>update</code> em lotes</td><td>cada transação é curta; ninguém espera minutos</td></tr>
+<tr><td>3. exigir</td><td><code>set not null</code> ou <code>add constraint</code></td><td>só depois que os dados obedecem à regra</td></tr>
+<tr><td>4. indexar</td><td><code>create index concurrently</code></td><td>o índice fica pronto sem bloquear escrita</td></tr>
+<tr><td>5. registrar</td><td>uma linha na tabela de versões</td><td>para saber, depois, o que já rodou (próxima aula)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O passo 4 merece um aviso: <code>create index</code> comum bloqueia escrita na tabela enquanto
+constrói. O <code>concurrently</code> não bloqueia, mas demora mais, não pode rodar dentro de uma
+transação e, se falhar, deixa um índice inválido para você remover. Em troca, a padaria continua
+vendendo. Em tabela pequena, o índice comum termina antes de você piscar; em tabela de milhões de
+linhas, é a diferença entre um segundo e uma janela de manutenção.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada comando pede de bloqueio</caption>
+<thead><tr><th>Comando</th><th>Bloqueio</th><th>O que isso significa na prática</th></tr></thead>
+<tbody>
+<tr><td><code>add column</code> com padrão fixo</td><td>ACCESS EXCLUSIVE</td><td>rápido; a tabela fica parada por milissegundos</td></tr>
+<tr><td><code>set not null</code></td><td>ACCESS EXCLUSIVE</td><td>varre a tabela segurando todo mundo: cuidado com tabela grande</td></tr>
+<tr><td><code>add constraint … not valid</code></td><td>ACCESS EXCLUSIVE</td><td>rápido: só registra a regra</td></tr>
+<tr><td><code>validate constraint</code></td><td>SHARE UPDATE EXCLUSIVE</td><td>lê tudo, mas deixa ler e escrever</td></tr>
+<tr><td><code>create index</code></td><td>SHARE</td><td>bloqueia escrita enquanto constrói</td></tr>
+<tr><td><code>create index concurrently</code></td><td>nenhum bloqueio forte</td><td>demora o dobro; não roda dentro de transação</td></tr>
+<tr><td><code>alter column … type …</code></td><td>ACCESS EXCLUSIVE</td><td>quase sempre reescreve a tabela inteira</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Há um truque que não muda o bloqueio, mas muda o sofrimento: <code>set lock_timeout</code>. Ele diz
+“se eu não conseguir o bloqueio em tanto tempo, desista em vez de esperar para sempre”. Uma migração
+que desiste em três segundos pode ser tentada de novo em outro momento; uma que fica na fila
+segurando a tabela impede todo mundo de trabalhar. Em produção, esse detalhe vale mais que qualquer
+otimização.</p>
+
+<h2>8. Transação, falha no meio e o que fazer</h2>
+
+<p>Em PostgreSQL, DDL é transacional: você pode abrir uma transação, rodar cinco <code>alter</code>,
+conferir o resultado e desfazer tudo com <code>rollback</code> se algo saiu errado. Isso não existe em
+todos os bancos, e é uma das razões de o PostgreSQL ser querido em migração — o “meio do caminho” deixa
+de ser um estado permanente.</p>
+
+<p>O cuidado é que uma migração longa dentro de uma transação segura os bloqueios até o
+<code>commit</code>. Se você acrescenta a coluna e depois preenche dois milhões de linhas na mesma
+transação, a tabela fica bloqueada durante todo o backfill. A prática é dividir: uma transação curta
+para o <code>alter</code>, outra para cada lote de <code>update</code>, outra para o
+<code>validate</code>.</p>
+
+<pre class="term">transcrição de uma sessão num servidor real, com outra sessão segurando a tabela:
+
+loja=# set lock_timeout = '3s';
+SET
+loja=# alter table produtos add column ativo boolean not null default true;
+ERROR:  canceling statement due to lock timeout</pre>
+
+<p>Essa mensagem é boa notícia, por mais estranho que pareça. Ela quer dizer que a sua migração desistiu
+em vez de ficar na fila — e que a fila, no PostgreSQL, é pior do que parece: um <code>alter table</code>
+esperando bloqueio impede que as consultas de leitura entrem, porque elas também precisam de um lock
+compatível. Três segundos de espera e uma mensagem clara custam menos que um minuto de site parado.</p>
+
+<p>Se a migração falhar no meio, a primeira pergunta é “o que já foi confirmado?”. Com cada passo em
+sua própria transação, o que passou ficou; o que falhou não. A segunda pergunta é “o script pode rodar
+de novo?”. Um <code>add column</code> que já rodou falha com <code>column "ativo" of relation
+"produtos" already exists</code>, e é aí que entra o <code>if not exists</code> — ou a tabela de
+versões da próxima aula, que evita o problema antes dele acontecer.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A migração rodou duas vezes</p>
+<p>O deploy falhou depois da migração, a pessoa apertou “rodar de novo” e o segundo <code>add
+column</code> morreu com <code>already exists</code>. O banco estava certo; o script é que não era
+idempotente. O conserto é escrever o comando com <code>if not exists</code> ou registrar a versão
+aplicada numa tabela de controle e pular o que já rodou. Sem isso, cada nova tentativa vira um
+quebra-cabeça.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O código novo subiu antes do banco</p>
+<p>A aplicação passou a pedir a coluna <code>ativo</code>, mas a migração ainda não tinha rodado. O
+site respondeu <code>column "ativo" does not exist</code> para todo mundo. A ordem que evita isso é
+conhecida: primeiro o banco ganha a coluna (aceitando nulo ou com padrão), depois o código passa a
+usá-la. Para desfazer, o caminho é o inverso: o código deixa de usar, e só então a coluna sai.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A troca de tipo que parou a padaria</p>
+<p>Trocar <code>preco</code> de <code>numeric(8,2)</code> para <code>numeric(10,2)</code> parece
+inofensivo e reescreve a tabela inteira com bloqueio exclusivo. Numa tabela de milhões de linhas, foram
+quatro minutos de site fora. O caminho seguro é criar uma coluna nova, preencher em lotes, trocar o
+código para ler a nova e, num segundo momento, remover a antiga — mais passos, zero parada.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual é a ordem segura para tornar obrigatória uma
+coluna nova numa tabela com dados?</p>
+<label><input type="radio" name="q1"> exigir <code>not null</code> primeiro e preencher depois</label>
+<label><input type="radio" name="q1"> criar a coluna aceitando nulo, preencher e depois exigir</label>
+<label><input type="radio" name="q1"> apagar a tabela, recriar com a coluna e restaurar os dados</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que a cláusula <code>not valid</code> faz em
+<code>add constraint</code>?</p>
+<label><input type="radio" name="q2"> apaga as linhas que violam a regra</label>
+<label><input type="radio" name="q2"> desliga a regra para sempre</label>
+<label><input type="radio" name="q2"> cria a regra sem conferir as linhas antigas, e vale para as novas</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>add column … not null</code> sem
+<code>default</code> falha numa tabela com linhas?</p>
+<label><input type="radio" name="q3"> porque as linhas antigas ficariam com valor nulo, e a regra proíbe nulo</label>
+<label><input type="radio" name="q3"> porque o PostgreSQL não aceita a palavra <code>not null</code></label>
+<label><input type="radio" name="q3"> porque a tabela precisa ser esvaziada antes de qualquer alteração</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a migração</p>
+<p>A padaria decidiu que nenhum produto custa menos de um real, mas existe uma linha com 0,90. Complete
+o comando que cria a regra sem varrer a tabela agora:</p>
+<div class="ex-code">alter table produtos add constraint preco_minimo check (preco &gt;= 1) <input data-answer="not valid|NOT VALID">;</div>
+<p class="ex-dica">Dica: são duas palavras, em minúsculas. Depois delas, a regra já vale para as linhas
+novas; para conferir as antigas, o comando é <code>validate constraint</code>.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Migração é mudança de esquema, e ela é diferente de mudar dados porque mexe na tabela inteira, pede
+bloqueio e pode reescrever arquivos. A ordem que evita susto é sempre a mesma: criar a coluna aceitando
+nulo ou com um padrão fixo, preencher as linhas antigas, e só então exigir — com <code>set not
+null</code> ou com uma constraint criada como <code>not valid</code> e validada depois.</p>
+
+<p>O <code>not null</code> sem padrão falha porque o banco não inventa valor para linha antiga. O
+<code>not valid</code> existe para separar a criação da regra da conferência das linhas, com bloqueios
+diferentes: um instante para criar, uma leitura longa mas sem bloquear escrita para validar. E
+<code>set lock_timeout</code> é o seguro barato: melhor desistir em três segundos e tentar de novo do
+que segurar a padaria inteira na fila.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

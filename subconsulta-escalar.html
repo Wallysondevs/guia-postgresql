@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subconsulta escalar | Guia PostgreSQL</title>
+<meta name="description" content="Subconsulta escalar no PostgreSQL: um valor dentro do select, a correlação com a linha de fora, o que acontece com zero ou duas linhas e o custo que o explain revela.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Subconsulta <span class="hl">escalar</span></h1>
+<p class="intro">A Ana tem a lista de clientes na tela e quer uma coluna a mais: quanto cada um já gastou na
+padaria. Ela sabe somar a tabela <code>pedidos</code> inteira, mas isso dá um número só — e ela precisa de um
+número por linha. A saída é uma <strong>subconsulta escalar</strong>: um <code>SELECT</code> pequeno, dentro do
+<code>SELECT</code> grande, que devolve <em>um</em> valor para cada linha. Nesta aula a Ana aprende a escrever,
+a ler e a desconfiar dele.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma subconsulta escalar e por que ela devolve um valor só.</li>
+  <li>A diferença entre a subconsulta que não olha para fora e a que olha (correlacionada).</li>
+  <li>O que acontece quando ela não acha nada (NULL) e quando acha demais (erro).</li>
+  <li>Em quais partes do <code>SELECT</code> ela pode entrar.</li>
+  <li>Como o banco executa isso e o que o <code>explain</code> mostra.</li>
+  <li>Quando trocar a subconsulta por um <code>join</code> com agregação.</li>
+</ul>
+</div>
+
+<h2>1. A cena: um número por linha</h2>
+
+<p>O relatório que a Ana quer é simples de falar e chato de escrever: “nome do cliente e total que ele já
+gastou”. A lista de nomes está em <code>clientes</code>; os valores estão em <code>pedidos</code>. São tabelas
+diferentes, e a resposta precisa das duas.</p>
+
+<p>O caminho que ela já conhece é o <code>join</code> com agregação: juntar pedidos e clientes, agrupar por
+cliente e somar. Funciona, e é o que ela vai usar quando quiser o resultado inteiro de uma vez. Mas há um
+segundo caminho, mais direto para quem está escrevendo: em vez de juntar as tabelas, perguntar o total
+<em>dentro</em> de cada linha, como quem consulta o caderno por cliente enquanto passa a lista.</p>
+
+<p>É isso que a subconsulta escalar faz. Ela é um <code>SELECT</code> completo, entre parênteses, colocado
+onde o SQL espera um valor — como se fosse um número escrito à mão. A diferença é que o número é calculado pelo
+banco, na hora, com os dados que estão lá.</p>
+
+<p>A analogia: a lista de clientes é a folha de presença; a subconsulta é a pessoa que, para cada nome da
+folha, levanta, vai até o balcão, confere o caderno daquele cliente e volta com um número. Se a folha tem três
+nomes, ela levanta três vezes. Se tiver três mil, três mil vezes — e é aí que mora o cuidado do fim da
+aula.</p>
+
+<h2>2. O que é uma subconsulta escalar</h2>
+
+<p>“Escalar” quer dizer “um valor só”: um número, um texto, uma data. Uma subconsulta escalar é a que devolve
+exatamente uma coluna e no máximo uma linha. Se devolver zero linhas, o valor é <code>NULL</code>; se devolver
+duas ou mais, o banco recusa e a consulta inteira falha.</p>
+
+<dl class="anatomy">
+<dt><code>(</code> … <code>)</code></dt>
+<dd>Os parênteses são obrigatórios. Eles dizem ao banco “isto não é uma tabela, é um valor calculado”.</dd>
+<dt><code>select</code></dt>
+<dd>A subconsulta é um <code>SELECT</code> de verdade: pode ter <code>where</code>, <code>order by</code>,
+<code>limit</code> e até agregação.</dd>
+<dt>uma coluna</dt>
+<dd>A lista de colunas tem de ter um item só. <code>(select id, nome from …)</code> é recusado na hora.</dd>
+<dt>no máximo uma linha</dt>
+<dd>É a regra que dá o nome ao bicho. O banco não escolhe uma linha “no chute”: se vierem duas, ele para.</dd>
+<dt>correlação</dt>
+<dd>Quando a subconsulta usa uma coluna da consulta de fora (<code>c.id</code>, por exemplo), ela passa a
+depender daquela linha e é executada uma vez por linha.</dd>
+</dl>
+
+<p>O primeiro exemplo não tem correlação nenhuma. Ele pergunta “qual é o preço médio do catálogo?” e usa a
+resposta como uma coluna a mais, repetida em todas as linhas. É o mesmo número em toda a tabela, e o banco pode
+calculá-lo uma vez só.</p>
+
+<div class="trypg" data-goal="texto:8.83;;texto:media">
+  <p class="try-task">Acrescente uma coluna <code>media</code> com o preço médio do catálogo, arredondado a
+  duas casas, usando uma subconsulta escalar.</p>
+<pre class="sql">select nome, preco
+from produtos
+order by preco desc;</pre>
+<pre class="out">
+nome            | preco
+----------------+------
+Bolo de fubá    | 18.50
+Suco de laranja |  9.90
+Café coado      |  6.00
+Pão francês     |  0.90
+(4 rows)
+</pre>
+  <pre class="solucao">select nome, preco,
+       (select round(avg(preco), 2)
+        from produtos) as media
+from produtos
+order by preco desc;</pre>
+</div>
+
+<p>Repare em dois detalhes. O primeiro é que a subconsulta tem o seu próprio <code>from produtos</code>, mesmo
+estando dentro de uma consulta que já lê <code>produtos</code>: ela é independente, e é isso que a torna
+“não correlacionada”. O segundo é o cabeçalho: a coluna aparece como <code>media</code> por causa do
+<code>as</code>. Sem o apelido, o PostgreSQL escreveria <code>round</code> ou <code>?column?</code> — e um
+relatório com <code>?column?</code> não ajuda ninguém.</p>
+
+<p>Esse tipo de subconsulta é útil para comparar cada linha com um número global: “quanto este produto está
+acima da média”, “qual o desconto máximo do catálogo”, “qual a data do pedido mais recente”. O valor é o mesmo
+para toda linha, e a conta é feita uma vez.</p>
+
+<h2>3. A subconsulta que olha para a linha de fora</h2>
+
+<p>Agora a versão que a Ana realmente precisa: o total gasto <em>por cliente</em>. Aqui a subconsulta não é
+independente — ela cita <code>c.id</code>, uma coluna da consulta de fora. Essa citação é a
+<strong>correlação</strong>, e ela muda tudo: o banco não pode mais calcular a resposta uma vez; precisa
+calculá-la para cada linha de <code>clientes</code>.</p>
+
+<div class="trypg" data-goal="texto:36.90;;texto:37.00">
+  <p class="try-task">A coluna <code>gasto</code> está somando a tabela inteira e mostra 83.80 em todas as
+  linhas. Faça a subconsulta olhar para o cliente da linha de fora.</p>
+<pre class="sql">select c.nome,
+       (select sum(total)
+        from pedidos) as gasto
+from clientes c
+order by c.id;</pre>
+<pre class="out">
+nome | gasto
+-----+------
+Ana  | 83.80
+Bia  | 83.80
+Caio | 83.80
+(3 rows)
+</pre>
+  <pre class="solucao">select c.nome,
+       (select sum(total)
+        from pedidos p
+        where p.cliente_id = c.id) as gasto
+from clientes c
+order by c.id;</pre>
+</div>
+
+<p>A diferença é uma linha de <code>where</code>: <code>p.cliente_id = c.id</code>. Sem ela, a subconsulta soma
+todos os pedidos do banco e devolve o mesmo total para todo mundo. Com ela, cada linha de <code>clientes</code>
+entrega o seu <code>id</code> para a subconsulta, que soma só os pedidos daquele cliente.</p>
+
+<p>O resultado agora conta a história da padaria: Ana gastou 36,90 (dois pedidos), Bia 37,00 (um pedido) e Caio
+9,90 (um pedido). A conta fecha com o que está na tabela <code>pedidos</code>, e é sempre bom conferir com os
+olhos antes de confiar na consulta — três linhas ainda dá para somar de cabeça.</p>
+
+<p>Três armadilhas aparecem já neste exemplo. A primeira é esquecer o <code>where</code> e achar que o
+resultado “está esquisito”. A segunda é usar o mesmo apelido nas duas consultas (<code>p</code> fora e
+<code>p</code> dentro), o que confunde a leitura mesmo quando o banco aceita. A terceira é não perceber que,
+sem correlação, a subconsulta devolve <code>NULL</code> quando o cliente não tem pedido nenhum — e
+<code>NULL</code> não é zero.</p>
+
+<h2>4. Uma linha, sempre</h2>
+
+<p>A regra do “no máximo uma linha” não é preciosismo: é o que separa um valor de uma tabela. Quando a
+subconsulta devolve várias linhas, o banco não tem como escolher uma, e responde com um erro que assusta na
+primeira vez:</p>
+
+<pre class="term">loja=# select nome, (select total from pedidos) from clientes;
+ERROR:  more than one row returned by a subquery used as an expression
+LINE 1: select nome, (select total from pedidos) from clientes;
+                          ^</pre>
+
+<p>Traduzindo: “mais de uma linha foi devolvida por uma subconsulta usada como expressão”. A frase é comprida,
+mas o conserto é curto: dizer <em>qual</em> linha você quer. Ou você filtra por uma chave
+(<code>where p.cliente_id = c.id</code>), ou você agrega para virar uma linha só
+(<code>max(total)</code>, <code>sum(total)</code>, <code>count(*)</code>). Não existe “pega a primeira” sem
+dizer isso ao banco com <code>order by … limit 1</code>.</p>
+
+<div class="trypg" data-goal="texto:24.90;;texto:37.00">
+  <p class="try-task">A consulta abaixo falha: a subconsulta devolve quatro pedidos. Conserte para mostrar o
+  maior pedido de cada cliente.</p>
+<pre class="sql">select c.nome,
+       (select total
+        from pedidos) as maior
+from clientes c
+order by c.id;</pre>
+<pre class="out">
+ERROR:  more than one row returned by a subquery used as an expression
+</pre>
+  <pre class="solucao">select c.nome,
+       (select max(total)
+        from pedidos p
+        where p.cliente_id = c.id) as maior
+from clientes c
+order by c.id;</pre>
+</div>
+
+<p>O outro extremo é mais silencioso: quando a subconsulta não acha nada, o valor é <code>NULL</code>. Não é
+zero, não é vazio, não é erro — é “não sei”. Numa coluna numérica, <code>NULL</code> aparece como espaço em
+branco; numa soma, ele contamina o resultado. Se o relatório precisa mostrar zero para cliente sem pedido, a
+função <code>coalesce</code> resolve: <code>coalesce((select sum(…)), 0)</code>.</p>
+
+<p>Vale lembrar da aula de <code>NULL</code>: ele não é igual a nada, nem a ele mesmo. Uma subconsulta que
+devolve <code>NULL</code> dentro de um <code>where</code> com <code>=</code> não casa com linha nenhuma, e o
+relatório volta vazio sem nenhuma mensagem de erro.</p>
+
+<h2>5. Onde ela cabe (e onde não cabe)</h2>
+
+<p>A subconsulta escalar entra em qualquer lugar onde um valor caberia. Os quatro usos que aparecem no dia a
+dia são estes:</p>
+
+<ul>
+  <li><strong>Na lista de colunas</strong>: <code>select nome, (select …) as total from …</code> — é o caso
+  desta aula.</li>
+  <li><strong>No <code>where</code></strong>: <code>where total &gt; (select avg(total) from pedidos)</code> —
+  compara cada linha com um número calculado.</li>
+  <li><strong>No <code>having</code></strong>: depois de agrupar, comparar o grupo com um valor global.</li>
+  <li><strong>No <code>order by</code></strong>: ordenar pelo resultado dela, quando o número não está na
+  tabela.</li>
+</ul>
+
+<p>O que ela não faz é virar tabela. Se você precisa de várias colunas ou de várias linhas, o lugar é o
+<code>from</code> — e aí a subconsulta se chama <em>tabela derivada</em>, assunto da próxima aula. A diferença
+prática: no <code>from</code>, ela pode devolver quantas linhas quiser; como valor, ela só pode devolver uma.</p>
+
+<p>Há ainda um uso que confunde: a mesma subconsulta escrita duas vezes, uma no <code>select</code> e outra no
+<code>where</code>. Funciona, mas é trabalho dobrado e risco de as duas versões divergirem com o tempo. Quando
+a conta é reutilizada, vale dar nome a ela — e é para isso que existe a CTE, algumas aulas à frente.</p>
+
+<h2>6. O custo: o que o explain conta</h2>
+
+<p>Subconsulta correlacionada tem um preço óbvio quando se pensa na analogia: ela roda uma vez por linha. Em
+três clientes, três execuções; em cem mil clientes, cem mil execuções. O <code>explain</code> mostra esse
+formato com um nome próprio: <code>SubPlan</code>.</p>
+
+<pre class="term">loja=# explain select c.nome, (select count(*) from pedidos p where p.cliente_id = c.id)
+loja-# from clientes c;
+                       QUERY PLAN
+---------------------------------------------------------
+ Seq Scan on clientes c  (cost=0.00..12628.00 rows=600 width=40)
+   SubPlan expr_1
+     ->  Aggregate  (cost=21.01..21.02 rows=1 width=8)
+           ->  Seq Scan on pedidos p  (cost=0.00..21.00 rows=4 width=0)
+                 Filter: (cliente_id = c.id)
+(5 rows)</pre>
+
+<p>Leia de dentro para fora: para cada linha de <code>clientes</code>, o plano executa o <code>SubPlan</code>,
+que varre <code>pedidos</code> e filtra pelo <code>cliente_id</code>. Com quatro pedidos, isso é instantâneo.
+Com um milhão de pedidos e sem índice em <code>pedidos.cliente_id</code>, cada linha da lista varreria a tabela
+inteira — e a consulta que “funcionava no teste” demora minutos em produção.</p>
+
+<p>Duas saídas. A primeira é o índice: com <code>create index on pedidos (cliente_id)</code>, cada execução do
+<code>SubPlan</code> deixa de varrer e passa a buscar direto. A segunda é trocar a subconsulta por
+<code>join</code> com agregação, que faz uma passada só:</p>
+
+<pre class="file" data-file="gasto.sql">select c.nome, coalesce(t.gasto, 0) as gasto
+from clientes c
+left join (select cliente_id, sum(total) as gasto
+           from pedidos group by cliente_id) t
+       on t.cliente_id = c.id
+order by c.id;</pre>
+
+<p>As duas formas devolvem o mesmo número. A diferença é de estratégia: a subconsulta é mais fácil de ler e
+ótima quando a tabela de fora é pequena; o <code>join</code> com agregação é mais eficiente quando as duas
+tabelas são grandes, porque o banco varre cada uma uma vez. O planejador do PostgreSQL é esperto e, em consultas
+simples, pode transformar uma na outra — mas não conte com isso em consulta complicada: escreva a forma que
+combina com o tamanho dos seus dados.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que ficou lento do nada</p>
+<p>A consulta com subconsulta correlacionada rodava em milissegundos com três clientes e passou a demorar
+minutos depois da importação da base antiga. O <code>explain</code> mostrou o <code>SubPlan</code> executando
+uma varredura por linha. O conserto foi um índice em <code>pedidos (cliente_id)</code> — e, depois, a troca
+para <code>join</code> com agregação, que dispensou o índice para essa consulta específica.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A coluna que veio vazia</p>
+<p>O cliente novo ainda não tinha pedido, e a coluna <code>gasto</code> apareceu em branco no relatório. Não
+era bug: era <code>NULL</code>. A padaria queria zero, porque zero é uma informação (“este cliente não comprou
+nada”) e vazio é uma dúvida. A solução foi <code>coalesce(…, 0)</code> em volta da subconsulta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O erro de duas linhas no meio da madrugada</p>
+<p>Uma alteração no cadastro deixou dois pedidos com o mesmo número para o mesmo cliente, e a consulta que
+usava <code>(select total from pedidos p where p.cliente_id = c.id)</code> passou a falhar com
+<code>more than one row returned</code>. O erro era o sintoma; a causa era o dado duplicado. Quando a regra é
+“um por cliente”, a subconsulta precisa de agregação (<code>sum</code>, <code>max</code>) para continuar
+verdadeira mesmo se o dado escorregar.</p>
+</div>
+
+<h2>8. As duas tabelas de referência</h2>
+
+<p>A primeira tabela é a das formas: onde a subconsulta aparece e o que ela devolve. A segunda é a das
+mensagens, para quando algo der errado.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Formas de usar uma subconsulta escalar</caption>
+<thead><tr><th>Onde</th><th>Exemplo</th><th>O que devolve</th></tr></thead>
+<tbody>
+<tr><td>lista de colunas</td><td><code>(select sum(total) from pedidos p where p.cliente_id = c.id)</code></td><td>um valor por linha, ou <code>NULL</code></td></tr>
+<tr><td><code>where</code></td><td><code>where preco &gt; (select avg(preco) from produtos)</code></td><td>um valor, comparado com cada linha</td></tr>
+<tr><td><code>having</code></td><td><code>having count(*) &gt; (select avg(qtd) from …)</code></td><td>um valor, comparado com cada grupo</td></tr>
+<tr><td><code>order by</code></td><td><code>order by (select …) desc</code></td><td>um valor para ordenar</td></tr>
+<tr><td>dentro de <code>case</code></td><td><code>case when total &gt; (select avg(total) from pedidos) then 'acima' else 'abaixo' end</code></td><td>o texto escolhido pelo teste</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que pode dar errado</caption>
+<thead><tr><th>Situação</th><th>Resultado</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td>a subconsulta devolve duas ou mais linhas</td><td><code>ERROR: more than one row returned by a subquery used as an expression</code></td><td>agregar (<code>max</code>, <code>sum</code>) ou filtrar pela chave</td></tr>
+<tr><td>a subconsulta não devolve linha</td><td><code>NULL</code> na coluna</td><td><code>coalesce(…, 0)</code> se zero for o correto</td></tr>
+<tr><td>a subconsulta devolve duas colunas</td><td><code>ERROR: subquery must return only one column</code></td><td>deixar um item na lista de colunas</td></tr>
+<tr><td>falta o <code>where</code> de correlação</td><td>o mesmo total em todas as linhas</td><td>citar a coluna da tabela de fora</td></tr>
+<tr><td>tabela de fora grande, sem índice</td><td>consulta lenta, um <code>SubPlan</code> por linha</td><td>índice na coluna de correlação ou <code>join</code> com agregação</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vale decorar a primeira linha da segunda tabela, porque ela é a que mais aparece. A mensagem cita
+“subquery used as an expression” — expressão é justamente o lugar onde cabe um valor só. Quando você vir essa
+frase, o problema não é o banco: é uma subconsulta que está devolvendo uma tabela onde você pediu um número.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A pergunta da Ana agora é sobre produtos: <em>quanto cada produto já vendeu, em unidades?</em> A resposta
+está em <code>itens_pedido</code>, que guarda uma linha por item vendido, com <code>produto_id</code> e
+<code>quantidade</code>. Para cada linha de <code>produtos</code>, a subconsulta precisa somar as quantidades
+daquele produto — de novo a correlação.</p>
+
+<p>Vale escrever em pedaços, como sempre. Primeiro a lista de fora: <code>select p.nome from produtos p</code>.
+Depois a coluna nova: <code>(select sum(quantidade) from itens_pedido i where i.produto_id = p.id)</code>. Por
+último o apelido e a ordenação, para o relatório ficar legível. É mais fácil acertar assim do que tentar
+escrever tudo de uma vez.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select p.nome,
+       (select <input data-answer="sum">(quantidade)
+          from itens_pedido i
+         where i.produto_id = p.id) as vendidos
+from produtos p
+order by vendidos desc, p.nome;</div>
+<p class="ex-dica">Dica: a função que soma valores em um grupo é a mesma que você usa em <code>select
+sum(total) from pedidos</code>. O que muda aqui é que ela roda uma vez por produto, por causa do
+<code>where</code> que cita <code>p.id</code>.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Nesta aula a Ana aprendeu que uma subconsulta escalar é um <code>SELECT</code> entre parênteses que devolve
+um valor só, e que ela pode ser independente (calculada uma vez) ou correlacionada (executada uma vez por
+linha, citando uma coluna de fora). Viu que zero linhas viram <code>NULL</code> e que duas linhas viram erro, e
+que o conserto é agregar ou filtrar.</p>
+
+<p>Viu também o preço: o <code>explain</code> mostra o <code>SubPlan</code>, que roda por linha, e a alternativa
+é o <code>join</code> com agregação. Nenhuma das duas formas é “a certa”: a subconsulta ganha em clareza quando
+a tabela de fora é pequena; o <code>join</code> ganha em desempenho quando as duas são grandes.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que uma subconsulta escalar devolve?</p>
+<label><input type="radio" name="q1"> uma tabela com uma coluna e quantas linhas quiser</label>
+<label><input type="radio" name="q1"> um valor só: uma coluna e no máximo uma linha</label>
+<label><input type="radio" name="q1"> sempre um número inteiro</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. A subconsulta não encontrou nenhuma linha. O que aparece na
+coluna?</p>
+<label><input type="radio" name="q2"> zero</label>
+<label><input type="radio" name="q2"> um erro</label>
+<label><input type="radio" name="q2"> <code>NULL</code>, que na tela é um espaço em branco</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que a correlação muda?</p>
+<label><input type="radio" name="q3"> a subconsulta passa a citar a linha de fora e roda uma vez por linha</label>
+<label><input type="radio" name="q3"> a subconsulta roda uma vez só e repete o valor</label>
+<label><input type="radio" name="q3"> a subconsulta deixa de poder usar agregação</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Subconsulta escalar é um <code>SELECT</code> entre parênteses que devolve uma coluna e no máximo uma linha,
+usado onde caberia um valor. Sem correlação, ela é calculada uma vez e repetida em todas as linhas; com
+correlação — quando cita uma coluna da consulta de fora —, roda uma vez por linha.</p>
+
+<p>A regra da linha única é o que a define: zero linhas viram <code>NULL</code>, duas ou mais viram
+<code>ERROR: more than one row returned by a subquery used as an expression</code>. O conserto é agregar
+(<code>sum</code>, <code>max</code>, <code>count</code>) ou filtrar pela chave. <code>NULL</code> não é zero:
+para relatório, <code>coalesce</code> resolve.</p>
+
+<p>Ela cabe na lista de colunas, no <code>where</code>, no <code>having</code> e no <code>order by</code> — não
+no <code>from</code>, onde a subconsulta vira tabela derivada. O custo aparece no <code>explain</code> como
+<code>SubPlan</code>: uma execução por linha. Com tabela pequena, ótimo; com tabela grande, índice na coluna de
+correlação ou <code>join</code> com agregação. Na próxima aula, a Ana usa o mesmo valor dentro de
+<code>IN</code> e troca por <code>EXISTS</code> quando a pergunta é “existe?”.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

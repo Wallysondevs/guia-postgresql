@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cluster local completo | Guia PostgreSQL</title>
+<meta name="description" content="Projeto de cluster local: criar um cluster PostgreSQL com initdb, subir com pg_ctl na porta 5433, ajustar o pg_hba.conf, pôr no systemd --user e conferir com um roteiro.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Cluster local completo</span></h1>
+<p class="intro">Até aqui o banco veio de graça: o instalador da distribuição criou tudo e o serviço subiu
+sozinho. Agora a Ana quer o contrário — um cluster feito por ela, na pasta dela, na porta 5433, com a role
+e o banco da padaria, uma regra de entrada escrita à mão e um serviço que volta depois de reiniciar. No
+fim, um roteiro de aceitação com sete conferências em ordem.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um cluster e o que existe dentro do diretório de dados.</li>
+  <li>Criar um cluster do zero com <code>initdb</code>, na pasta e na porta que você escolher.</li>
+  <li>Subir, conferir e parar com <code>pg_ctl</code> e <code>pg_isready</code>.</li>
+  <li>Criar a role com <code>login</code> e o banco com <code>createdb</code>, com o dono certo.</li>
+  <li>Ler o <code>pg_hba.conf</code> coluna por coluna: quem entra, de onde e como se prova.</li>
+  <li>Deixar o cluster sob o <code>systemd --user</code>, para ele voltar sozinho.</li>
+  <li>O roteiro de aceitação: sete provas de que o cluster está pronto para a padaria.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>O resultado deste projeto é um cluster completo e independente do que a distribuição instalou. Ele
+mora em <code>/home/ana/cluster-padaria</code>, escuta na porta <code>5433</code>, tem a role
+<code>caixa</code> — a identidade que o sistema do balcão usa — e o banco <code>padaria</code>, de
+propriedade dessa role. As regras de entrada estão escritas no <code>pg_hba.conf</code> dele, e o
+<code>systemd</code> da sessão da Ana cuida de subir e parar.</p>
+
+<p>Por que não usar o cluster que já existe? Porque quem quer aprender precisa de um lugar onde possa
+errar sem medo. No cluster da distribuição, apagar o arquivo errado derruba o banco de tudo. Num cluster
+próprio, o pior que acontece é você apagar a pasta e rodar <code>initdb</code> de novo — dez segundos e
+está tudo zerado. É o equivalente a treinar corte com a faca de treino antes de pegar a faca boa.</p>
+
+<p>A ordem é a do trabalho real: criar o diretório, subir e conferir, criar role e banco, decidir quem
+entra, entregar ao <code>systemd</code> e rodar o roteiro. As três caixas rodam no painel e tratam da
+parte SQL; o resto é transcrição de terminal, com o cifrão indicando o que você digita.</p>
+
+<h2>2. Por que um cluster só da padaria</h2>
+
+<p>Cluster, no vocabulário do PostgreSQL, é um diretório de dados mais os processos que o servem. Um
+computador pode ter vários, cada um na sua porta, com os seus bancos e as suas roles — e eles não se
+enxergam. O da distribuição fica em <code>/var/lib/postgresql/19/main</code> e escuta na <code>5432</code>;
+o da Ana vai morar no home dela, na <code>5433</code>. Dois clusters, dois mundos.</p>
+
+<p>Isso resolve três problemas. O de permissão: um cluster dentro de <code>/home/ana</code> pertence à
+Ana, que sobe, para e edita configuração sem <code>sudo</code>. O de isolamento: a versão do PostgreSQL
+pode ser outra, ótimo para testar atualização antes de encostar na produção. E o de rotina: porta fixa,
+banco de nome fixo, ambiente reproduzível — a próxima máquina fica igual em vinte minutos.</p>
+
+<p>O preço é manutenção. Nada de <code>apt upgrade</code> cuidando do serviço: quem sobe o cluster é o
+arquivo do <code>systemd</code> que você escreveu, e quem faz backup é você. Por isso o roteiro de
+aceitação do fim da página não é enfeite: é a lista que a Ana roda depois de cada mudança.</p>
+
+<h2>3. As peças de um cluster</h2>
+
+<p>Antes de rodar qualquer comando, vale saber o que aparece dentro do diretório de dados: os arquivos de
+configuração na raiz, as bases em subpastas e o registro de transação em <code>pg_wal</code>. Saber onde
+cada coisa mora é o que separa “deu erro” de “deu erro no <code>pg_hba.conf</code>, linha 90”.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Peça</th><th>Onde fica</th><th>Para que serve</th></tr>
+<tr><td><code>PG_VERSION</code></td><td>raiz do diretório</td><td>diz qual versão criou o cluster; o servidor de outra versão recusa abrir</td></tr>
+<tr><td><code>postgresql.conf</code></td><td>raiz</td><td>porta, endereços de escuta, memória, fuso, pasta dos logs</td></tr>
+<tr><td><code>pg_hba.conf</code></td><td>raiz</td><td>quem pode conectar, de onde e com que prova</td></tr>
+<tr><td><code>base/</code></td><td>subpasta</td><td>uma pasta por banco; os arquivos internos não se abrem à mão</td></tr>
+<tr><td><code>pg_wal/</code></td><td>subpasta</td><td>o registro de tudo antes de ser gravado; é o que permite recuperar</td></tr>
+<tr><td>socket</td><td><code>/tmp</code> por padrão</td><td>o “cano” local por onde o <code>psql</code> fala sem passar pela rede</td></tr>
+</table>
+</div>
+
+<p>Duas peças aparecem em todo problema. O <code>postgresql.conf</code> decide onde o servidor escuta —
+<code>port = 5433</code> e <code>listen_addresses = 'localhost'</code> querem dizer “só nesta máquina,
+nesta porta”. O <code>pg_hba.conf</code> decide quem entra, linha a linha, de cima para baixo, e a
+primeira que casa é a que vale.</p>
+
+<p>O fuso também nasce aqui: o cluster vem com <code>timezone = 'America/Sao_Paulo'</code>, herdado da
+máquina. As colunas <code>timestamptz</code> guardam o instante e convertem na hora de mostrar, então
+mudar o fuso do servidor não muda o dado — muda o que aparece na tela.</p>
+
+<h2>4. Passo 1 — criar o cluster com initdb</h2>
+
+<p>O <code>initdb</code> é o programa que cria um cluster do zero. Ele monta a estrutura, escreve os
+arquivos de configuração e cria as bases iniciais: <code>postgres</code>, <code>template0</code> e
+<code>template1</code>. A opção <code>-D</code> aponta o diretório — que precisa estar vazio ou não
+existir —, <code>-U</code> escolhe o superusuário do cluster e <code>-A</code> escolhe o método de
+autenticação que vai para o <code>pg_hba.conf</code>.</p>
+
+<p>A transcrição abaixo é de um terminal Linux de verdade, com o prompt <code>$</code>. Ela não roda no
+painel do guia: é trabalho de sistema operacional, na máquina da Ana.</p>
+
+<pre class="term">$ initdb -D /home/ana/cluster-padaria -U ana -A scram-sha-256
+The files belonging to this database system will be owned by user "ana".
+This user must also own the server process.
+
+The database cluster will be initialized with locale "pt_BR.UTF-8".
+The default database encoding has accordingly been set to "UTF8".
+The default text search configuration will be set to "portuguese".
+
+Data page checksums are disabled.
+
+creating directory /home/ana/cluster-padaria ... ok
+creating subdirectories ... ok
+selecting dynamic shared memory implementation ... posix
+selecting default max_connections ... 100
+selecting default shared_buffers ... 128MB
+selecting default time zone ... America/Sao_Paulo
+creating configuration files ... ok
+running bootstrap script ... ok
+performing post-bootstrap initialization ... ok
+syncing data to disk ... ok
+
+Success. You can now start the database server using:
+
+    pg_ctl -D /home/ana/cluster-padaria -l logfile start</pre>
+
+<p>Cada linha da saída responde uma pergunta. <em>Locale</em> e <em>encoding</em> definem como o texto é
+ordenado e comparado; <code>pt_BR.UTF-8</code> com <code>UTF8</code> é o padrão certo para uma padaria
+com acento em “pão de queijo”. <code>max_connections</code> em 100 e <code>shared_buffers</code> em
+128 MB são os valores conservadores do <code>initdb</code> — num servidor de verdade, os dois sobem.</p>
+
+<p>Sem o <code>-A scram-sha-256</code>, o <code>initdb</code> escreveria <code>trust</code> no
+<code>pg_hba.conf</code> local e avisaria: qualquer usuário do sistema entraria como qualquer role, sem
+senha. Em máquina de estudo, tudo bem; em máquina com rede, não. Escolher o método na criação é mais
+fácil do que consertar depois, e é o que a Ana faz aqui.</p>
+
+<h2>5. Passo 2 — subir, conferir e parar</h2>
+
+<p>Cluster criado não é cluster rodando. Quem sobe e desce é o <code>pg_ctl</code>, e ele tem quatro
+subcomandos que você vai usar sempre: <code>start</code>, <code>status</code>, <code>reload</code> e
+<code>stop</code>. O <code>-D</code> aponta o diretório de dados e o <code>-l</code> manda a saída do
+servidor para um arquivo — sem isso, o servidor escreve no terminal e você perde o prompt.</p>
+
+<pre class="term">$ pg_ctl -D /home/ana/cluster-padaria -l /home/ana/cluster-padaria/log start
+waiting for server to start.... done
+server started
+$ pg_isready -p 5433
+/tmp:5433 - accepting connections
+$ psql -p 5433 -d postgres -c "show port"
+ port
+------
+ 5433
+(1 row)</pre>
+
+<p>O <code>done</code> significa que o servidor respondeu ao <code>pg_ctl</code>. O <code>pg_isready</code>
+faz uma pergunta só: “tem alguém escutando aí?”. Ele devolve <code>accepting connections</code> ou
+<code>no response</code>, e por isso é o primeiro comando de qualquer diagnóstico. Repare no
+<code>/tmp:5433</code>: é o socket local, não a rede. O <code>-p 5433</code> é o que impede o
+<code>psql</code> de ir parar no cluster da distribuição.</p>
+
+<p>Parar tem três modos, e a diferença importa. <code>pg_ctl stop</code> sem opção usa o modo
+<em>fast</em>: para de aceitar conexões, encerra as que existem e desliga. <code>-m smart</code> espera
+cada cliente terminar por conta própria — em produção, pode esperar para sempre.
+<code>-m immediate</code> mata tudo sem cerimônia e força a recuperação no próximo start; serve para
+emergência, não para rotina. Quando a Ana muda uma linha do <code>pg_hba.conf</code>, ela não precisa
+parar nada: <code>pg_ctl reload</code> faz o servidor reler os arquivos de configuração sem derrubar
+conexão.</p>
+
+<h2>6. Passo 3 — a role e o banco da aplicação</h2>
+
+<p>Criar a role é um comando SQL, e é a parte que roda no painel. Uma role no PostgreSQL é uma identidade
+que pode ter privilégios; ela vira “usuário” quando ganha <code>login</code> e vira “grupo” quando serve
+só para agrupar permissões. A role da aplicação precisa de <code>login</code>, porque é com ela que o
+sistema do balcão se conecta.</p>
+
+<div class="trypg" data-goal="valor:select rolcanlogin from pg_roles where rolname = 'caixa'=t">
+  <p class="try-task">A role <code>caixa</code> foi criada, mas ninguém consegue entrar com ela. Faça a
+  role aceitar login e confira em <code>pg_roles</code>.</p>
+<pre class="sql">drop role if exists caixa;
+create role caixa;
+
+select rolname, rolcanlogin
+from pg_roles
+where rolname = 'caixa';</pre>
+<pre class="out">
+DROP
+CREATE TABLE
+rolname | rolcanlogin
+--------+------------
+caixa   | f
+(1 row)
+</pre>
+<pre class="solucao">drop role if exists caixa;
+create role caixa login;
+
+select rolname, rolcanlogin
+from pg_roles
+where rolname = 'caixa';</pre>
+</div>
+
+<p>Antes de resolver, a coluna <code>rolcanlogin</code> vem <code>f</code>: a role existe, aparece em
+<code>pg_roles</code>, pode receber privilégio — e o servidor recusa a conexão com
+<code>role "caixa" is not permitted to log in</code>. Depois, vem <code>t</code>. <code>pg_roles</code> é
+uma visão do catálogo, a tabela onde o PostgreSQL guarda as próprias definições.</p>
+
+<p>O comando <code>createuser -p 5433 --login caixa</code> faz o mesmo pelo terminal: duas portas de
+entrada para uma operação só. O SQL é melhor para aprender, porque mostra o que aconteceu sem esconder
+nada atrás de opções.</p>
+
+<p>Com a role pronta, o banco. O <code>createdb</code> cria um banco vazio a partir do
+<code>template1</code> e aceita <code>-O</code> para definir o dono. A transcrição é de terminal:</p>
+
+<pre class="term">$ createdb -p 5433 -O caixa padaria
+$ psql -p 5433 -U caixa -d padaria -c "select current_user"
+ current_user
+--------------
+ caixa
+(1 row)</pre>
+
+<p>O <code>createdb</code> não imprime nada quando dá certo — silêncio é sucesso, no estilo Unix. A
+consulta seguinte prova o essencial: quem entrou foi <code>caixa</code>, no banco <code>padaria</code>,
+na porta 5433. Uma role que é dona do banco pode criar tabelas nele sem pedir licença a ninguém; é o
+arranjo mais simples e o mais comum para uma aplicação pequena.</p>
+
+<p>Nem toda permissão precisa vir de graça, e é aqui que a Ana para para pensar. O sistema do balcão lê o
+catálogo de produtos, insere pedido novo e corrige preço — mas nunca apaga produto. Dar
+<code>grant all</code> “para não ter problema” é o caminho mais rápido para um <code>delete</code> sem
+<code>where</code> apagar o catálogo inteiro. A caixa a seguir mostra a diferença entre os dois
+caminhos.</p>
+
+<div class="trypg" data-goal="valor:select has_table_privilege('caixa','produtos','insert')=t;;valor:select has_table_privilege('caixa','produtos','delete')=f">
+  <p class="try-task">A Ana deu <code>grant all</code> “para não ter problema”. Troque pelo conjunto
+  mínimo que o balcão precisa — ler, inserir e corrigir — e confira com
+  <code>has_table_privilege</code> que apagar ficou de fora.</p>
+<pre class="sql">drop role if exists caixa;
+create role caixa login;
+
+grant all on produtos to caixa;
+
+select
+  has_table_privilege('caixa',
+    'produtos',
+    'insert') as insere,
+  has_table_privilege('caixa',
+    'produtos',
+    'delete') as apaga;</pre>
+<pre class="out">
+DROP
+CREATE TABLE
+GRANT
+insere | apaga
+-------+------
+t      | t
+(1 row)
+</pre>
+<pre class="solucao">drop role if exists caixa;
+create role caixa login;
+
+grant select, insert, update
+  on produtos to caixa;
+
+select
+  has_table_privilege('caixa',
+    'produtos',
+    'insert') as insere,
+  has_table_privilege('caixa',
+    'produtos',
+    'delete') as apaga;</pre>
+</div>
+
+<p>Antes, as duas colunas vêm <code>t</code>: com <code>grant all</code>, a role pode até apagar a
+tabela. Depois, a primeira continua <code>t</code> e a segunda vem <code>f</code>. A função
+<code>has_table_privilege</code> é a maneira de perguntar ao próprio banco “a role X pode fazer Y na
+tabela Z?”, e a resposta é a mesma que o servidor usaria para recusar ou liberar o comando. É a
+conferência que vira teste automatizado no roteiro de aceitação.</p>
+
+<dl class="anatomy">
+<dt>cluster</dt>
+<dd>Um diretório de dados mais os processos que o servem. Um computador pode ter vários, em portas
+diferentes.</dd>
+<dt>role</dt>
+<dd>Identidade do PostgreSQL. Com <code>login</code> vira usuário; sem <code>login</code>, serve para
+agrupar privilégios.</dd>
+<dt>dono do banco</dt>
+<dd>Quem criou o banco ou foi nomeado com <code>-O</code>. Pode fazer o que quiser dentro dele.</dd>
+<dt>pg_ctl</dt>
+<dd>O programa de linha de comando que sobe, confere, recarrega e para um cluster.</dd>
+<dt>pg_isready</dt>
+<dd>A pergunta mínima “tem servidor aí?”. Responde em milissegundos, sem autenticar.</dd>
+</dl>
+
+<h2>7. Passo 4 — o pg_hba.conf: quem entra e como prova</h2>
+
+<p>O <code>pg_hba.conf</code> é a portaria do cluster. Cada linha diz: por qual caminho a conexão chega,
+para qual banco, para qual role, de qual endereço, e como a pessoa prova quem é. O servidor lê o arquivo
+de cima para baixo e aplica a primeira linha que casa — por isso a ordem das linhas é parte da regra.
+Depois de editar, <code>pg_ctl reload</code> ou <code>select pg_reload_conf()</code>.</p>
+
+<pre class="file" data-file="pg_hba.conf"># TYPE  DATABASE  USER    ADDRESS        METHOD
+local   all       ana                    peer
+local   all       all                    scram-sha-256
+host    padaria   caixa   127.0.0.1/32   scram-sha-256
+host    all       all     127.0.0.1/32   reject</pre>
+
+<p>A primeira linha é você: conexão pelo socket local, qualquer banco, usuário <code>ana</code>, método
+<code>peer</code>. O <code>peer</code> não pede senha — ele confia que o sistema operacional já provou
+quem é você, e compara o usuário do sistema com a role. É cômodo na máquina local e é a razão de o
+<code>psql</code> funcionar sem senha logo depois da instalação; também é a razão do erro
+<code>Peer authentication failed</code>, sobre o qual voltamos já já.</p>
+
+<p>A segunda linha atende todas as outras roles no socket, mas exige <code>scram-sha-256</code> — a senha
+com sal e desafio, que não viaja em claro. A terceira é a regra específica da aplicação: só o banco
+<code>padaria</code>, só a role <code>caixa</code>, só de <code>127.0.0.1</code>. A quarta é a rede de
+segurança: qualquer outro acesso por rede local é recusado, com <code>reject</code>, em vez de cair num
+método frouxo por descuido.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Método</th><th>Como funciona</th><th>Quando usar</th></tr>
+<tr><td><code>trust</code></td><td>entra sem prova nenhuma</td><td>só em máquina isolada de estudo</td></tr>
+<tr><td><code>peer</code></td><td>compara o usuário do sistema com a role</td><td>socket local, administração</td></tr>
+<tr><td><code>scram-sha-256</code></td><td>senha com sal e desafio, sem enviar a senha</td><td>aplicação e acesso por rede</td></tr>
+<tr><td><code>md5</code></td><td>senha com hash antigo, mais fraco</td><td>só para compatibilidade legada</td></tr>
+<tr><td><code>reject</code></td><td>recusa a conexão</td><td>fechar o que não deve entrar</td></tr>
+</table>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“Peer authentication failed for user caixa”</p>
+<p>A Ana rodou <code>psql -p 5433 -U caixa -d padaria</code> na própria sessão e levou esse erro. O
+motivo: ela está logada no sistema como <code>ana</code>, a linha que casou foi a de <code>peer</code>, e
+<code>ana</code> não é <code>caixa</code>. Não é defeito de senha — <code>peer</code> nem olha senha. As
+saídas são conectar pelo host (<code>-h 127.0.0.1</code>), o que faz valer a linha
+<code>scram-sha-256</code>, ou colocar as regras específicas <em>antes</em> da linha geral no arquivo. A
+ordem do <code>pg_hba.conf</code> é a ordem da portaria: quem chega primeiro passa.</p>
+</div>
+
+<p>O <code>pg_hba.conf</code> não guarda senha nenhuma: ele decide <em>como</em> a prova é pedida. A senha
+está na role, gravada em <code>pg_authid</code> como hash SCRAM — quem define é
+<code>alter role caixa password '…'</code>, e o que fica guardado não revela a original. Mudar o método
+para <code>scram-sha-256</code> com a role sem senha dá <code>password authentication failed</code> em
+toda tentativa.</p>
+
+<h2>8. Passo 5 — o serviço que sobe sozinho</h2>
+
+<p>Cluster que só sobe quando você digita <code>pg_ctl start</code> é cluster de brinquedo. Num servidor
+de verdade, quem cuida disso é o <code>systemd</code>. Como o cluster é da Ana e mora no home dela, o
+lugar certo é o <code>systemd</code> de usuário: um arquivo em
+<code>~/.config/systemd/user/</code>, que roda com os poderes dela e não precisa de <code>sudo</code>
+para editar.</p>
+
+<pre class="file" data-file="cluster-padaria.service">[Unit]
+Description=Cluster PostgreSQL da padaria
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/postgresql/19/bin/postgres -D /home/ana/cluster-padaria
+ExecReload=/usr/lib/postgresql/19/bin/pg_ctl reload -D /home/ana/cluster-padaria
+ExecStop=/usr/lib/postgresql/19/bin/pg_ctl stop -D /home/ana/cluster-padaria -m fast
+Restart=on-failure
+
+[Install]
+WantedBy=default.target</pre>
+
+<p>O caminho do binário muda de máquina para máquina. Descubra o seu com
+<code>pg_config --bindir</code>; no exemplo ele é o diretório da versão 19 instalada pelo pacote da
+distribuição. O <code>Type=simple</code> diz que o processo iniciado continua em primeiro plano — e o
+<code>postgres</code> faz exatamente isso: quem dobra o processo em segundo plano é o
+<code>pg_ctl</code>, e é por isso que aqui chamamos o binário direto. Já o <code>ExecStop</code> pode
+usar o <code>pg_ctl</code>, porque ele termina rápido e encerra as conexões com o modo
+<em>fast</em>.</p>
+
+<pre class="term">$ systemctl --user daemon-reload
+$ systemctl --user enable --now cluster-padaria
+Created symlink /home/ana/.config/systemd/user/default.target.wants/cluster-padaria.service
+$ systemctl --user status cluster-padaria
+● cluster-padaria.service - Cluster PostgreSQL da padaria
+     Loaded: loaded (/home/ana/.config/systemd/user/cluster-padaria.service; enabled)
+     Active: active (running) since Tue 2026-03-10 08:12:41 -03; 4s ago
+   Main PID: 4123 (postgres)
+      Tasks: 6 (limit: 18805)
+     Memory: 24.6M</pre>
+
+<p>O <code>enable</code> cria o link do arranque; o <code>--now</code> sobe imediatamente. O
+<code>status</code> é o retrato do momento: <code>loaded</code>, o arquivo foi encontrado;
+<code>enabled</code>, está no arranque; <code>active (running)</code>, o processo está vivo. Se ele subir
+e cair em três segundos, o mesmo <code>status</code> mostra <code>failed</code> e a causa aparece em
+<code>journalctl --user -u cluster-padaria -n 40</code>.</p>
+
+<div class="cenario">
+<p class="cen-titulo">O serviço não voltou depois de reiniciar a máquina</p>
+<p>Tudo pronto, <code>enabled</code>, e no dia seguinte o cluster estava fora do ar. O
+<code>systemd --user</code> só roda serviços de usuário quando existe uma sessão aberta — e, num
+reinício, ninguém fez login. A solução é o <em>linger</em>, que autoriza os serviços daquele usuário a
+subir sem sessão: <code>loginctl enable-linger ana</code>. Depois disso, o cluster volta junto com a
+máquina, mesmo antes de a Ana digitar a senha.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O cluster subiu, mas o psql caía no banco errado</p>
+<p>A Ana rodou <code>psql</code> sem argumento, viu dados de outro projeto e passou vinte minutos
+procurando o problema no lugar errado. Sem <code>-p</code>, o <code>psql</code> usa a porta 5432 — o
+cluster da distribuição. O hábito que resolve: <code>psql -p 5433</code>, e conferir com
+<code>-c "show port"</code> quando a dúvida bater.</p>
+</div>
+
+<dl class="anatomy">
+<dt>unidade (unit)</dt>
+<dd>O arquivo de configuração do <code>systemd</code>. Seções <code>[Unit]</code>, <code>[Service]</code>
+e <code>[Install]</code>, com uma diretiva por linha.</dd>
+<dt>enable</dt>
+<dd>Cria o link que faz a unidade subir no arranque. Não sobe agora; para isso existe o
+<code>--now</code>.</dd>
+<dt>daemon-reload</dt>
+<dd>Faz o <code>systemd</code> reler os arquivos de unidade. Necessário depois de editar o
+<code>.service</code>.</dd>
+<dt>linger</dt>
+<dd>Permissão para os serviços do usuário rodarem sem sessão aberta, inclusive depois de reiniciar.</dd>
+<dt>journalctl</dt>
+<dd>Onde está o log do serviço. <code>journalctl --user -u cluster-padaria</code> é o primeiro lugar a
+olhar quando algo cai.</dd>
+</dl>
+
+<h2>9. O roteiro de aceitação</h2>
+
+<p>Aceitação é a lista de provas que se roda antes de dizer “está pronto”. Cada item tem um comando e um
+sinal de que passou; se um falhar, os seguintes perdem o sentido. A ordem vai do mais básico ao mais
+específico: primeiro o processo, depois a conexão, depois o banco, depois a role, depois o privilégio,
+depois o comportamento da aplicação, e por fim a sobrevivência ao reinício.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>#</th><th>O que conferir</th><th>Comando</th><th>Sinal de que passou</th></tr>
+<tr><td>1</td><td>o processo está no ar</td><td><code>pg_ctl -D /home/ana/cluster-padaria status</code></td><td><code>server is running</code></td></tr>
+<tr><td>2</td><td>aceita conexão na 5433</td><td><code>pg_isready -p 5433</code></td><td><code>accepting connections</code></td></tr>
+<tr><td>3</td><td>o banco existe</td><td><code>psql -p 5433 -l</code></td><td>a linha <code>padaria</code> na lista</td></tr>
+<tr><td>4</td><td>a role entra</td><td><code>psql -p 5433 -U caixa -d padaria</code></td><td><code>current_user</code> devolve <code>caixa</code></td></tr>
+<tr><td>5</td><td>o dono está certo</td><td><code>select pg_get_userbyid(datdba) from pg_database where datname='padaria'</code></td><td><code>caixa</code></td></tr>
+<tr><td>6</td><td>a aplicação não apaga</td><td><code>delete from produtos where id = 1</code></td><td><code>permission denied</code></td></tr>
+<tr><td>7</td><td>sobrevive ao reinício</td><td><code>systemctl --user is-enabled cluster-padaria</code></td><td><code>enabled</code></td></tr>
+</table>
+</div>
+
+<p>Os itens 1 e 2 parecem repetidos e não são: o primeiro pergunta ao <code>pg_ctl</code> se há processo
+vivo naquele diretório; o segundo tenta falar com o servidor pela porta. Um cluster pode estar rodando
+sem aceitar conexão, e a porta pode responder sem ser o seu cluster — juntar as duas perguntas evita o
+clássico “achei que era o meu”.</p>
+
+<p>O item 6 é o único que roda SQL dentro do banco e é o que a caixa a seguir reproduz no painel. A ideia
+é entrar como <code>caixa</code> — com <code>set role</code>, que troca a identidade da sessão — e
+executar o que o balcão executa no dia a dia: ler, corrigir preço e tentar apagar. O <code>delete</code>
+tem de falhar, e o produto tem de continuar lá.</p>
+
+<div class="trypg" data-goal="texto:permission denied for table produtos;;valor:select count(*) from produtos=4">
+  <p class="try-task">O roteiro de aceitação entra como <code>caixa</code> e testa as três operações. Dê
+  à role o que o balcão precisa — ler, inserir e corrigir — e prove que o <code>delete</code> é recusado
+  e que o produto continua na tabela.</p>
+<pre class="sql">drop role if exists caixa;
+create role caixa login;
+
+set role caixa;
+
+select count(*) as produtos
+from produtos;
+
+update produtos set preco = 1.00
+where id = 1;
+
+delete from produtos
+where id = 1;
+
+reset role;</pre>
+<pre class="out">
+DROP
+CREATE TABLE
+SET
+ERROR:  relation "produtos" does not exist
+LINE 2: from produtos
+             ^
+ERROR:  relation "produtos" does not exist
+LINE 1: update produtos set preco = 1.00
+               ^
+ERROR:  relation "produtos" does not exist
+LINE 1: delete from produtos
+                    ^
+RESET
+</pre>
+<pre class="solucao">drop role if exists caixa;
+create role caixa login;
+
+grant usage on schema public
+  to caixa;
+grant select, insert, update
+  on produtos to caixa;
+grant usage, select
+  on all sequences
+  in schema public
+  to caixa;
+
+set role caixa;
+
+select count(*) as produtos
+from produtos;
+
+update produtos set preco = 1.00
+where id = 1;
+
+delete from produtos
+where id = 1;
+
+reset role;</pre>
+</div>
+
+<p>Antes de resolver, o resultado é desconcertante: em vez de “sem permissão”, o servidor responde
+<code>relation "produtos" does not exist</code>. A tabela existe; o que falta é <code>usage</code> no
+esquema. O PostgreSQL monta o caminho de busca com <code>public</code> dentro, mas pula os esquemas em
+que você não tem <code>usage</code> — e, sem <code>public</code> no caminho, o nome <code>produtos</code>
+simplesmente não é encontrado. É o erro que mais engana quem está começando: a mensagem fala de tabela
+inexistente, a causa é privilégio.</p>
+
+<p>Depois de resolver, a contagem devolve quatro produtos, o <code>update</code> altera uma linha, e o
+<code>delete</code> é recusado com <code>permission denied for table produtos</code> — exatamente o que o
+item 6 do roteiro espera. O <code>reset role</code> no fim devolve a sessão ao usuário que você era, o que
+é educado e evita surpresa no comando seguinte.</p>
+
+<p>Três detalhes do privilégio que costumam morder. O primeiro: privilégio em tabela não dá acesso ao
+esquema — sem <code>grant usage on schema public</code>, a role nem resolve o nome da tabela. O segundo:
+sequência é objeto separado, e uma aplicação que insere precisa de <code>usage</code> nela, não só
+<code>insert</code> na tabela. O terceiro: gatilho roda com o privilégio de quem executou o comando, então
+um histórico de auditoria (como no projeto anterior) pede <code>insert</code> na tabela de histórico e
+<code>usage</code> na sequência dela.</p>
+
+<p>Para treinar sozinho: crie um segundo cluster na porta 5434, em <code>/home/ana/cluster-teste</code>,
+suba os dois ao mesmo tempo e derrube um para ver o outro continuar. Ponha
+<code>host padaria caixa 127.0.0.1/32 trust</code> no alto do <code>pg_hba.conf</code> e recarregue: o
+<code>trust</code> vence e não pede senha, o que mostra a força da ordem.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Por que o cluster da Ana escuta na 5433?</p>
+<label><input type="radio" name="q1"> porque a 5432 é reservada para superusuários</label>
+<label><input type="radio" name="q1"> para não colidir com o cluster que a distribuição já usa na 5432</label>
+<label><input type="radio" name="q1"> porque o <code>initdb</code> só aceita portas acima de 5432</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que o <code>pg_hba.conf</code> decide?</p>
+<label><input type="radio" name="q2"> quais tabelas cada role pode ler</label>
+<label><input type="radio" name="q2"> quanto de memória o servidor usa</label>
+<label><input type="radio" name="q2"> quem pode conectar, de onde e com que prova</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que o serviço não volta depois de reiniciar a
+máquina?</p>
+<label><input type="radio" name="q3"> porque falta <code>loginctl enable-linger</code> para o serviço de usuário</label>
+<label><input type="radio" name="q3"> porque o <code>postgresql.conf</code> perdeu as configurações</label>
+<label><input type="radio" name="q3"> porque o <code>pg_ctl</code> apaga o cluster ao desligar</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Ligar o cluster no arranque</p>
+<p>Complete o comando que habilita o serviço de usuário e o sobe agora, sem esperar o próximo login:</p>
+<div class="ex-code">systemctl --user <input data-answer="enable --now"> cluster-padaria</div>
+<p class="ex-dica">Dica: duas palavras. A primeira cria o link do arranque; a segunda manda subir
+imediatamente.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Um cluster completo tem sete peças: o diretório de dados criado pelo <code>initdb</code>, a porta
+escolhida no <code>postgresql.conf</code>, a portaria do <code>pg_hba.conf</code>, a role com
+<code>login</code>, o banco com o dono certo, a unidade do <code>systemd</code> e o roteiro de aceitação.
+O <code>pg_ctl</code> sobe, confere e para; o <code>pg_isready</code> responde em milissegundos se há
+servidor do outro lado; o <code>psql -p 5433</code> é o que garante que você está falando com o cluster
+certo.</p>
+
+<p>A lição que fica é a diferença entre “instalado” e “pronto”. Instalado é o pacote no disco; pronto é o
+roteiro verde, com as sete provas passando: processo no ar, porta aceitando, banco criado, role entrando,
+dono correto, <code>delete</code> recusado e serviço habilitado depois do reinício. É essa lista que
+transforma uma instalação improvisada num ambiente que a Ana pode reconstruir em qualquer máquina — e é
+o que ela vai refazer, item por item, no dia em que comprar o segundo computador para o balcão.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

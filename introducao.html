@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>O que é PostgreSQL | Guia PostgreSQL</title>
+<meta name="description" content="O que é um banco relacional, o que é o servidor e o que é o cliente, tabela, linha e coluna, o que é SQL e por que a padaria da Ana usa PostgreSQL.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O que é <span class="hl">PostgreSQL</span></h1>
+<p class="intro">A Ana vende pão, bolo e café. Até ontem, os pedidos dela viviam num caderno de papel, e o
+estoque, na cabeça. Nesta aula ela entende o que é um <strong>banco de dados relacional</strong>, por que
+ele não é uma planilha, o que são servidor e cliente, o que é uma tabela com linhas e colunas, e o que é
+SQL — a língua que se fala com o banco. Tudo com o banco da padaria respondendo de verdade no painel, para
+ela ver as ideias virarem dados antes de escrever a primeira linha de código.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um banco de dados relacional, em palavras simples.</li>
+  <li>A diferença entre o <strong>servidor</strong> (quem guarda) e o <strong>cliente</strong> (quem pede).</li>
+  <li>O que é uma tabela, uma linha e uma coluna — e o que é uma chave.</li>
+  <li>Por que a padaria usa PostgreSQL, e não uma planilha.</li>
+  <li>O que é SQL e por que ele parece inglês.</li>
+  <li>Como ler a resposta do banco e o que o painel faz (e não faz).</li>
+</ul>
+</div>
+
+<h2>1. A cena: o caderno de pedidos</h2>
+
+<p>O caderno da Ana tinha uma página por dia. Em cima, a data. Embaixo, cada pedido numa linha: nome do
+cliente, o que levou, quanto pagou. No fim do mês ela somava as páginas com a calculadora e descobria quanto
+tinha vendido. Funcionava — até o dia em que ela quis responder “qual produto vende mais nos sábados?”.</p>
+
+<p>Com o caderno, a resposta exigia folhear trinta páginas, contar de cabeça e provavelmente errar. Com uma
+planilha, a resposta ficava mais fácil, mas aparecia outro problema: a mesma informação em dois lugares (o
+preço do bolo na aba de produtos e na aba de pedidos), e ninguém sabia qual estava certo. Foi aí que ela
+começou a olhar para bancos de dados.</p>
+
+<p>Um banco de dados resolve exatamente esse tipo de pergunta: ele guarda os dados de um jeito organizado,
+com regras, e responde perguntas em segundos. O PostgreSQL é um desses bancos — gratuito, livre e usado por
+gente grande. Nesta aula a Ana entende as peças antes de instalar qualquer coisa.</p>
+
+<h2>2. O que é um banco de dados relacional</h2>
+
+<p>Banco relacional organiza dados em <strong>tabelas</strong>, e as tabelas se <em>relacionam</em> entre si.
+Uma tabela de <code>clientes</code> guarda quem compra. Uma tabela de <code>pedidos</code> guarda o que foi
+vendido, e cada pedido aponta para o cliente que comprou. Uma tabela de <code>produtos</code> guarda o
+catálogo, e cada item de pedido aponta para o produto vendido.</p>
+
+<p>Essa é a diferença central em relação a uma planilha. Na planilha, você escreve o nome do cliente em cada
+linha de pedido e, se ele mudar de nome, precisa editar cinquenta células. No banco relacional, o pedido
+guarda apenas o <em>número</em> do cliente, e o nome mora num lugar só. Muda o nome uma vez, e todo mundo que
+aponta para ele passa a ver o nome novo.</p>
+
+<p>O preço disso é disciplina: você precisa desenhar as tabelas antes de usar. O ganho é que o banco passa a
+saber coisas que a planilha não sabe — que um pedido não pode existir sem cliente, que não pode haver dois
+clientes com o mesmo e-mail, que quantidade de item não pode ser zero. Essas regras são o assunto das aulas
+de constraint, mais adiante.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>A mesma pergunta, em três lugares</caption>
+<thead><tr><th>Pergunta</th><th>No caderno</th><th>Na planilha</th><th>No banco</th></tr></thead>
+<tbody>
+<tr><td>quanto vendi no mês?</td><td>somar as páginas na calculadora</td><td>uma fórmula
+<code>SOMA()</code></td><td>uma frase de SQL</td></tr>
+<tr><td>quem comprou bolo?</td><td>folhear e anotar</td><td>filtrar a coluna</td><td>um <code>where</code></td></tr>
+<tr><td>e se o cliente mudar de nome?</td><td>riscar e escrever de novo</td><td>editar todas as células</td><td>mudar uma
+linha</td></tr>
+<tr><td>dois usuários ao mesmo tempo</td><td>dois cadernos, confusão</td><td>“quem salvou por último vence”</td><td>o banco
+serializa e avisa</td></tr>
+<tr><td>dado inválido</td><td>passa</td><td>passa, se ninguém olhar</td><td>é recusado na hora</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>3. Servidor e cliente: quem guarda e quem pede</h2>
+
+<p>Quando alguém diz “instalei o PostgreSQL”, normalmente instalou duas coisas. A primeira é o
+<strong>servidor</strong>: um programa que fica ligado, escuta uma porta de rede e guarda os dados em disco.
+Ele não tem janela, não tem botão, não aparece na tela. A segunda é um <strong>cliente</strong>: um programa
+que conversa com o servidor, manda pedidos e mostra as respostas.</p>
+
+<p>A analogia é a da padaria. O servidor é a cozinha e o estoque, funcionando nos fundos. O cliente é o
+balcão: você chega, pede, e alguém vai lá dentro buscar. O balcão não guarda pão nenhum; ele só faz a ponte.
+Se a cozinha estiver fechada, não adianta o balcão gritar mais alto — o problema está do outro lado.</p>
+
+<pre class="term">ana@notebook:~$ psql -U ana -d loja
+psql (19.0)
+Type "help" for help.
+
+loja=# \conninfo
+You are connected to database "loja" as user "ana" via socket in "/var/run/postgresql" at port "5432".</pre>
+
+<p>Essa linha do <code>\conninfo</code> resume a separação: você é o usuário <code>ana</code>, o banco é
+<code>loja</code>, a conversa acontece pela porta <code>5432</code>. O programa cliente não guarda nada disso;
+ele só sabe a quem perguntar. (Transcrição de um servidor real: o painel deste guia não tem rede, então
+conexão e <code>\conninfo</code> ficam de fora dele.)</p>
+
+<p>Existem vários clientes para o mesmo servidor: o <code>psql</code> (texto, no terminal), uma interface
+gráfica como o pgAdmin, um programa em Python, o site da padaria. Todos falam a mesma língua com a cozinha,
+o que muda é a janela. Neste guia o cliente é o <code>psql</code>, porque ele mostra tudo o que acontece — e
+esconder menos é melhor para quem está aprendendo.</p>
+
+<h2>4. Tabela, linha e coluna</h2>
+
+<p>Uma tabela é uma grade com nome. As <strong>colunas</strong> são definidas antes: <code>nome</code>,
+<code>categoria</code>, <code>preco</code>, <code>estoque</code>. Cada <strong>linha</strong> é um registro
+completo: o pão francês, na categoria padaria, por noventa centavos, com duzentas unidades. E cada célula
+guarda <em>um</em> valor, do tipo que a coluna declarou.</p>
+
+<pre class="term">loja=# select * from produtos;
+ id | nome            | categoria | preco | estoque
+----+-----------------+-----------+-------+--------
+  1 | Pão francês     | padaria   |  0.90 |     200
+  2 | Café coado      | bebidas   |  6.00 |      80
+  3 | Bolo de fubá    | padaria   | 18.50 |      12
+  4 | Suco de laranja | bebidas   |  9.90 |      40
+(4 rows)</pre>
+
+<p>A primeira coluna, <code>id</code>, é a <strong>chave primária</strong>: um número que identifica a linha e
+nunca se repete. É por causa dela que um pedido consegue apontar para “o produto 3” sem ambiguidade — mesmo
+que existam dois bolos com nomes parecidos. O banco garante que não existem dois produtos com o mesmo
+<code>id</code>, e é essa garantia que faz o resto do sistema funcionar.</p>
+
+<p>Repare também nos tipos: <code>preco</code> é número com duas casas decimais, <code>estoque</code> é
+número inteiro, <code>nome</code> é texto. O banco não deixa você guardar “dezoito e cinquenta” na coluna de
+preço. Essa chatice é proteção: é o que impede a soma do mês de vir com um valor que ninguém consegue
+explicar.</p>
+
+<p>Agora a prática. O painel abaixo tem o banco da padaria já montado. A primeira tentativa é de quem vem de
+outros bancos: no PostgreSQL não existe <code>show tables</code>. Rode, leia o erro e use o atalho certo do
+<code>psql</code>.</p>
+
+<div class="trypg" data-goal="texto:BASE TABLE;;texto:produtos;;texto:itens_pedido">
+  <p class="try-task">Liste as tabelas do banco. Rode a primeira linha, veja a mensagem e depois troque por
+  <code>\dt</code>, que é o atalho do <code>psql</code> para isso.</p>
+<pre class="sql">show tables;</pre>
+<pre class="out">
+ERROR:  unrecognized configuration parameter "tables"
+</pre>
+<pre class="solucao">\dt</pre>
+</div>
+
+<p>A resposta é uma tabela de tabelas, com três colunas. <strong>Schema</strong> é a gaveta onde ela mora
+(<code>public</code>, por padrão). <strong>Name</strong> é o nome que você usa no <code>FROM</code>.
+<strong>Type</strong> diz que é tabela de verdade (<code>BASE TABLE</code>), e não uma visão. Quatro tabelas:
+<code>clientes</code>, <code>itens_pedido</code>, <code>pedidos</code> e <code>produtos</code>. É o banco
+inteiro da padaria, e é com ele que você vai trabalhar o guia todo.</p>
+
+<h2>5. Por que PostgreSQL</h2>
+
+<p>Existem dezenas de bancos relacionais. O PostgreSQL tem quatro qualidades que explicam a escolha dele
+para aprender e para produzir. A primeira é ser livre de verdade: licença permissiva, sem versão “community”
+capada, sem taxa por núcleo. A segunda é obedecer ao padrão SQL — o que você aprende nele serve em outros
+bancos, com ajustes pequenos.</p>
+
+<p>A terceira é o rigor com os dados: o PostgreSQL prefere recusar uma operação a guardar algo duvidoso. Você
+vai ver isso na prática toda vez que ele responder <code>ERROR</code> em vez de “consertar” silenciosamente.
+A quarta é a extensibilidade: tipos próprios, funções, índices especiais, JSONB para dados sem forma fixa,
+busca textual, geolocalização. É um banco que cresce com o projeto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada palavra da caixa de ferramentas significa</caption>
+<thead><tr><th>Recurso</th><th>Em palavras simples</th><th>Onde aparece no guia</th></tr></thead>
+<tbody>
+<tr><td>tabela</td><td>Uma grade com nome, colunas definidas e linhas guardadas</td><td>Todo dia, em toda
+consulta</td></tr>
+<tr><td>chave primária</td><td>O número que identifica uma linha e nunca se repete</td><td>Aula de banco e
+tabelas</td></tr>
+<tr><td>chave estrangeira</td><td>A regra que obriga um pedido a apontar para um cliente que existe</td><td>Aulas
+de relacionamento</td></tr>
+<tr><td>constraint</td><td>Uma regra que o banco faz cumprir (não nulo, único, maior que zero)</td><td>Nível
+2</td></tr>
+<tr><td>índice</td><td>Um atalho de busca, como o índice de um livro</td><td>Aulas de desempenho</td></tr>
+<tr><td>transação</td><td>Um bloco de comandos que acontece inteiro ou não acontece</td><td>Nível 2</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vale desfazer um mal-entendido comum: PostgreSQL não é “o banco das empresas grandes”. Ele roda muito bem
+num notebook, num servidorzinho de padaria e num cluster com réplicas. O que muda é a configuração, não o
+banco.</p>
+
+<h2>6. O que é SQL</h2>
+
+<p>SQL (pronuncia-se “és-kiu-el”, e muita gente fala “sequel”) é a língua que se fala com o banco. Ela é
+<strong>declarativa</strong>: você diz <em>o que</em> quer, não <em>como</em> buscar. “Me dê o nome e o preço
+dos produtos da padaria, do mais barato para o mais caro” vira uma frase curta, e o banco decide como
+executar.</p>
+
+<p>É por isso que SQL parece inglês: as palavras são as mesmas que você usaria para pedir. <code>select</code>
+é “selecione”, <code>from</code> é “de”, <code>where</code> é “onde”, <code>order by</code> é “ordene por”.
+Quem sabe inglês básico já conhece metade do vocabulário; quem não sabe aprende em uma semana, porque são
+poucas dezenas de palavras.</p>
+
+<p>Duas coisas importantes sobre a língua. A primeira: existe um padrão, mas cada banco tem seu sotaque. O
+MySQL aceita <code>show tables</code>; o PostgreSQL, não. O SQL do dia a dia é igual em quase tudo, e as
+diferenças aparecem nos detalhes — justamente os que você vai aprender aqui. A segunda: maiúsculas e
+minúsculas não importam nas palavras (<code>SELECT</code> e <code>select</code> são iguais), mas importam
+nos nomes: <code>Produtos</code> e <code>produtos</code> são coisas diferentes para o banco.</p>
+
+<p>A caixa abaixo é a sua primeira frase em SQL de verdade. A tentativa inicial é a de quem acha que o nome
+da tabela basta. Leia o erro dele e escreva a forma completa.</p>
+
+<div class="trypg" data-goal="conta:select * from produtos=4;;texto:Suco de laranja">
+  <p class="try-task">Mostre todos os produtos. A primeira linha está incompleta: falta dizer de onde os dados
+  vêm. Conserte e rode de novo — as quatro linhas têm de aparecer.</p>
+<pre class="sql">select produtos;</pre>
+<pre class="out">
+ERROR:  column "produtos" does not exist
+LINE 1: select produtos
+               ^
+</pre>
+<pre class="solucao">select * from produtos;</pre>
+</div>
+
+<p>O erro <code>column "produtos" does not exist</code> é o banco dizendo: “<code>produtos</code> não é uma
+coluna de nada, é o nome de uma tabela”. O asterisco quer dizer “todas as colunas”, e o <code>from</code> diz
+de qual tabela. Trocando em miúdos: <em>selecione todas as colunas da tabela produtos</em>. O banco devolve
+quatro linhas, com os mesmos valores da tabela que você viu há pouco.</p>
+
+<p>Note a resposta: cabeçalho com os nomes das colunas, uma linha de traços, as linhas alinhadas (texto à
+esquerda, número à direita) e, no rodapé, <code>(4 rows)</code>. Essa contagem é a sua primeira ferramenta de
+conferência — se você esperava quatro produtos e vierem três, algo está diferente do que você pensa.</p>
+
+<h2>7. O banco não é só um armário</h2>
+
+<p>Guardar é a parte fácil. O que diferencia um banco é ele conseguir <em>calcular</em> em cima do que guarda:
+somar, contar, agrupar, comparar, ordenar. É aí que a pergunta da Ana (“qual produto vende mais?”) deixa de
+ser um trabalho de folhear páginas e vira uma frase.</p>
+
+<p>A caixa abaixo mostra esse poder com algo bem pequeno: uma conta de desconto por linha. O banco não guarda
+o valor com desconto em lugar nenhum — ele calcula na hora, na hora de responder. Isso é importante: colunas
+calculadas no <code>select</code> não alteram a tabela. Consultar não muda dado.</p>
+
+<div class="trypg" data-goal="texto:com_desconto;;texto:16.650;;conta:select nome, preco, preco * 0.9 as com_desconto from produtos=4">
+  <p class="try-task">Mostre nome, preço e o preço com 10% de desconto, numa coluna chamada
+  <code>com_desconto</code>, do mais caro para o mais barato. O desconto é <code>preco * 0.9</code>.</p>
+<pre class="sql">select nome, preco
+from produtos
+order by preco desc;</pre>
+<pre class="out">
+nome            | preco
+----------------+------
+Bolo de fubá    | 18.50
+Suco de laranja |  9.90
+Café coado      |  6.00
+Pão francês     |  0.90
+(4 rows)
+</pre>
+<pre class="solucao">select nome, preco, preco * 0.9 as com_desconto
+from produtos
+order by preco desc;</pre>
+</div>
+
+<p>Três coisas aconteceram de uma vez. Você pediu uma coluna que não existe na tabela e o banco a criou só
+para a resposta — é o <code>as com_desconto</code>, que dá nome à coluna calculada. Você pediu a conta, e o
+banco fez. E você pediu ordem, e ele ordenou. Nada disso mudou o que está guardado: se você rodar
+<code>select * from produtos</code> em seguida, os preços continuam os mesmos.</p>
+
+<dl class="anatomy">
+<dt>banco de dados</dt>
+<dd>O conjunto de tabelas e regras que vive dentro do servidor. Na padaria, o banco se chama
+<code>loja</code>.</dd>
+<dt>tabela</dt>
+<dd>Uma grade com nome e colunas fixas. <code>produtos</code> guarda o catálogo.</dd>
+<dt>linha</dt>
+<dd>Um registro completo da tabela: um produto, um cliente, um pedido.</dd>
+<dt>coluna</dt>
+<dd>Um campo, com tipo definido: <code>preco</code> é número, <code>nome</code> é texto.</dd>
+<dt>chave primária</dt>
+<dd>A coluna que identifica a linha. Não se repete, não é nula.</dd>
+<dt>SQL</dt>
+<dd>A língua declarativa com que você pede dados e define estruturas.</dd>
+<dt>cliente</dt>
+<dd>O programa que conversa com o servidor: <code>psql</code>, pgAdmin, o código do site.</dd>
+<dt>servidor</dt>
+<dd>O programa que fica ligado, escuta a porta 5432 e guarda os dados.</dd>
+</dl>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">“Vou usar planilha, é mais simples”</p>
+<p>Até a primeira vez que duas pessoas editam a mesma coisa. A planilha não sabe que o preço do bolo não pode
+ser negativo, nem que o pedido precisa de um cliente existente. O banco sabe, e recusa. Para caderno de
+receitas, planilha; para dado que precisa continuar coerente por anos, banco.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“O site está lento, troca o banco”</p>
+<p>Quase sempre não é o banco: é falta de índice, consulta mal escrita ou uma tela que busca mil vezes a mesma
+coisa. Trocar de banco é caro e raramente resolve. As aulas de desempenho mostram como descobrir o culpado
+antes de trocar qualquer peça.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“Meu banco é o arquivo que eu copiei”</p>
+<p>Copiar arquivo de banco com o servidor ligado é como fotografar um liquidificador em funcionamento: pode
+sair bonito, mas não é o que você quer. Existe ferramenta própria para isso — e ela aparece no guia, com a
+transcrição de um servidor real, porque o painel não faz backup.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>Antes de escrever, traduza a pergunta. “Quais são os produtos” é a tabela <code>produtos</code>. “Com o
+preço dobrado” é uma expressão: <code>preco * 2</code>. “Numa coluna chamada <code>dobro</code>” é o alias:
+<code>as dobro</code>. “Do mais caro para o mais barato” é <code>order by preco desc</code>. Cada pedaço da
+frase falada tem um pedaço de SQL; quando a consulta não sai, é porque um pedaço ficou vago na cabeça.</p>
+
+<p>A Ana olha o resultado e confere contra a realidade: o bolo custa dezoito e cinquenta, então o dobro dele
+tem de ser trinta e sete. Se vier outro número, o problema está na conta dela, não no banco. Esse hábito —
+comparar a resposta com o que a dona da padaria sabe — vale mais que qualquer ferramenta de análise.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco, preco * <input data-answer="2"> as dobro
+from produtos
+order by preco desc;</div>
+<p class="ex-dica">Dica: o fator vai sem aspas — é número, não texto. Com aspas, o PostgreSQL tenta multiplicar
+número por texto e reclama.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Nesta aula a Ana entendeu as peças: o servidor guarda, o cliente pede, o banco é o conjunto de tabelas, e
+cada tabela é uma grade de linhas e colunas com tipos e chaves. Viu que o PostgreSQL é livre, obediente ao
+padrão e rigoroso com os dados, e que SQL é a língua declarativa com que se pede — não se manda. E viu o
+banco respondendo: quatro tabelas, quatro produtos, uma conta de desconto feita na hora.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que é o servidor do PostgreSQL?</p>
+<label><input type="radio" name="q1"> o programa de texto onde você digita SQL</label>
+<label><input type="radio" name="q1"> o programa que fica ligado, escuta a porta 5432 e guarda os dados</label>
+<label><input type="radio" name="q1"> uma planilha que aceita comandos</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que é a chave primária de uma tabela?</p>
+<label><input type="radio" name="q2"> a primeira coluna, sempre chamada nome</label>
+<label><input type="radio" name="q2"> a senha do banco</label>
+<label><input type="radio" name="q2"> a coluna que identifica cada linha e não se repete</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>select nome, preco * 2 as dobro from
+produtos;</code> não altera os preços guardados?</p>
+<label><input type="radio" name="q3"> porque a conta é feita só para a resposta; consultar não muda dado</label>
+<label><input type="radio" name="q3"> porque o banco sempre ignora contas</label>
+<label><input type="radio" name="q3"> porque falta um <code>commit</code></label>
+</div>
+
+<p>Um último aviso prático sobre o painel deste guia: ele roda o PostgreSQL de verdade dentro do navegador,
+então o primeiro clique em <em>Rodar</em> baixa cerca de 16 MB (fica no cache depois). Não há servidor de rede
+aqui: conexão de fora, replicação e backup não acontecem no painel — quando a aula precisar deles, você verá
+uma transcrição de servidor real, identificada como tal.</p>
+
+<h2>Resumo</h2>
+
+<p>Banco de dados relacional guarda dados em tabelas que se relacionam por chaves, e é isso que permite mudar
+um nome uma vez e ver o efeito em todo lugar. Servidor guarda, cliente pede; o <code>psql</code> é o cliente
+deste guia. Tabela é grade com colunas tipadas, linha é registro, chave primária é o número que identifica a
+linha. PostgreSQL é livre, segue o padrão SQL, prefere recusar a guardar algo errado e cresce com o projeto.
+SQL é declarativo: você diz o que quer, em inglês, e termina com ponto e vírgula no <code>psql</code>. E
+consultar não muda dado: coluna calculada é conta feita na hora. Na próxima aula a Ana desenha o banco da
+padaria no papel e descobre por que <code>pedidos</code> e <code>itens_pedido</code> são duas tabelas, e não
+uma.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

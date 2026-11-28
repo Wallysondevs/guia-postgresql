@@ -1,0 +1,608 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Custo e estatísticas | Guia PostgreSQL</title>
+<meta name="description" content="Como o PostgreSQL escolhe o plano: as unidades de custo, o random_page_cost, o ANALYZE e as estatísticas do pg_stats que mudam o plano de um dia para o outro.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Custo e <span class="hl">estatísticas</span></h1>
+<p class="intro">A Ana tem uma consulta de relatório que rodava em um piscar e, de um dia para o outro,
+começou a demorar oito segundos. Ela não mudou o SQL. Ninguém mexeu no índice. E, no entanto, o banco
+passou a fazer outra coisa: trocou o caminho escrito na consulta por uma varredura completa. Não é
+bruxaria nem defeito — é o planejador refazendo a conta com dados novos. Nesta aula a Ana abre a
+calculadora do PostgreSQL: entende o que é uma unidade de <em>custo</em>, o que são as
+<em>estatísticas</em> que o planejador guarda sobre cada tabela, e por que a mesma frase SQL pode virar
+dois planos diferentes conforme o dia.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que o custo do <code>explain</code> não é tempo.</li>
+  <li>As quatro constantes que formam o preço de qualquer plano.</li>
+  <li>O que o planejador sabe sobre a tabela — e o que ele chuta quando não sabe.</li>
+  <li>Como rodar <code>analyze</code> e o que muda no plano depois disso.</li>
+  <li>O que é <code>random_page_cost</code> e por que o disco muda esse número.</li>
+  <li>Como ler <code>n_distinct</code>, <code>correlation</code> e os valores mais comuns.</li>
+  <li>Por que o plano muda de um dia para o outro sem ninguém mexer em nada.</li>
+  <li>A diferença entre estimativa e realidade no <code>explain analyze</code>.</li>
+  <li>O que conferir quando um plano começa a assustar.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a consulta que mudou de ideia sozinha</h2>
+
+<p>O relatório da Ana soma as vendas por dia. Na terça-feira, o banco respondia em milissegundos usando
+um índice. Na quarta, com a mesma consulta e o mesmo índice, ele passou a ler a tabela inteira. A Ana
+achou que tinha estragado alguma coisa e rodou <code>explain</code> duas vezes para comparar. O texto era
+parecido, mas os números não: as linhas estimadas tinham mudado.</p>
+
+<p>Isso acontece porque o PostgreSQL não guarda um plano pronto. Toda vez que uma consulta chega, o
+<strong>planejador</strong> monta um plano novo — ou, para ser exato, compara os caminhos possíveis e
+escolhe o que parece mais barato. Ele não sabe quanto tempo vai levar; ele sabe estimar um
+<em>custo</em>. E a estimativa vem de duas fontes: a tabela de preços (quanto custa ler uma página, quanto
+custa processar uma linha) e as estatísticas (quantas linhas existem, quantas passam no filtro, se os
+dados estão em ordem).</p>
+
+<p>Quando uma dessas duas fontes muda, o plano muda. A tabela de preços só muda se alguém mexer nas
+configurações. As estatísticas mudam sozinhas: a tabela cresce, o <code>autovacuum</code> roda,
+o número de linhas com cada valor se redistribui. É por isso que a resposta certa para “por que o plano
+mudou?” quase nunca é “porque o banco é instável”. É “porque os dados mudaram e o planejador percebeu”.</p>
+
+<h2>2. O custo não é tempo</h2>
+
+<p>O primeiro desentendimento de quem começa é achar que <code>cost=0.00..18.88</code> são milissegundos.
+Não são. Custo é uma unidade inventada, sem unidade nenhuma, que serve só para comparar um plano com
+outro dentro da mesma consulta. O modelo é simples: ler uma página do disco em sequência custa 1; ler
+uma página fora de ordem custa mais; processar uma linha custa uma fração pequena.</p>
+
+<pre class="file" data-file="plano.txt">Seq Scan on produtos  (cost=0.00..18.88 rows=4 width=86)
+  Filter: (preco = 6.00)</pre>
+
+<p>A linha é curta e carrega cinco informações. <code>Seq Scan on produtos</code> é o método: leu a
+tabela de ponta a ponta. <code>cost=0.00..18.88</code> são dois números — o custo para começar a devolver
+a primeira linha e o custo total até a última. <code>rows=4</code> é a aposta do planejador: quantas
+linhas passam no filtro. <code>width=86</code> é a largura média de cada linha, em bytes, usada para
+estimar memória. E <code>Filter</code> diz que a condição foi testada linha por linha, depois de ler.</p>
+
+<dl class="anatomy">
+<dt>cost=0.00..18.88</dt>
+<dd>Dois custos: o de inicialização (antes da primeira linha) e o total. Nunca são segundos.</dd>
+<dt>rows=4</dt>
+<dd>A estimativa de linhas devolvidas. Vem das estatísticas; sem estatística, é um chute padrão.</dd>
+<dt>width=86</dt>
+<dd>A largura média da linha em bytes. Com <code>*</code>, o planejador assume valores padrão.</dd>
+<dt>Seq Scan</dt>
+<dd>Leu a tabela inteira, página por página, em ordem. É o caminho mais simples — e às vezes o melhor.</dd>
+<dt>Filter</dt>
+<dd>A condição foi aplicada a cada linha lida. O contraste é <code>Index Cond</code>, aplicada pelo
+índice, sem ler o que não interessa.</dd>
+<dt>analyze</dt>
+<dd>A parte “real” do <code>explain analyze</code>: tempo e linhas de verdade. Nas caixas, o tempo é do
+wasm e não vale como promessa de produção.</dd>
+</dl>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As quatro constantes que formam o preço de um plano</caption>
+<thead><tr><th>Constante</th><th>Valor padrão</th><th>O que significa</th></tr></thead>
+<tbody>
+<tr><td><code>seq_page_cost</code></td><td>1</td><td>Uma página lida em ordem. É a régua: todas as
+outras constantes são comparadas a ela.</td></tr>
+<tr><td><code>random_page_cost</code></td><td>4</td><td>Uma página lida fora de ordem — o salto que o
+índice obriga. Disco mecânico pede 4; SSD pede perto de 1.1.</td></tr>
+<tr><td><code>cpu_tuple_cost</code></td><td>0.01</td><td>Processar uma linha: testar o
+<code>where</code>, montar a saída.</td></tr>
+<tr><td><code>effective_cache_size</code></td><td>4GB</td><td>A memória que o sistema tem para cache.
+Não reserva nada: só informa o planejador de que páginas lidas tendem a ficar.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Com esses quatro números, o planejador soma: páginas lidas vezes o preço da página, mais linhas
+processadas vezes <code>cpu_tuple_cost</code>, mais o custo de comparar valores. O plano com a menor soma
+ganha. É uma conta grosseira, feita em microssegundos, com dados que podem estar desatualizados — e é
+justamente por ser grosseira que ela precisa ser entendida, e não decorada.</p>
+
+<h2>3. O que o planejador sabe sobre a tabela</h2>
+
+<p>Antes de somar, o planejador precisa de quantidades. Quantas linhas tem a tabela? Quantas páginas?
+Quantas linhas passam em <code>preco = 6.00</code>? Ele guarda essas respostas em dois lugares do catálogo:
+<code>pg_class</code>, com <code>reltuples</code> (linhas) e <code>relpages</code> (páginas), e
+<code>pg_stats</code>, com uma linha por coluna analisada.</p>
+
+<p>O banco de exemplo do guia começa sem essas respostas, e isso é ótimo para aprender: dá para ver o
+planejador chutando. A caixa abaixo mostra o <code>reltuples</code> da tabela
+<code>produtos</code> — ele vale <code>-1</code>, que quer dizer “nunca fui contada” — e o plano de uma
+consulta simples. Repare no <code>cost</code> e no <code>width</code>: sem estatística, o planejador usa
+valores padrão e erra feio.</p>
+
+<div class="trypg" data-goal="texto:ANALYZE;;valor:select reltuples::int from pg_class where relname = 'produtos'=4;;valor:select count(*) from pg_stats where tablename = 'produtos'=5">
+  <p class="try-task">A tabela <code>produtos</code> nunca foi analisada: <code>reltuples</code> está em
+  <code>-1</code> e o <code>pg_stats</code> está vazio para ela. Rode o <code>analyze</code> e repita as
+  duas consultas: o custo do plano cai e as linhas passam a ser conhecidas.</p>
+<pre class="sql">
+select reltuples::int as linhas,
+       relpages as paginas
+from pg_class
+where relname = 'produtos';
+
+explain select *
+from produtos
+where preco = 6.00;</pre>
+<pre class="out">
+linhas | paginas
+-------+--------
+    -1 |       0
+(1 row)
+QUERY PLAN
+--------------------------------------------------------
+Seq Scan on produtos  (cost=0.00..18.88 rows=4 width=86)
+  Filter: (preco = 6.00)
+(2 rows)
+</pre>
+<pre class="solucao">
+analyze produtos;
+
+select reltuples::int as linhas,
+       relpages as paginas
+from pg_class
+where relname = 'produtos';
+
+explain select *
+from produtos
+where preco = 6.00;</pre>
+</div>
+
+<p>Compare as duas saídas. Antes, o custo total era <code>18.88</code> e a largura média, <code>86</code>
+bytes; depois, o custo caiu para <code>1.05</code> e a largura para <code>36</code> — e a estimativa de
+linhas foi de <code>4</code> para <code>1</code>. Nada na tabela mudou. O que mudou foi o
+<em>conhecimento</em> sobre ela: agora o banco sabe que são 4 linhas em 1 página, e não 1.000 linhas em
+10 páginas, que é o padrão interno quando ninguém contou nada.</p>
+
+<p>Esse é o motivo mais comum de “consulta lenta em tabela nova”: o planejador está adivinhando. Em uma
+tabela recém-carregada com dez mil linhas, ele pode achar que são mil e escolher um plano que só faz
+sentido para mil. Rodar <code>analyze</code> depois de uma carga grande é o gesto mais barato de
+otimização que existe.</p>
+
+<h2>4. O ANALYZE, a amostra e o autovacuum</h2>
+
+<p><code>analyze produtos</code> lê a tabela — na verdade, uma <em>amostra</em> dela — e grava o resumo
+em <code>pg_statistic</code>. Você lê esse resumo pela visão <code>pg_stats</code>, que é mais amigável.
+A amostra padrão é de 30.000 linhas (o <code>default_statistics_target</code> é 100, e o banco coleta
+300 vezes esse número). Numa tabela pequena, é a tabela inteira; numa tabela grande, é uma fração — e é
+por isso que estatística é aproximação, não censo.</p>
+
+<p>Quem roda isso no dia a dia não é você: é o <code>autovacuum</code>, um processo de fundo que passa
+nas tabelas quando elas mudam o suficiente e chama tanto o <code>vacuum</code> (limpeza de linhas
+mortas — o que sobra de cada <a href="delete.html">delete</a>) quanto o <code>analyze</code> (estatísticas). Em um banco de produção, as estatísticas de uma
+tabela movimentada se atualizam sozinhas a cada poucos minutos. Em uma carga em massa — importação de
+arquivo, restauração de backup —, o gatilho pode demorar, e aí vale rodar <code>analyze</code> à mão.</p>
+
+<pre class="file" data-file="session.txt">analyze produtos;
+analyze verbose vendas;
+analyze;</pre>
+
+<p>Três formas, três usos. Com o nome da tabela, você analisa só ela, agora. Com <code>verbose</code>, o
+banco conta o que fez (quantas linhas leu, quanto tempo levou) — útil quando a estatística parece não
+mudar. Sem nome nenhum, ele analisa o banco inteiro, o que é raro e demora. Existe ainda
+<code>analyze (skip_locked)</code> e outras opções que ficam para o nível de produção; aqui basta saber
+que <code>analyze</code> não trava a tabela para leitura e não muda dado nenhum.</p>
+
+<h2>5. random_page_cost: o preço de ler fora de ordem</h2>
+
+<p>Das quatro constantes, a que mais muda plano é <code>random_page_cost</code>. Ela responde a uma
+pergunta física: quanto custa pular de uma página para outra no disco? Em disco mecânico, pular significa
+esperar o braço se mover, e por isso o padrão é <code>4</code> — quatro vezes o custo de ler em
+sequência. Em SSD, pular não custa quase nada, e a recomendação da comunidade é baixar para
+<code>1.1</code>.</p>
+
+<p>Esse número não é “a verdade do seu hardware”, é uma aposta do projeto do PostgreSQL, feita para um
+disco de 1990. Em servidor moderno com memória sobrando, manter 4 faz o planejador evitar índices que
+seriam ótimos. É por isso que quase todo servidor de produção ajusta essa constante. E dá para ver o
+efeito dela na hora, dentro de uma sessão, com <code>set</code>:</p>
+
+<div class="trypg" data-goal="texto:Seq Scan on vendas;;valor:select count(*) from vendas where dia = date '2026-05-10'=3">
+  <p class="try-task">A consulta usa o índice e custa <code>4.30..9.36</code>. Simule um disco em que ler
+  fora de ordem é caríssimo: acrescente <code>set random_page_cost = 200;</code> antes do
+  <code>explain</code> e veja o plano abandonar o índice.</p>
+<pre class="sql">
+create table vendas (
+  id serial primary key,
+  dia date not null,
+  valor numeric(8,2) not null
+);
+
+insert into vendas (dia, valor)
+select date '2026-01-01' +
+       (g % 300),
+       (g % 40) + 1
+from generate_series(1, 900) g;
+
+create index vendas_dia_idx
+  on vendas (dia);
+
+analyze vendas;
+
+explain select * from vendas
+where dia = date '2026-05-10';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 900
+CREATE INDEX
+ANALYZE
+QUERY PLAN
+---------------------------------------------------------------------------
+Bitmap Heap Scan on vendas  (cost=4.30..9.36 rows=3 width=13)
+  Recheck Cond: (dia = '2026-05-10'::date)
+  -&gt;  Bitmap Index Scan on vendas_dia_idx  (cost=0.00..4.30 rows=3 width=0)
+        Index Cond: (dia = '2026-05-10'::date)
+(4 rows)
+</pre>
+<pre class="solucao">
+create table vendas (
+  id serial primary key,
+  dia date not null,
+  valor numeric(8,2) not null
+);
+
+insert into vendas (dia, valor)
+select date '2026-01-01' +
+       (g % 300),
+       (g % 40) + 1
+from generate_series(1, 900) g;
+
+create index vendas_dia_idx
+  on vendas (dia);
+
+analyze vendas;
+
+explain select * from vendas
+where dia = date '2026-05-10';
+
+set random_page_cost = 200;
+
+explain select * from vendas
+where dia = date '2026-05-10';
+
+show random_page_cost;</pre>
+</div>
+
+<p>Repare no que <em>não</em> mudou: <code>rows=3</code> nos dois planos. As estatísticas estão
+intactas, a consulta é a mesma e a tabela também. O que mudou foi o preço: cada uma das três idas à
+tabela passa a ser cobrada como leitura aleatória, a 200 unidades cada — só isso daria 600. O
+<code>Seq Scan</code>, que só lê páginas em ordem, continua em <code>16.25</code>. O plano novo é
+<code>Seq Scan on vendas (cost=0.00..16.25 rows=3 width=13)</code>, e o <code>Bitmap Heap Scan</code>
+sumiu.</p>
+
+<p>Duas coisas importantes sobre esse <code>set</code>. A primeira: ele vale só para a sessão atual — ao
+fechar o <code>psql</code>, volta ao padrão. A segunda: no servidor de verdade, a mudança permanente é
+feita com <code>alter system</code>, que grava a configuração num arquivo e é lida por todas as conexões.
+É a transcrição de uma sessão real num servidor, porque a caixa do guia só alcança a sessão dela:</p>
+
+<pre class="term">loja=# alter system set random_page_cost = 1.1;
+ALTER SYSTEM
+loja=# select pg_reload_conf();
+ pg_reload_conf
+----------------
+ t
+(1 row)
+
+loja=# show random_page_cost;
+ random_page_cost
+------------------
+ 1.1
+(1 row)</pre>
+
+<p>Nunca mexa nisso no escuro. <code>alter system</code> vale para o servidor inteiro e afeta todos os
+planos de todas as consultas; uma mudança mal calibrada pode transformar índices bons em planos ruins.
+O caminho seguro é medir antes: rode as consultas de verdade com <code>explain analyze</code>, compare o
+tempo com <code>4</code> e com <code>1.1</code>, e só então torne a mudança permanente — sempre com
+alguém sabendo o que foi feito e como desfazer.</p>
+
+<h2>6. n_distinct: quantos valores diferentes existem</h2>
+
+<p>A estatística que mais influencia a estimativa de linhas é <code>n_distinct</code>: quantos valores
+diferentes uma coluna tem. Ela aparece em três formatos, e o sinal conta a história. Um número positivo é
+a contagem absoluta — <code>5</code> quer dizer cinco valores distintos. Um número negativo entre 0 e -1
+é uma <em>fração</em> do total de linhas — <code>-0.5</code> quer dizer “metade das linhas tem valores
+diferentes”. E <code>-1</code> quer dizer “todos os valores são distintos”, como em uma chave primária.</p>
+
+<p>Na tabela <code>produtos</code> do guia, depois do <code>analyze</code>, os números são estes:</p>
+
+<pre class="term">loja=# select attname, n_distinct, correlation from pg_stats
+loja-#   where tablename = 'produtos' order by attname;
+ attname   | n_distinct | correlation
+-----------+------------+-------------
+ categoria |       -0.5 |           0
+ estoque   |         -1 |        -0.8
+ id        |         -1 |           1
+ nome      |         -1 |         0.2
+ preco     |         -1 |         0.8
+(5 rows)</pre>
+
+<p>A leitura é direta. <code>id</code> é <code>-1</code> porque cada produto tem um id diferente.
+<code>categoria</code> é <code>-0.5</code> porque são duas categorias em quatro linhas — metade.
+<code>preco</code> é <code>-1</code> porque os quatro preços são distintos (0.90, 6.00, 18.50, 9.90).
+Com isso o banco sabe que <code>where categoria = 'padaria'</code> devolve mais ou menos duas linhas, e
+<code>where id = 3</code> devolve uma.</p>
+
+<p>O outro número da tabela, <code>correlation</code>, mede o quanto os dados estão em ordem física em
+relação àquela coluna. Vale <code>1</code> quando as linhas estão perfeitamente ordenadas e
+<code>0</code> quando estão espalhadas. Isso importa porque ler 100 linhas em ordem é quase tão barato
+quanto ler em sequência, mas ler 100 linhas espalhadas custa 100 leituras aleatórias. O
+<code>correlation</code> é o que faz o planejador tratar um índice como “quase sequencial” e preferi-lo
+mesmo quando a seletividade não é tão alta.</p>
+
+<p>Além do <code>n_distinct</code>, o <code>pg_stats</code> guarda a lista dos valores mais comuns com
+suas frequências (<code>most_common_vals</code> e <code>most_common_freqs</code>) e um histograma dos
+demais. Para a categoria da padaria, a lista é curta e reveladora:</p>
+
+<pre class="file" data-file="pg_stats.sql">select most_common_vals::text as valores,
+       most_common_freqs::text as frequencias,
+       n_distinct
+from pg_stats
+where tablename = 'produtos' and attname = 'categoria';</pre>
+
+<pre class="term"> valores           | frequencias | n_distinct
+------------------+-------------+-----------
+ {bebidas,padaria} | {0.5,0.5}   |       -0.5
+(1 row)</pre>
+
+<p>É essa lista que faz o planejador acertar uma consulta por valor específico mesmo quando a média da
+coluna enganaria. Se <code>padaria</code> fosse 90% da tabela e <code>bebidas</code> 10%, a média diria
+“metade” e o plano sairia errado para as duas consultas. Com os valores mais comuns, ele sabe que
+<code>where categoria = 'padaria'</code> devolve quase tudo — e que varrer é melhor — enquanto
+<code>where categoria = 'bebidas'</code> devolve pouco e merece índice.</p>
+
+<h2>7. Por que o plano muda de um dia para o outro</h2>
+
+<p>Voltamos à cena do começo. A Ana não mudou nada, mas a tabela mudou: entrou a promoção do dia, e
+quatro mil vendas caíram na mesma data. As estatísticas antigas diziam “três linhas por dia”; as novas
+dizem “2.703 linhas neste dia”. O plano antigo era um índice justamente porque o dia era seletivo. Com a
+nova distribuição, o dia deixou de ser seletivo — e o índice virou o caminho caro.</p>
+
+<div class="trypg" data-goal="texto:Seq Scan on vendas;;valor:select count(*) from vendas where dia = date '2026-05-10'=2703;;valor:select n_distinct from pg_stats where tablename = 'vendas' and attname = 'dia'=300">
+  <p class="try-task">A tabela tem 900 vendas espalhadas em 300 dias e o plano usa o índice. Agora chega
+  a promoção: acrescente o bloco que insere 2.700 vendas no dia <code>2026-05-10</code>, rode o
+  <code>analyze</code> e repita o <code>explain</code>. O plano tem de virar <code>Seq Scan</code>.</p>
+<pre class="sql">
+create table vendas (
+  id serial primary key,
+  dia date not null,
+  valor numeric(8,2) not null
+);
+
+insert into vendas (dia, valor)
+select date '2026-01-01' +
+       (g % 300),
+       (g % 40) + 1
+from generate_series(1, 900) g;
+
+create index vendas_dia_idx
+  on vendas (dia);
+
+analyze vendas;
+
+explain select * from vendas
+where dia = date '2026-05-10';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 900
+CREATE INDEX
+ANALYZE
+QUERY PLAN
+---------------------------------------------------------------------------
+Bitmap Heap Scan on vendas  (cost=4.30..9.36 rows=3 width=13)
+  Recheck Cond: (dia = '2026-05-10'::date)
+  -&gt;  Bitmap Index Scan on vendas_dia_idx  (cost=0.00..4.30 rows=3 width=0)
+        Index Cond: (dia = '2026-05-10'::date)
+(4 rows)
+</pre>
+<pre class="solucao">
+create table vendas (
+  id serial primary key,
+  dia date not null,
+  valor numeric(8,2) not null
+);
+
+insert into vendas (dia, valor)
+select date '2026-01-01' +
+       (g % 300),
+       (g % 40) + 1
+from generate_series(1, 900) g;
+
+create index vendas_dia_idx
+  on vendas (dia);
+
+analyze vendas;
+
+explain select * from vendas
+where dia = date '2026-05-10';
+
+insert into vendas (dia, valor)
+select date '2026-05-10',
+       (g % 40) + 1
+from generate_series(1, 2700) g;
+
+analyze vendas;
+
+select n_distinct,
+       correlation
+from pg_stats
+where tablename = 'vendas'
+  and attname = 'dia';
+
+explain select * from vendas
+where dia = date '2026-05-10';</pre>
+</div>
+
+<p>A comparação, lado a lado, é a aula inteira em quatro linhas. Antes:
+<code>Bitmap Heap Scan on vendas (cost=4.30..9.36 rows=3 width=13)</code>. Depois:
+<code>Seq Scan on vendas (cost=0.00..65.00 rows=2703 width=13)</code>. O mesmo comando, o mesmo índice
+disponível, planos opostos — porque o número de linhas mudou e o <code>analyze</code> contou.</p>
+
+<p>Existe um detalhe que confunde: o índice continua lá e continua sendo mantido a cada
+<code>insert</code>. O que mudou é que ele deixou de valer a pena <em>para esta consulta</em>. Se a Ana
+filtrar por um dia vazio, o planejador volta a usar o índice na hora. A escolha é por consulta, não por
+tabela: é por isso que duas consultas na mesma tabela podem usar caminhos diferentes no mesmo minuto.</p>
+
+<p>Há mais dois motivos para um plano mudar sem você tocar em nada. O primeiro é a
+<strong>amostra</strong>: o <code>analyze</code> lê uma parte das linhas, então dois <code>analyze</code>
+seguidos podem dar números levemente diferentes e virar o plano de uma consulta que está no limite. O
+segundo é o <strong>plano preparado</strong>: consultas preparadas guardam o plano e podem deixá-lo
+velho por muito tempo — o assunto de uma aula própria. No dia a dia, o que você precisa saber é que um
+plano não é uma promessa; é uma aposta feita com os dados de agora.</p>
+
+<h2>8. Estimativa não é verdade</h2>
+
+<p>O <code>explain</code> mostra a aposta. O <code>explain analyze</code> mostra a aposta ao lado do
+resultado, e é aí que você vê a diferença. A consulta abaixo filtra por um dia que não existe na tabela:
+o planejador estima <code>rows=6</code> — a média de linhas por dia — e encontra zero.</p>
+
+<pre class="term">loja=# explain analyze select * from vendas where dia = date '2026-12-31';
+                                              QUERY PLAN
+------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on vendas  (cost=4.32..14.29 rows=6 width=13) (actual time=0.070..0.071 rows=0.00 loops=1)
+   Recheck Cond: (dia = '2026-12-31'::date)
+   Buffers: shared read=2
+   ->  Bitmap Index Scan on vendas_dia_idx  (cost=0.00..4.32 rows=6 width=0) (actual time=0.050..0.051 rows=0.00 loops=1)
+         Index Cond: (dia = '2026-12-31'::date)
+         Index Searches: 1
+         Buffers: shared read=2
+ Planning Time: 0.047 ms
+ Execution Time: 0.114 ms
+(9 rows)</pre>
+
+<p>Repare nos dois <code>rows</code> de cada linha: o primeiro é a estimativa, o segundo (dentro de
+<code>actual</code>) é o que aconteceu. Estimar 6 e achar 0 não é erro: a estatística não guarda cada
+data individualmente, guarda a média e a lista dos valores mais comuns. O erro só vira problema quando é
+grande e sistemático — estimar 10 e achar 10.000, ou estimar 100.000 e achar 10. Aí a causa costuma ser
+estatística velha, coluna com distribuição esquisita, ou uma condição que o planejador não consegue
+prever (função, expressão, correlação entre duas colunas).</p>
+
+<p>Também vale olhar <code>Buffers</code>: ele diz quantas páginas vieram do disco e quantas vieram do
+cache. Se o plano lê mil páginas do disco e o tempo assusta, o problema pode ser cache frio — e não
+plano ruim. É a diferença entre “a consulta é pesada” e “esta consulta é pesada na primeira vez”.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A tabela cresceu e o plano virou</p>
+<p>A Ana importou um ano de vendas de uma planilha e a consulta do relatório piorou na mesma hora.
+A causa provável é estatística velha: o <code>autovacuum</code> ainda não passou, e o planejador continua
+achando que a tabela tem 900 linhas. O primeiro gesto é <code>analyze vendas</code> e rodar o
+<code>explain</code> de novo. Se o plano mudar sozinho depois disso, era isso — e não havia nada de
+errado com a consulta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice existe, mas o plano é Seq Scan</p>
+<p>Nem sempre é defeito. Se a consulta devolve uma fatia grande da tabela, ler tudo em ordem é mais
+barato que saltar pelo índice e voltar para buscar cada linha. A conferência é rápida: veja as
+<code>rows</code> estimadas contra o total de linhas (<code>reltuples</code>). Se a estimativa passa de
+10% ou 20% da tabela, o <code>Seq Scan</code> está certo — e o ganho viria de outro lugar, como um
+índice que cubra a consulta inteira ou um filtro mais seletivo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O plano é bom no servidor e ruim no notebook</p>
+<p>Mesma consulta, mesma versão, plano diferente. A explicação está nas constantes: no notebook com SSD,
+<code>random_page_cost</code> deveria ser baixo; no servidor com disco de rede, alto. Se as duas máquinas
+usam o padrão <code>4</code>, o planejador erra nas duas — só que para lados diferentes. Comparar planos
+entre máquinas sem comparar configurações é comparar receitas sem olhar o forno.</p>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que olhar no plano e o que fazer</caption>
+<thead><tr><th>O que você vê</th><th>O que costuma significar</th><th>O primeiro gesto</th></tr></thead>
+<tbody>
+<tr><td><code>rows</code> muito diferente do <code>actual rows</code></td><td>Estatística velha ou
+distribuição esquisita</td><td><code>analyze</code> na tabela e comparar de novo</td></tr>
+<tr><td><code>Seq Scan</code> com <code>rows</code> alto</td><td>A consulta devolve muita linha; varrer é
+o certo</td><td>Nada a consertar; filtrar melhor é decisão de produto</td></tr>
+<tr><td><code>Seq Scan</code> com <code>rows</code> baixo</td><td>Falta índice, ou o índice não casa com
+a condição (o caso da aula de <a href="indice-de-expressao.html">índice de expressão</a>)</td><td>Conferir a expressão e o tipo da coluna</td></tr>
+<tr><td><code>Filter</code> em vez de <code>Index Cond</code></td><td>O índice existe mas não foi usado
+naquela condição</td><td>Comparar a consulta com a definição do índice</td></tr>
+<tr><td>Custo alto no <code>Bitmap Heap Scan</code></td><td>Muitas idas aleatórias à tabela</td>
+<td>Avaliar <code>random_page_cost</code> e a ordem física dos dados</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>A missão é a mesma da caixa, sem a caixa: em uma tabela que nunca foi analisada, o
+<code>reltuples</code> vale <code>-1</code>. Qual comando faz o planejador conhecer o tamanho dela?</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando que atualiza as estatísticas</p>
+<div class="ex-code"><input data-answer="analyze produtos|analyze produtos;">;
+
+select reltuples::int from pg_class where relname = 'produtos';</div>
+<p class="ex-dica">Dica: o comando aceita o nome da tabela logo depois da palavra. Existe também o
+<code>vacuum analyze</code>, que limpa e analisa na mesma passada, e o <code>analyze</code> sem nome, que
+percorre o banco inteiro.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que significa o <code>cost=0.00..18.88</code> do
+<code>explain</code>?</p>
+<label><input type="radio" name="q1"> 18,88 milissegundos para a consulta terminar</label>
+<label><input type="radio" name="q1"> um valor comparativo em unidades de custo, não em segundos</label>
+<label><input type="radio" name="q1"> 18,88 páginas lidas do disco</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>reltuples = -1</code> quer dizer em
+<code>pg_class</code>?</p>
+<label><input type="radio" name="q2"> a tabela está corrompida</label>
+<label><input type="radio" name="q2"> a tabela tem uma linha negativa</label>
+<label><input type="radio" name="q2"> a tabela nunca foi analisada, e o planejador está chutando</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que aumentar <code>random_page_cost</code> pode
+trocar um <code>Bitmap Heap Scan</code> por um <code>Seq Scan</code>?</p>
+<label><input type="radio" name="q3"> porque encarece cada leitura fora de ordem, e varrer em sequência
+passa a ser mais barato</label>
+<label><input type="radio" name="q3"> porque apaga os índices que não são usados</label>
+<label><input type="radio" name="q3"> porque diminui o número de linhas da tabela</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O plano é uma aposta feita com duas fontes: as constantes de custo e as estatísticas. Custo não é
+tempo: <code>seq_page_cost</code> vale 1, <code>random_page_cost</code> vale 4 por padrão e
+<code>cpu_tuple_cost</code>, 0.01. As estatísticas moram em <code>pg_class</code>
+(<code>reltuples</code>, <code>relpages</code>) e em <code>pg_stats</code> (<code>n_distinct</code>,
+<code>correlation</code>, valores mais comuns, histograma); sem <code>analyze</code>, o
+<code>reltuples</code> fica em <code>-1</code> e o planejador usa valores padrão. Na tabela do guia, o
+<code>analyze</code> levou o custo de <code>18.88</code> para <code>1.05</code> e a estimativa de
+<code>rows</code> de 4 para 1.</p>
+
+<p><code>n_distinct</code> é <code>-1</code> quando todos os valores são distintos e uma fração negativa
+quando os valores se repetem — <code>-0.5</code> é metade das linhas. <code>correlation</code> perto de 1
+quer dizer dados em ordem física, o que favorece o índice. E o plano muda de um dia para o outro porque
+os dados mudam: as mesmas 900 vendas em 300 dias viravam <code>Bitmap Heap Scan</code> com
+<code>rows=3</code>; depois de 2.700 vendas no mesmo dia e um <code>analyze</code>, viraram
+<code>Seq Scan</code> com <code>rows=2703</code>. Antes de culpar o banco, rode <code>analyze</code>,
+compare estimativa com realidade no <code>explain analyze</code> e pergunte se o plano escolhido não é,
+de fato, o mais barato para o que você pediu.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

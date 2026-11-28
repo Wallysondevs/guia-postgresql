@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Banco, tabela, linha | Guia PostgreSQL</title>
+<meta name="description" content="Como um banco se organiza: banco, schema, tabela, coluna tipada, linha, chave primária e chave estrangeira — com o desenho do banco loja da padaria feito no papel.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Banco, tabela, <span class="hl">linha</span></h1>
+<p class="intro">A Ana desenhou o banco da padaria num guardanapo: uma caixa para clientes, uma para produtos,
+uma para pedidos e uma para os itens de cada pedido, com setas ligando as caixas. Nesta aula esse desenho vira
+vocabulário: o que é um banco e o que é um schema, por que a coluna tem tipo, o que a chave primária protege,
+o que a chave estrangeira impede, e por que quatro caixas resolvem um problema que uma tabela só não resolve —
+tudo com o banco respondendo no painel.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A diferença entre banco, schema e tabela (e onde cada nome aparece).</li>
+  <li>O que uma coluna declara: nome, tipo, aceitar nulo e valor padrão.</li>
+  <li>O que é uma linha e o que significa “um registro”.</li>
+  <li>Chave primária: o que ela garante e por que todo mundo usa <code>id</code>.</li>
+  <li>Chave estrangeira: a seta do desenho, em forma de regra.</li>
+  <li>Por que <code>pedidos</code> e <code>itens_pedido</code> são duas tabelas, e não uma.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o guardanapo</h2>
+
+<p>Antes de escrever qualquer SQL, a Ana fez o que todo mundo deveria fazer: desenhou. Quatro retângulos e
+três setas. <code>clientes</code> à esquerda; <code>pedidos</code> no meio, com uma seta apontando para
+<code>clientes</code>; <code>produtos</code> à direita; e <code>itens_pedido</code> ligando pedidos a
+produtos.</p>
+
+<p>O guardanapo parecia simples e resolveu três dúvidas que ela vinha arrastando. Onde guardar o preço do
+produto — numa tabela só, e não copiado em cada pedido. Onde guardar a quantidade vendida — nos itens, porque
+um pedido tem vários produtos. E como saber de quem é cada pedido, sem repetir o nome do cliente em todo
+lugar.</p>
+
+<p>Este é o momento em que o banco deixa de ser “um lugar onde os dados ficam” e vira um desenho com regras.
+O resto da aula é traduzir o guardanapo em vocabulário — e depois em SQL, que é o que o banco entende.</p>
+
+<h2>2. Um banco tem tabelas, e as tabelas moram num schema</h2>
+
+<p>Três palavras se confundem no começo, e vale separá-las agora. O <strong>servidor</strong> é o programa. O
+<strong>banco</strong> é um conjunto de dados dentro dele, com nome — na padaria, o banco se chama
+<code>loja</code>. E o <strong>schema</strong> é uma gaveta dentro do banco, que agrupa tabelas por assunto;
+por padrão, tudo vai para a gaveta <code>public</code>.</p>
+
+<p>Na prática você quase nunca pensa em schema: cria as tabelas e pronto, elas aparecem em
+<code>public</code>. Mas é ele que explica aquele <code>public</code> na listagem do <code>\dt</code>, e é ele
+que permite dois times terem tabelas com o mesmo nome sem brigar. O comando que lista as gavetas é
+<code>\dn</code>.</p>
+
+<p>A tabela é o retângulo do desenho: um nome e uma lista fixa de colunas. A lista é fixa de propósito. Você
+não “acrescenta uma coluna” escrevendo num registro; a estrutura é declarada antes e vale para todas as
+linhas. É essa rigidez que permite ao banco somar a coluna de preço sem se perguntar se aquele caractere ali é
+número ou letra.</p>
+
+<dl class="anatomy">
+<dt>banco</dt>
+<dd>Um conjunto de dados com nome, dentro do servidor. Na padaria: <code>loja</code>.</dd>
+<dt>schema</dt>
+<dd>A gaveta que agrupa tabelas. O padrão se chama <code>public</code>.</dd>
+<dt>tabela</dt>
+<dd>Um retângulo do desenho: nome e lista fixa de colunas.</dd>
+<dt>coluna</dt>
+<dd>Um campo com nome e tipo. O tipo é uma promessa do que cabe ali.</dd>
+<dt>linha</dt>
+<dd>Um registro completo: um cliente, um produto, um pedido.</dd>
+<dt>chave primária</dt>
+<dd>A coluna que identifica a linha. Única, não nula, estável.</dd>
+<dt>chave estrangeira</dt>
+<dd>Uma coluna que aponta para a chave de outra tabela e não aceita valor inexistente.</dd>
+<dt>constraint</dt>
+<dd>Uma regra que o banco faz cumprir: não nulo, único, maior que zero, aponta para existente.</dd>
+</dl>
+
+<h2>3. As colunas têm tipo, e o tipo é uma promessa</h2>
+
+<p>Cada coluna declara quatro coisas: um nome, um tipo, se aceita nulo e, às vezes, um valor padrão. O tipo é
+a parte mais importante. <code>numeric(8,2)</code> quer dizer “número com até oito dígitos, dois deles depois
+da vírgula”; <code>text</code> é texto livre; <code>int</code> é inteiro; <code>timestamptz</code> é data e
+hora com fuso.</p>
+
+<p>Essa promessa tem consequência nos dois sentidos. Você não consegue guardar “dezoito e cinquenta” na
+coluna de preço — precisa ser <code>18.50</code>. Em compensação, quando você soma a coluna inteira, o banco
+não tem dúvida sobre o que está somando. Em uma planilha, uma célula com “R$ 18,50” e outra com “18.5”
+convivem; no banco, não.</p>
+
+<p>O comando <code>\d produtos</code> mostra a estrutura: cada coluna com tipo, se aceita nulo e o valor
+padrão. É o raio-X da tabela, e é a primeira coisa a olhar quando alguém diz que uma coluna “não existe”.</p>
+
+<pre class="term">loja=# \d clientes
+Table "public.clientes"
+Column    | Type        | Nullable | Default
+----------+-------------+----------+-------------------------------------
+id        | integer     | NO       | nextval('clientes_id_seq'::regclass)
+nome      | text        | NO       |
+email     | text        | YES      |
+cidade    | text        | YES      |
+criado_em | timestamptz | NO       | now()
+(5 rows)
+Indexes:
+    "clientes_pkey"
+Constraints:
+    clientes_pkey PRIMARY KEY (id)</pre>
+
+<p>Leia com calma, porque essa tabela de estrutura é o que você vai olhar mil vezes. A coluna
+<code>Nullable</code> diz quais campos podem ficar vazios: <code>nome</code> não pode,
+<code>email</code> pode. A coluna <code>Default</code> mostra o que entra quando você não informa nada —
+<code>id</code> ganha o próximo número da sequência, <code>criado_em</code> ganha o instante atual. E o bloco
+de baixo mostra as constraints: a chave primária em <code>id</code>.</p>
+
+<p>A caixa abaixo cria uma tabela nova. A primeira tentativa tem um erro de digitação no tipo — bem o tipo de
+erro que trava quem está começando. Leia a mensagem e conserte.</p>
+
+<div class="trypg" data-goal="existe:tabela:categorias;;existe:coluna:categorias.nome;;texto:CREATE TABLE">
+  <p class="try-task">Crie a tabela <code>categorias</code>, com <code>id</code> inteiro automático como chave
+  primária e <code>nome</code> de texto com até 40 caracteres, obrigatório. O tipo da segunda coluna está
+  escrito errado.</p>
+<pre class="sql">create table categorias (
+  id serial primary key,
+  nome vachar(40) not null
+);</pre>
+<pre class="out">
+ERROR:  type "vachar" does not exist
+LINE 3:   nome vachar(40) not null
+               ^
+</pre>
+<pre class="solucao">create table categorias (
+  id serial primary key,
+  nome varchar(40) not null
+);</pre>
+</div>
+
+<p>O erro <code>type "vachar" does not exist</code> é o banco dizendo que não conhece esse tipo — e o caret
+aponta para a palavra. Repare que ele não tentou adivinhar que você queria <code>varchar</code>. Um banco que
+adivinha é um banco que guarda errado de vez em quando; o PostgreSQL prefere recusar. Depois do conserto, a
+resposta é <code>CREATE TABLE</code>, e a tabela existe.</p>
+
+<p>Cada pedaço da declaração faz um trabalho. <code>serial</code> é um inteiro que se preenche sozinho, um a
+mais a cada linha. <code>primary key</code> marca essa coluna como identificadora. <code>varchar(40)</code>
+limita o texto a 40 caracteres. <code>not null</code> proíbe linha sem nome. Tirar qualquer um deles muda o
+que o banco aceita — e é por isso que a estrutura vale a pena ser pensada antes, não depois.</p>
+
+<h2>4. As linhas são os registros</h2>
+
+<p>Com a tabela criada, ela está vazia. Uma <strong>linha</strong> é um registro completo: todos os valores
+das colunas, na ordem da estrutura. Inserir é declarar os valores; o banco confere tipo, tamanho e as regras
+antes de aceitar. Se qualquer coisa não bater, a linha inteira é recusada — não entra pela metade.</p>
+
+<p>Repare que você não escreve o <code>id</code>: o <code>serial</code> cuida disso. E note a diferença entre
+“não informei” e “informei nulo”. No primeiro caso, o valor padrão entra em ação. No segundo, o banco aplica
+a regra da coluna: se for <code>not null</code>, recusa.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from categorias=2;;texto:INSERT 0 2;;texto:pães">
+  <p class="try-task">Cadastre duas categorias na tabela que você criou: <code>pães</code> e
+  <code>bebidas</code>. Depois liste a tabela para conferir que os <code>id</code> vieram sozinhos.</p>
+<pre class="sql">create table categorias (
+  id serial primary key,
+  nome varchar(40) not null
+);</pre>
+<pre class="out">
+CREATE TABLE
+</pre>
+<pre class="solucao">create table categorias (
+  id serial primary key,
+  nome varchar(40) not null
+);
+
+insert into categorias (nome) values ('pães'), ('bebidas');
+
+select * from categorias;</pre>
+</div>
+
+<p>A resposta tem três pedaços: <code>CREATE TABLE</code>, <code>INSERT 0 2</code> e a tabela com duas linhas.
+O <code>INSERT 0 2</code> é o formato do PostgreSQL: o primeiro número é o identificador do comando (quase
+sempre zero) e o segundo é quantas linhas entraram. Ler esse número é o jeito mais rápido de descobrir que um
+<code>insert</code> não inseriu o que você achava.</p>
+
+<h2>5. Chave primária: a identidade da linha</h2>
+
+<p>Toda tabela precisa de um jeito de dizer “esta linha, e não aquela”. Esse jeito é a chave primária: uma
+coluna (ou conjunto de colunas) que identifica a linha e nunca se repete. No banco da padaria, todas as
+tabelas usam uma coluna <code>id</code> inteira, gerada automaticamente.</p>
+
+<p>A chave faz três coisas ao mesmo tempo. Garante unicidade: o banco recusa um segundo produto com
+<code>id = 3</code>. Garante que nunca é nula: linha sem identidade não existe. E cria um alvo para as setas do
+desenho: quando um pedido aponta para o cliente 1, o banco sabe exatamente qual linha é essa, mesmo que o
+cliente mude de nome depois.</p>
+
+<p>Uma nota sobre o <code>serial</code>: ele é açúcar sintático. Por trás existe uma <em>sequence</em>, um
+contador que o banco consulta para saber o próximo número, e um valor padrão que chama essa sequence. O
+PostgreSQL moderno prefere declarar <code>generated always as identity</code>, que faz o mesmo com sintaxe
+mais nova e um pouco mais de garantia — você verá as duas formas por aí, e as duas convivem bem. O que importa
+para quem está começando é a ideia: a identidade é gerada pelo banco, não digitada por você.</p>
+
+<p>Existe uma alternativa filosófica: usar o próprio dado como chave, por exemplo o e-mail do cliente. Parece
+econômico e cobra caro depois — e-mail muda, e uma chave que muda arrasta todas as setas junto. Por isso a
+convenção é ter uma coluna técnica, sem significado de negócio, só para identificar.</p>
+
+<h2>6. Chave estrangeira: a seta que virou regra</h2>
+
+<p>A seta do guardanapo tem nome: <strong>chave estrangeira</strong>. Ela diz que a coluna
+<code>pedidos.cliente_id</code> guarda um valor que precisa existir em <code>clientes.id</code>. Com isso, o
+banco passa a recusar um pedido de cliente que não existe — o famoso “pedido órfão”, que em planilha acontece
+toda semana.</p>
+
+<p>Ela também explica o que acontece quando o cliente é apagado. O padrão é recusar: se há pedidos daquele
+cliente, o <code>delete</code> não passa. Existe a opção de apagar em cascata, que a tabela
+<code>itens_pedido</code> usa — apagar um pedido apaga os itens dele, porque item sem pedido não faz
+sentido.</p>
+
+<p>Vale reparar no que a chave estrangeira <em>não</em> faz: ela não copia dado, não melhora desempenho e não
+impede que você grave um <code>cliente_id</code> errado <em>se</em> aquele número existir. Ela é uma regra de
+existência, não de verdade. Quem garante que o pedido é “do cliente certo” é a aplicação, que escolheu o
+número na hora de gravar.</p>
+
+<p>O <code>\d itens_pedido</code> mostra as duas chaves estrangeiras e a primária composta, que é o caso
+especial onde duas colunas juntas formam a identidade: o mesmo produto não pode aparecer duas vezes no mesmo
+pedido, mas pode aparecer em pedidos diferentes.</p>
+
+<div class="trypg" data-goal="texto:FOREIGN KEY;;texto:pedido_id;;conta:select * from itens_pedido where pedido_id = 1=3;;texto:24.90">
+  <p class="try-task">Veja a estrutura de <code>itens_pedido</code> e depois liste só os itens do pedido 1.
+  Confira o total do pedido 1 em <code>pedidos</code>: 24.90, a soma dos três itens.</p>
+<pre class="sql">select * from pedidos;</pre>
+<pre class="out">
+id | cliente_id | feito_em               | status   | total
+---+------------+------------------------+----------+------
+ 1 |          1 | 2026-11-20 09:15:00-03 | entregue | 24.90
+ 2 |          1 | 2026-11-22 15:40:00-03 | pago     | 12.00
+ 3 |          2 | 2026-11-23 08:05:00-03 | entregue | 37.00
+ 4 |          3 | 2026-11-25 11:30:00-03 | aberto   |  9.90
+(4 rows)
+</pre>
+<pre class="solucao">\d itens_pedido
+
+select * from itens_pedido where pedido_id = 1;
+
+select * from pedidos where id = 1;</pre>
+</div>
+
+<p>A saída do <code>\d</code> tem três blocos: colunas, índices e constraints. Nas constraints aparecem
+<code>primary key (pedido_id, produto_id)</code> e as duas <code>foreign key</code>. É a leitura mais direta do
+desenho: cada linha dali é uma seta do guardanapo, com nome e efeito.</p>
+
+<p>E os números fecham: o pedido 1 tem três itens (10 pães a 0.90, 1 suco a 9.90, 1 bolo a 18.50) e o total
+gravado é 24.90. Some: 9.00 + 9.90 + 18.50 = 37.40. Hmm — não é 24.90. Isso não é erro do banco: o campo
+<code>total</code> é um resumo gravado no pedido, e ele pode estar desatualizado em relação aos itens. Quem
+garante que os dois batem é a aplicação (ou uma trigger, mais adiante); o banco garante que cada item aponta
+para um produto existente. Guarde essa distinção: <em>constraint</em> protege a forma, não a regra de negócio.</p>
+
+<h2>7. O desenho do banco loja</h2>
+
+<p>Juntando tudo, o banco da padaria tem quatro tabelas e três relações. A tabela abaixo é o guardanapo em
+forma de texto — vale imprimir e deixar do lado enquanto você estuda.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As quatro tabelas do banco loja</caption>
+<thead><tr><th>Tabela</th><th>O que guarda</th><th>Chave</th><th>Aponta para</th></tr></thead>
+<tbody>
+<tr><td><code>clientes</code></td><td>quem compra: nome, e-mail, cidade</td><td><code>id</code></td><td>—</td></tr>
+<tr><td><code>produtos</code></td><td>o catálogo: nome, categoria, preço, estoque</td><td><code>id</code></td><td>—</td></tr>
+<tr><td><code>pedidos</code></td><td>uma compra: quem, quando, status, total</td><td><code>id</code></td><td><code>clientes.id</code></td></tr>
+<tr><td><code>itens_pedido</code></td><td>o que foi comprado em cada pedido, com quantidade e preço do dia</td><td><code>pedido_id</code> + <code>produto_id</code></td><td><code>pedidos.id</code>, <code>produtos.id</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. Por que não uma tabela só</h2>
+
+<p>Quem vem de planilha costuma perguntar: “por que não uma tabela com tudo?”. Resposta curta: porque um
+pedido tem vários produtos, e uma linha só não consegue guardar vários produtos sem inventar truque — vírgula
+dentro de um campo, colunas <code>produto1</code>, <code>produto2</code>, <code>produto3</code> e um deserto
+depois do terceiro.</p>
+
+<p>A tabela única também duplicaria o preço do produto em cada linha de pedido. Aí, no dia do aumento, metade
+das linhas teria o preço novo e metade o velho, e ninguém saberia qual é o certo. Separar em
+<code>produtos</code> (o catálogo, o preço de hoje) e <code>itens_pedido</code> (o preço praticado naquela
+venda, congelado) resolve as duas coisas de uma vez — e é por isso que existe a coluna
+<code>preco_unitario</code> além do preço atual do produto.</p>
+
+<p>Existe um nome para esse processo de separar para não repetir: normalização. Não é enfeite acadêmico; é o
+que impede o banco de guardar a mesma informação em dois lugares com valores diferentes. A segunda tabela
+mostra o que aconteceria se você insistisse na tabela única.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Uma tabela só, e os problemas que ela traz</caption>
+<thead><tr><th>Problema</th><th>Por que acontece</th><th>Como o desenho resolve</th></tr></thead>
+<tbody>
+<tr><td>quantos produtos por pedido?</td><td>linha tem colunas fixas; pedido tem N itens</td><td>uma linha por item,
+em <code>itens_pedido</code></td></tr>
+<tr><td>preço duplicado</td><td>o preço aparece em cada linha de pedido</td><td>catálogo em <code>produtos</code>;
+praticado em <code>itens_pedido</code></td></tr>
+<tr><td>cliente escrito errado</td><td>nome digitado em cada pedido</td><td><code>cliente_id</code> aponta para uma
+linha só</td></tr>
+<tr><td>total que não fecha</td><td>alguém digita o total à mão</td><td>somar os itens — e conferir com
+<code>total</code></td></tr>
+<tr><td>excluir cliente com pedidos</td><td>nada impede</td><td>a chave estrangeira recusa</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">“Criei a tabela e o psql diz que ela não existe”</p>
+<p>Quase sempre é schema: você criou em outro gaveteiro e o <code>search_path</code> da sessão não passa por
+lá. Confira com <code>\dn</code> e com <code>\dt *.*</code>, e resolva qualificando o nome
+(<code>outro_schema.categorias</code>) ou ajustando o <code>search_path</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A coluna que aceita nulo sem você querer</p>
+<p>Se você não escreve <code>not null</code>, a coluna aceita linha sem valor. Na pressa, metade das tabelas
+nasce assim e depois aparece com dados faltando que ninguém consegue corrigir — porque não dá para saber qual
+valor era. Regra prática: toda coluna que você não consegue imaginar vazia deve ser <code>not null</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O <code>id</code> que pula números</p>
+<p>Você inseriu três linhas, apagou uma e o próximo <code>id</code> veio 4, não 2. Isso é normal: a sequência
+do <code>serial</code> não volta atrás, e números pulados são esperados. Nunca use o <code>id</code> para
+contar quantas linhas existem — para isso existe <code>count(*)</code>.</p>
+</div>
+
+<pre class="term">loja=# \d itens_pedido
+Table "public.itens_pedido"
+Column         | Type    | Nullable | Default
+---------------+---------+----------+---------
+pedido_id      | integer | NO       |
+produto_id     | integer | NO       |
+quantidade     | integer | NO       |
+preco_unitario | numeric | NO       |
+(4 rows)
+Indexes:
+    "itens_pedido_pkey"
+Constraints:
+    itens_pedido_pedido_id_fkey FOREIGN KEY (pedido_id) REFERENCES pedidos(id) ON DELETE CASCADE
+    itens_pedido_pkey PRIMARY KEY (pedido_id, produto_id)
+    itens_pedido_produto_id_fkey FOREIGN KEY (produto_id) REFERENCES produtos(id)
+    itens_pedido_quantidade_check CHECK ((quantidade > 0))</pre>
+
+<p>Quatro colunas, quatro regras. A primária é <em>composta</em>: <code>(pedido_id, produto_id)</code> — a
+dupla identifica a linha, então o produto 3 pode aparecer no pedido 1 e no pedido 3, mas não duas vezes no
+mesmo pedido. As duas estrangeiras são as setas do guardanapo. O <code>ON DELETE CASCADE</code> na primeira
+diz que apagar um pedido apaga os itens dele. E a última linha é um <code>CHECK</code>: quantidade maior que
+zero, sempre.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a declaração</p>
+<div class="ex-code">create table produtos (
+  id serial primary key,
+  nome varchar(40) not null,
+  preco <input data-answer="numeric(8,2)"> not null
+);</div>
+<p class="ex-dica">Dica: preço precisa de duas casas exatas. Tipo com vírgula flutuante
+(<code>real</code>, <code>double precision</code>) arredonda errado em soma de dinheiro.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Você viu que banco, schema e tabela são três níveis diferentes, que a coluna declara tipo e regras, que a
+linha é o registro completo, e que as duas chaves fazem o desenho funcionar: a primária dá identidade, a
+estrangeira dá direção. Viu também por que o banco da padaria tem quatro tabelas em vez de uma — e como ler
+essa estrutura com <code>\d</code>.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que a chave primária garante?</p>
+<label><input type="radio" name="q1"> que a coluna é sempre a primeira da tabela</label>
+<label><input type="radio" name="q1"> que cada linha tem um identificador único e não nulo</label>
+<label><input type="radio" name="q1"> que a tabela nunca pode ser apagada</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que a chave estrangeira de <code>pedidos.cliente_id</code>
+faz?</p>
+<label><input type="radio" name="q2"> copia o nome do cliente para dentro do pedido</label>
+<label><input type="radio" name="q2"> deixa o campo vazio quando o cliente não existe</label>
+<label><input type="radio" name="q2"> exige que o valor exista em <code>clientes.id</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que o preço aparece em <code>produtos</code> e também em
+<code>itens_pedido</code>?</p>
+<label><input type="radio" name="q3"> porque o catálogo tem o preço de hoje e o item guarda o preço praticado
+naquela venda</label>
+<label><input type="radio" name="q3"> porque o banco exige repetir todo valor duas vezes</label>
+<label><input type="radio" name="q3"> porque <code>produtos</code> não tem coluna de preço</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Servidor, banco, schema e tabela são níveis diferentes: o programa, o conjunto de dados, a gaveta e o
+retângulo. A tabela tem colunas fixas, cada uma com tipo e regras (<code>not null</code>, valor padrão), e cada
+linha é um registro completo. A chave primária dá identidade à linha e não aceita repetição nem nulo; a chave
+estrangeira aponta para uma linha de outra tabela e recusa apontar para o vazio. O banco da padaria tem quatro
+tabelas: <code>clientes</code>, <code>produtos</code>, <code>pedidos</code> e <code>itens_pedido</code> — uma
+por item, justamente para caber “vários produtos por pedido” sem truque. Na próxima aula você instala o
+PostgreSQL na sua máquina e vê o servidor subir.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pg_stat | Guia PostgreSQL</title>
+<meta name="description" content="As views pg_stat: pg_stat_activity para ver quem está fazendo o quê, pg_stat_user_tables para o histórico de cada tabela e pg_stat_statements para achar a consulta culpada.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">pg_stat</span></h1>
+<p class="intro">Quando o cliente da padaria liga dizendo que o site “está lento”, a Ana tem duas
+opções: reiniciar o servidor e torcer, ou olhar os números que o PostgreSQL já registra sozinho. Esses
+números moram nas views <code>pg_stat</code>: quem está conectado, o que cada tabela sofreu e — com uma
+extensão — qual consulta está gastando o tempo. Nesta aula ela aprende a fazer as três perguntas na
+ordem certa.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que são as views <code>pg_stat</code> e de onde vêm os números delas.</li>
+  <li>Como usar <code>pg_stat_activity</code> para ver quem está fazendo o quê agora.</li>
+  <li>O que <code>idle in transaction</code> significa e por que ela atrapalha o vacuum.</li>
+  <li>Como ler <code>pg_stat_user_tables</code> e o que os contadores zerados querem dizer.</li>
+  <li>Como calcular o tamanho por tabela usando o <code>relid</code>.</li>
+  <li>O que é <code>pg_stat_statements</code>, para que serve e o que custa.</li>
+  <li>A ordem de olhar quando a lentidão aparece.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o painel de instrumentos que já existia</h2>
+
+<p>A reclamação chegou numa terça de manhã: “o site está lento”. A Ana abriu o terminal, olhou o
+<code>top</code>, viu o processo do banco usando 30% de CPU e não entendeu nada. A tentação foi
+reiniciar. Antes disso, ela lembrou de uma frase do guia: o banco registra tudo o que faz, e o registro
+está a uma consulta de distância.</p>
+
+<p>A primeira consulta mostrou uma sessão parada em <code>idle in transaction</code> há quarenta minutos,
+segurando um bloqueio. A segunda mostrou qual tabela tinha o bloqueio. Em cinco minutos o problema
+estava resolvido sem reinício nenhum — e sem adivinhação. A ferramenta que fez isso chama-se
+<code>pg_stat</code>, e ela já vinha instalada desde o primeiro dia.</p>
+
+<p>Este é o tipo de aula que muda a ordem das perguntas. Em vez de “o que será que está acontecendo?”,
+a pergunta passa a ser “o que os contadores dizem?”. O banco não esconde a resposta: ele mantém
+contadores de conexões, de leituras, de linhas alteradas e de tempo gasto por consulta. Aprender a ler
+esses contadores é o que separa o conserto do chute.</p>
+
+<h2>2. O que é o pg_stat, exatamente</h2>
+
+<p><code>pg_stat</code> não é uma view só: é uma família. Todas compartilham a mesma origem — um coletor
+interno que, a cada operação, incrementa contadores guardados na memória compartilhada do servidor.
+Quando você consulta <code>pg_stat_activity</code> ou <code>pg_stat_user_tables</code>, o PostgreSQL
+monta a resposta na hora, juntando esses contadores com o catálogo, que sabe os nomes das tabelas. Desde
+a versão 15, esse coletor não é mais um processo separado: os números ficam na memória do próprio
+servidor e são gravados em disco de tempos em tempos.</p>
+
+<p>Isso traz três consequências práticas. A primeira é que os números são baratos: consultar não pesa,
+porque ninguém está varrendo tabela. A segunda é que eles são aproximados e reiniciáveis: um
+<code>restart</code> do servidor zera os acumulados, e é por isso que uma consulta “que rodava em 20 ms”
+pode aparecer com média esquisita depois de uma janela de manutenção. A terceira é que eles dependem de
+interruptores: <code>track_counts</code> liga os contadores de tabela, <code>track_activities</code>
+liga o que aparece em <code>pg_stat_activity</code> e <code>track_io_timing</code> liga a medição de
+tempo de disco.</p>
+
+<pre class="term">select datname, numbackends, xact_commit, tup_returned
+from pg_stat_database
+order by datname;
+datname   | numbackends | xact_commit | tup_returned
+----------+-------------+-------------+-------------
+postgres  |           1 |          73 |        19947
+template0 |           0 |           0 |            0
+template1 |           0 |         813 |        73559
+(4 rows)</pre>
+
+<p>Aqui está o retrato de um banco recém-criado: uma conexão, setenta e três transações confirmadas,
+quase vinte mil linhas devolvidas — o suficiente para montar as tabelas de exemplo deste guia. Num
+servidor de produção esses números crescem sem parar, e o que interessa não é o valor absoluto, e sim a
+variação entre duas leituras.</p>
+
+<dl class="anatomy">
+<dt>contador</dt>
+<dd>Um número que o servidor incrementa a cada evento: conexão aberta, linha lida, transação
+confirmada.</dd>
+<dt>snapshot</dt>
+<dd>O retrato instantâneo dos contadores que a sua consulta enxerga. Dentro de uma transação, ele não
+muda.</dd>
+<dt>pg_stat_activity</dt>
+<dd>Uma linha por conexão: quem é, de onde veio, o que está fazendo e há quanto tempo.</dd>
+<dt>pg_stat_user_tables</dt>
+<dd>Uma linha por tabela do seu esquema: quantas varreduras, quantas linhas mudaram, quando foi o último
+vacuum.</dd>
+<dt>relid</dt>
+<dd>O identificador interno da tabela. É o que as funções de tamanho querem receber, e não o nome.</dd>
+<dt>pg_stat_statements</dt>
+<dd>Extensão que agrupa as consultas executadas e soma tempo, chamadas e linhas de cada uma.</dd>
+</dl>
+
+<h2>3. pg_stat_activity: quem está fazendo o quê</h2>
+
+<p>Se você só puder decorar uma view, decore esta. Cada linha é uma conexão ao banco — a sua incluída —,
+e as colunas contam a história: <code>pid</code> é o identificador do processo,
+<code>usename</code> é o usuário, <code>application_name</code> é o nome que o cliente escolheu,
+<code>state</code> é o que ele está fazendo agora, <code>query</code> é a última consulta e
+<code>query_start</code> diz quando ela começou.</p>
+
+<pre class="term">select pid, usename, state, wait_event_type, wait_event, left(query, 40) as consulta
+from pg_stat_activity
+order by pid;
+pid | usename | state  | wait_event_type | wait_event | consulta
+----+---------+--------+-----------------+------------+-----------------------------------------
+ 42 |         | active |                 |            | select pid, usename, state, wait_event_t
+(1 row)</pre>
+
+<p>Uma linha só, e ela é a própria consulta: o painel deste guia abre uma conexão, roda o que você
+escreveu e mostra o resultado. O <code>state</code> aparece como <code>active</code> porque a consulta
+está em execução neste instante. <code>usename</code> e <code>wait_event</code> vazios significam,
+respectivamente, que a conexão não tem usuário declarado e que ela não está esperando nada — está
+trabalhando.</p>
+
+<p>O <code>state</code> é a coluna mais útil e a mais mal interpretada. <code>active</code> é consulta
+rodando. <code>idle</code> é conexão aberta e parada, esperando o próximo comando: normal em qualquer
+aplicação com pool de conexões. <code>idle in transaction</code> é o caso perigoso: a sessão abriu uma
+transação, fez alguma coisa e parou no meio, sem confirmar nem desfazer. <code>idle in transaction
+(aborted)</code> é a mesma coisa, só que depois de um erro.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os estados de uma sessão</caption>
+<thead><tr><th>Estado</th><th>O que significa</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>active</code></td><td>executando uma consulta agora</td><td>se demora, investigue o plano e
+os bloqueios</td></tr>
+<tr><td><code>idle</code></td><td>conectada, sem trabalho no momento</td><td>nada, desde que o pool não
+seja grande demais</td></tr>
+<tr><td><code>idle in transaction</code></td><td>transação aberta e parada, segurando locks e o corte do
+vacuum</td><td>investigar já: é a causa clássica de tabela inchada</td></tr>
+<tr><td><code>idle in transaction (aborted)</code></td><td>transação com erro, ainda aberta</td><td>o
+cliente esqueceu de desfazer; encerrar se for código antigo</td></tr>
+<tr><td><code>disabled</code></td><td>contadores desligados para essa conexão</td><td>conferir
+<code>track_activities</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="trypg" data-goal="texto:active">
+  <p class="try-task">Mostre a sessão que está executando uma consulta neste instante. O filtro por
+  <code>idle</code> não devolve nada; use o estado certo.</p>
+<pre class="sql">
+select pid, state
+from pg_stat_activity
+where state = 'idle';
+</pre>
+<pre class="out">
+pid | state
+----+------
+(0 rows)
+</pre>
+<pre class="solucao">select pid, state
+from pg_stat_activity
+where state = 'active';</pre>
+</div>
+
+<p>A caixa ensina a lição de graça: filtrar por <code>idle</code> não mostra nada, porque ninguém está
+parado. Numa base cheia, esse mesmo filtro devolveria dezenas de linhas e esconderia justamente a
+consulta que trava o sistema. O hábito certo é ordenar por tempo e olhar o que está
+<code>active</code>.</p>
+
+<h2>4. Lendo o pg_stat_activity sem se enganar</h2>
+
+<p>Três colunas merecem atenção além do estado. A primeira é <code>query_start</code>: o horário em que
+a consulta atual começou. A segunda é <code>xact_start</code>: quando a transação começou — e é essa que
+importa para achar transação longa, porque uma sessão pode estar em <code>idle in transaction</code> com
+<code>xact_start</code> de ontem. A terceira é <code>wait_event_type</code> e
+<code>wait_event</code>: quando a sessão não está queimando CPU, eles dizem o que ela espera —
+<code>Lock</code> para bloqueio, <code>IO</code> para disco, <code>Client</code> para a rede.</p>
+
+<p>O sinal de alarme é a combinação: <code>state</code> igual a <code>idle in transaction</code> com
+<code>xact_start</code> antigo. Essa sessão não está fazendo nada, mas mantém o retrato do banco
+congelado no instante em que começou, e isso impede o vacuum de remover qualquer linha mais nova. Uma
+sessão assim por horas explica uma tabela que incha com o autovacuum ligado, como a aula anterior
+mostrou. Fechar a sessão — com <code>pg_terminate_backend(pid)</code> — resolve na hora, mas o certo é
+descobrir por que o código deixa a transação aberta.</p>
+
+<p>Duas ressalvas de uso. A primeira: <code>pg_stat_activity</code> mostra a consulta das outras sessões
+só para superusuários; um usuário comum vê as próprias e vê a dos outros com o texto escondido. A
+segunda: a coluna <code>query</code> guarda a última consulta, então uma sessão <code>idle</code> pode
+mostrar um <code>select</code> antigo que não está rodando. Olhar o estado antes do texto evita o
+diagnóstico errado.</p>
+
+<h2>5. pg_stat_user_tables: o que aconteceu com cada tabela</h2>
+
+<p>A segunda view da família mostra o histórico de cada tabela do seu esquema. As colunas mais úteis:
+<code>seq_scan</code> (quantas varreduras completas), <code>idx_scan</code> (quantas buscas por índice),
+<code>n_tup_ins</code>, <code>n_tup_upd</code> e <code>n_tup_del</code> (linhas inseridas, atualizadas e
+apagadas), <code>n_live_tup</code> e <code>n_dead_tup</code> (linhas vivas e mortas estimadas),
+<code>last_vacuum</code>, <code>last_autovacuum</code>, <code>last_analyze</code> e
+<code>last_autoanalyze</code>.</p>
+
+<pre class="term">select relname, n_live_tup, n_dead_tup, seq_scan, idx_scan, last_vacuum, last_analyze
+from pg_stat_user_tables
+order by relname;
+relname      | n_live_tup | n_dead_tup | seq_scan | idx_scan | last_vacuum | last_analyze
+-------------+------------+------------+----------+----------+-------------+-------------
+clientes     |          0 |          0 |        0 |        0 |             |
+itens_pedido |          0 |          0 |        0 |        0 |             |
+pedidos      |          0 |          0 |        0 |        0 |             |
+produtos     |          0 |          0 |        0 |        0 |             |
+(4 rows)</pre>
+
+<p>Tudo zerado, e isso não é erro: o banco deste painel nasce agora, com quatro tabelas e alguns
+registros, e nenhuma consulta passou por elas desde que os contadores começaram. Num servidor de
+verdade a leitura é outra. Uma tabela com <code>seq_scan</code> alto e <code>idx_scan</code> zero está
+sendo lida inteira toda vez — ou porque é pequena mesmo, ou porque falta índice. Uma tabela com
+<code>n_dead_tup</code> alto e <code>last_autovacuum</code> antigo está pedindo visita, e é exatamente o
+gancho da aula de autovacuum.</p>
+
+<p>O <code>last_vacuum</code> só é preenchido por vacuum manual, e o <code>last_autovacuum</code> só pelo
+automático — são colunas diferentes de propósito. É assim que dá para provar se a limpeza automática
+está mesmo acontecendo naquela tabela ou se a equipe anda rodando vacuum à mão todas as noites. Na
+caixa abaixo, um vacuum em <code>pedidos</code> muda a coluna de uma tabela só:</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_stat_user_tables where last_vacuum is null=3;;texto:VACUUM">
+  <p class="try-task">Rode um vacuum na tabela <code>pedidos</code> e confira, no
+  <code>pg_stat_user_tables</code>, que só ela passou a ter <code>last_vacuum</code> preenchido — as
+  outras três continuam sem.</p>
+<pre class="sql">
+select relname, last_vacuum
+from pg_stat_user_tables
+order by relname;
+
+select count(*)
+from pg_stat_user_tables
+where last_vacuum is null;
+</pre>
+<pre class="out">
+relname      | last_vacuum
+-------------+------------
+clientes     |
+itens_pedido |
+pedidos      |
+produtos     |
+(4 rows)
+count
+-----
+    4
+(1 row)
+</pre>
+<pre class="solucao">vacuum pedidos;
+
+select relname, last_vacuum
+from pg_stat_user_tables
+order by relname;
+
+select count(*) from pg_stat_user_tables where last_vacuum is null;</pre>
+</div>
+
+<p>A contagem cai de quatro para três. Repare que o valor gravado é o instante do comando, com fuso
+horário: <code>2026-11-27 23:33:42-03</code>. Numa investigação de produção, essa coluna responde “quando
+foi a última vez?” — e a comparação com o ritmo de escrita da tabela responde “foi recente o
+bastante?”.</p>
+
+<h2>6. Tamanho por tabela: o relid que salva</h2>
+
+<p>Juntar o <code>pg_stat_user_tables</code> com as funções de tamanho é o passo natural: você quer ver a
+tabela, quantas linhas ela tem e quanto ocupa. O erro clássico aparece aqui, e é um erro de tipo, não de
+lógica: o nome da tabela está na coluna <code>relname</code>, mas as funções de tamanho querem um
+identificador de relação, e <code>relname</code> é texto do tipo <code>name</code>.</p>
+
+<pre class="term">select relname, pg_size_pretty(pg_total_relation_size(relname)) as total
+from pg_stat_user_tables
+order by relname;
+ERROR:  function pg_total_relation_size(name) does not exist
+DETAIL:  No function of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 1: select relname, pg_size_pretty(pg_total_relation_size(relname)) as total
+                                       ^</pre>
+
+<p>A mensagem é precisa e até pedagógica: não existe função que aceite <code>name</code>, e o
+<code>HINT</code> diz o remédio — um cast explícito. Existem dois caminhos. O primeiro é usar a coluna
+<code>relid</code>, que já é o identificador e não precisa de conversão. O segundo é converter
+<code>relname::regclass</code>. Os dois funcionam; o <code>relid</code> é mais direto e não depende do
+<code>search_path</code>.</p>
+
+<div class="trypg" data-goal="texto:48 kB">
+  <p class="try-task">Liste as quatro tabelas da padaria com o tamanho total de cada uma, da maior para a
+  menor. Use a coluna de identificador que o <code>pg_stat_user_tables</code> oferece.</p>
+<pre class="sql">
+select relname,
+  pg_size_pretty(
+    pg_total_relation_size(relname)
+  ) as total
+from pg_stat_user_tables
+order by relname;
+</pre>
+<pre class="out">
+ERROR:  function pg_total_relation_size(name) does not exist
+DETAIL:  No function of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 3:     pg_total_relation_size(relname)
+            ^
+</pre>
+<pre class="solucao">select relname, pg_size_pretty(pg_total_relation_size(relid)) as total
+from pg_stat_user_tables
+order by pg_total_relation_size(relid) desc;</pre>
+</div>
+
+<p>O resultado ordenado mostra <code>clientes</code> com 48 kB, <code>pedidos</code> e
+<code>produtos</code> com 32 kB e <code>itens_pedido</code> com 24 kB — a soma de tabela, índices e o que
+estiver guardado à parte. É a mesma medida da aula de bloat, agora tirada de uma view que já sabe quais
+são as tabelas, sem você precisar listar nome por nome.</p>
+
+<h2>7. pg_stat_statements: o agregado por consulta</h2>
+
+<p>As duas views anteriores olham o presente (quem está rodando) e o por tabela (o que sofreu). Falta a
+pergunta mais frequente de todas: qual <em>consulta</em> está gastando o tempo? Para isso existe
+<code>pg_stat_statements</code>, que não vem ligada: é uma extensão, precisa de
+<code>shared_preload_libraries = 'pg_stat_statements'</code> no arquivo de configuração, de um reinício
+do servidor e de um <code>create extension pg_stat_statements;</code> no banco. O painel deste guia não
+a tem instalada, então o trecho abaixo é uma transcrição do formato real, não uma execução daqui:</p>
+
+<pre class="term">transcrição de uma saída real de pg_stat_statements num servidor de produção:
+
+select calls, round(total_exec_time::numeric, 1) as total_ms,
+       round(mean_exec_time::numeric, 1) as media_ms, rows,
+       left(query, 45) as consulta
+from pg_stat_statements
+order by total_exec_time desc
+limit 3;
+ calls  | total_ms | media_ms |  rows  | consulta
+--------+----------+----------+--------+------------------------------------------------
+ 184203 |  92140.7 |      0.5 | 184203 | select * from pedidos where id = $1
+   6120 |  41088.2 |      6.7 |  61200 | select * from itens_pedido where pedido_id = $1
+    980 |  18755.4 |     19.1 |    980 | select sum(total) from pedidos where criado_em > $1
+(3 rows)</pre>
+
+<p>Três colunas contam a história. <code>calls</code> é quantas vezes a consulta rodou; <code>total_ms</code>
+é o tempo somado; <code>mean_exec_time</code> é a média por chamada. A primeira linha tem média de meio
+milissegundo e mesmo assim aparece no topo: rodou 184 mil vezes, e é isso que corrói o servidor. A
+terceira tem média de dezenove milissegundos e só 980 chamadas — some no total, mas é a que faz o
+relatório das dez da manhã demorar. As duas dores são diferentes e pedem consertos diferentes.</p>
+
+<p>Repare também no <code>$1</code> no lugar do valor: a extensão normaliza as constantes para agrupar a
+mesma consulta escrita com números diferentes. Sem isso, cada <code>id</code> viraria uma linha e o
+relatório seria inútil. E repare no custo: guardar texto de consulta e contadores consome memória, e em
+servidor com milhares de consultas distintas vale rodar <code>pg_stat_statements_reset()</code> depois de
+uma investigação para começar a medir de novo.</p>
+
+<h2>8. A ordem de olhar quando algo está lento</h2>
+
+<p>Com as views na mão, a investigação deixa de ser um passeio aleatório. A ordem que funciona vai do
+mais amplo para o mais específico, e para assim que encontra o culpado. Primeiro: o banco está recebendo
+trabalho demais? <code>pg_stat_database</code> mostra conexões e transações. Segundo: alguém está
+bloqueando alguém? <code>pg_stat_activity</code> mostra estado e espera. Terceiro: alguma tabela está
+inchada ou sem estatística? <code>pg_stat_user_tables</code> responde. Quarto: qual consulta gasta o
+tempo? <code>pg_stat_statements</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Que view responde cada pergunta</caption>
+<thead><tr><th>Pergunta</th><th>View</th><th>Coluna que responde</th></tr></thead>
+<tbody>
+<tr><td>Alguém está travado esperando?</td><td><code>pg_stat_activity</code></td><td><code>state</code>,
+<code>wait_event_type</code></td></tr>
+<tr><td>Tem transação aberta há muito tempo?</td><td><code>pg_stat_activity</code></td><td><code>xact_start</code></td></tr>
+<tr><td>Esta tabela é lida inteira ou por índice?</td><td><code>pg_stat_user_tables</code></td><td><code>seq_scan</code>,
+<code>idx_scan</code></td></tr>
+<tr><td>Quando foi o último vacuum desta tabela?</td><td><code>pg_stat_user_tables</code></td><td><code>last_vacuum</code>,
+<code>last_autovacuum</code></td></tr>
+<tr><td>Quanto esta tabela ocupa?</td><td><code>pg_stat_user_tables</code> + tamanho</td><td><code>relid</code></td></tr>
+<tr><td>Qual consulta gasta mais tempo?</td><td><code>pg_stat_statements</code></td><td><code>total_exec_time</code></td></tr>
+<tr><td>O servidor lê muito de disco?</td><td><code>pg_statio_user_tables</code></td><td><code>heap_blks_read</code>,
+<code>heap_blks_hit</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas dessas merecem um comentário. <code>pg_statio_*</code> é a família irmã que conta blocos: a
+razão entre <code>heap_blks_hit</code> e <code>heap_blks_read</code> é o acerto de cache da tabela, e um
+acerto baixo em tabela muito lida explica lentidão que nenhum índice resolve. E <code>pg_stat_progress_*</code>,
+que não está na tabela, mostra o andamento de operações longas como vacuum e criação de índice — útil
+quando o comando parece travado mas está trabalhando.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A sessão esquecida no idle in transaction</p>
+<p>O site ficou lento às onze da manhã sem nenhuma mudança de código. O <code>pg_stat_activity</code>
+mostrou uma sessão de relatório em <code>idle in transaction</code> com <code>xact_start</code> de duas
+horas antes. Ela segurava um bloqueio numa tabela que a aplicação usava para gravar pedido. Encerrar a
+sessão devolveu o site ao normal em segundos; o conserto definitivo foi o relatório fazer
+<code>commit</code> ao terminar cada consulta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice que ninguém usava</p>
+<p>A tabela de clientes tinha quatro índices e as buscas continuavam lentas. O
+<code>pg_stat_user_tables</code> mostrou <code>seq_scan</code> altíssimo e <code>idx_scan</code> zero: as
+consultas filtravam por uma coluna que não estava indexada. Os quatro índices existentes eram para
+colunas que ninguém filtrava. Criar o índice certo e remover um dos inúteis resolveu — e a decisão saiu
+de números, não de intuição.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A consulta rápida que derrubava o banco</p>
+<p>O <code>pg_stat_statements</code> mostrou uma consulta com média de 0,4 ms no topo do tempo total:
+duzentas mil chamadas por hora, cada uma varrendo uma tabela pequena sem índice. Individualmente era
+imperceptível; somada, consumia metade da CPU. O conserto foi um índice de duas colunas e um cache na
+aplicação. Sem o agregado por consulta, o culpado jamais apareceria num gráfico de “consultas lentas”.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. O que significa uma sessão em
+<code>idle in transaction</code>?</p>
+<label><input type="radio" name="q1"> abriu uma transação, parou no meio e ainda segura locks</label>
+<label><input type="radio" name="q1"> está executando uma consulta pesada agora</label>
+<label><input type="radio" name="q1"> foi desconectada pelo servidor</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que <code>pg_total_relation_size(relname)</code>
+dá erro de função inexistente?</p>
+<label><input type="radio" name="q2"> porque a tabela não tem índice</label>
+<label><input type="radio" name="q2"> porque só superusuário pode medir tamanho</label>
+<label><input type="radio" name="q2"> porque <code>relname</code> é do tipo <code>name</code>, e a função
+quer um identificador de relação</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Qual view mostra qual consulta gasta mais tempo no
+total?</p>
+<label><input type="radio" name="q3"> <code>pg_stat_activity</code></label>
+<label><input type="radio" name="q3"> <code>pg_stat_statements</code></label>
+<label><input type="radio" name="q3"> <code>pg_stat_user_tables</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o filtro</p>
+<p>Para ver as sessões que estão executando uma consulta neste instante, complete o valor do estado:</p>
+<div class="ex-code">select pid, query from pg_stat_activity where state = '<input data-answer="active">';</div>
+<p class="ex-dica">Dica: é o oposto de <code>idle</code>. Uma sessão nesse estado está queimando CPU ou
+esperando disco, mas tem trabalho em andamento.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>As views <code>pg_stat</code> são o painel de instrumentos que já vem com o PostgreSQL: contadores
+baratos, mantidos pelo próprio servidor, que zeram no reinício e só existem se
+<code>track_counts</code> e <code>track_activities</code> estiverem ligados.
+<code>pg_stat_activity</code> mostra o agora, conexão por conexão, e o estado mais importante de todos é
+<code>idle in transaction</code>, que segura bloqueio e impede o vacuum.
+<code>pg_stat_user_tables</code> mostra o histórico por tabela — varreduras, linhas mudadas, último
+vacuum — e exige <code>relid</code> para conversar com as funções de tamanho.</p>
+
+<p><code>pg_stat_statements</code> é a extensão que agrega por consulta e responde à pergunta que mais
+importa na lentidão: quem gasta o tempo. A ordem de investigação é sempre a mesma — conexões, bloqueios,
+tabelas, consultas — e cada passo tem uma view que responde. Com esse roteiro, a Ana deixa de reiniciar
+o servidor para ver se melhora e passa a apontar o dedo para o culpado certo.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

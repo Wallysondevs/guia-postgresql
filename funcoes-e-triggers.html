@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Funções e triggers | Guia PostgreSQL</title>
+<meta name="description" content="Funções e triggers no PostgreSQL: plpgsql, create function, returns trigger, gatilhos before e after, new e old, e o exemplo do atualizado_em que se atualiza sozinho.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Funções e triggers</span></h1>
+<p class="intro">A Ana descobriu que a coluna <code>atualizado_em</code> da tabela de preços nunca muda: ela
+foi preenchida no cadastro e ficou congelada desde então. Quem mudou o preço não lembrou de atualizar a
+data, e o relatório de “o que mudou esta semana” mostra sempre a mesma coisa. A solução é tirar essa
+responsabilidade das mãos de quem digita e entregá-la ao banco — com uma função escrita em
+<code>plpgsql</code> e um gatilho que a chama sozinho a cada alteração.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma função de banco e como chamá-la dentro de um <code>select</code>.</li>
+  <li>A anatomia do <code>create function</code>: nome, <code>returns</code>, <code>language</code> e corpo.</li>
+  <li>O bloco <code>begin … end</code> do <code>plpgsql</code> e o cifrão duplo <code>$$</code>.</li>
+  <li>O que é um gatilho, o que é <code>returns trigger</code> e o que são <code>new</code> e <code>old</code>.</li>
+  <li>Quando usar <code>before</code> e quando usar <code>after</code>.</li>
+  <li>O exemplo clássico do <code>atualizado_em</code>, sem depender da aplicação.</li>
+  <li>Como um gatilho pode recusar um valor com <code>raise exception</code>.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a data que nunca muda</h2>
+
+<p>A tabela de preços da padaria tem duas colunas de tempo: <code>criado_em</code>, que guarda quando o
+produto entrou no sistema, e <code>atualizado_em</code>, que deveria guardar a última alteração. Na teoria
+é simples; na prática, cada vez que alguém muda um preço, alguém precisa lembrar de escrever
+<code>atualizado_em = now()</code> no <code>update</code>. Ninguém lembra. O site tem um caminho, a planilha
+do escritório tem outro, e um script antigo de importação tem um terceiro — dois deles esquecem a
+coluna.</p>
+
+<p>Existe um jeito de resolver isso que não depende de disciplina: se toda alteração de preço passa pelo
+banco, o banco pode carimbar a data sozinho. Para isso ele precisa de duas peças. A primeira é uma
+<strong>função</strong>: um pedaço de código que mora dentro do banco e faz uma conta ou uma ação. A segunda
+é um <strong>gatilho</strong> (em inglês, <em>trigger</em>): um aviso que diz “toda vez que alguém alterar
+esta tabela, execute aquela função”.</p>
+
+<p>As duas peças são o assunto desta aula. Elas são a porta de entrada do <code>plpgsql</code>, a linguagem
+de programação que já vem dentro do PostgreSQL — a mesma que as receitas de blog chamam de “stored
+procedures” quando não são procedures.</p>
+
+<h2>2. O que é uma função de banco</h2>
+
+<p>Pense no caderno de receitas da padaria. A receita do pão de queijo não está na cabeça de cada
+funcionário: está escrita, uma vez, num lugar só. Quem precisa fazê-lo lê a receita. Se a proporção de
+polvilho mudar, muda-se a receita e todo mundo passa a fazer do jeito novo — ninguém precisa ser avisado um
+por um.</p>
+
+<p>Uma função de banco é isso. Você escreve <code>total_pedido(1)</code> uma vez, no banco, e a partir daí
+o site, o aplicativo do caixa e a planilha podem pedir o total sem repetir a conta. Diferente de uma função
+no código da aplicação, ela roda <em>dentro</em> do banco, junto com os dados: não há rede no meio, não há
+duas versões da regra, e quem tem permissão de executá-la obtém sempre o mesmo resultado.</p>
+
+<dl class="anatomy">
+<dt>função</dt>
+<dd>Um trecho de código nomeado, guardado no banco, que recebe parâmetros e devolve um valor. Chama-se com
+<code>select nome(args)</code>.</dd>
+<dt><code>returns</code></dt>
+<dd>O tipo do que a função devolve: <code>numeric</code>, <code>text</code>, <code>boolean</code>,
+<code>trigger</code>. Sem ele, o <code>create function</code> nem começa.</dd>
+<dt><code>language</code></dt>
+<dd>A linguagem do corpo: <code>sql</code> para uma consulta só, <code>plpgsql</code> para código com
+<code>if</code>, variáveis e laços.</dd>
+<dt>corpo</dt>
+<dd>O que a função faz, entre cifrões (<code>$$ … $$</code>) ou entre aspas simples.</dd>
+<dt><code>stable</code></dt>
+<dd>Promessa de que a função não altera dados e devolve o mesmo resultado dentro do mesmo comando. Ajuda o
+planejador a otimizar.</dd>
+<dt>gatilho (trigger)</dt>
+<dd>Uma ligação entre um evento de uma tabela (<code>insert</code>, <code>update</code>,
+<code>delete</code>) e uma função que devolve <code>trigger</code>.</dd>
+</dl>
+
+<h2>3. A primeira função: uma conta com nome</h2>
+
+<p>Antes de automatizar a data, vale escrever uma função simples, para ver o formato. O pedido 1 tem itens
+com quantidade e preço unitário; o total é a soma das multiplicações. Hoje essa conta aparece copiada em
+três consultas diferentes — e é aí que ela erra em uma delas.</p>
+
+<div class="trypg" data-goal="valor:select total_pedido(1)=37.40">
+  <p class="try-task">Crie a função <code>total_pedido(p_id int)</code>, que devolve a soma de
+  <code>quantidade * preco_unitario</code> dos itens daquele pedido, e use-a para ver o total do pedido 1.</p>
+<pre class="sql">select total_pedido(1);
+</pre>
+<pre class="out">
+ERROR:  function total_pedido(integer) does not exist
+DETAIL:  There is no function of that name.
+LINE 1: select total_pedido(1)
+               ^
+</pre>
+<pre class="solucao">create function total_pedido(p_id int)
+returns numeric
+language sql
+stable
+as $f$
+  select sum(quantidade *
+             preco_unitario)
+  from itens_pedido
+  where pedido_id = p_id;
+$f$;
+
+select total_pedido(1);
+</pre>
+</div>
+
+<p>Cinco linhas de cabeçalho e três de consulta. Leia de cima para baixo: <code>create function</code> com o
+nome e o parâmetro (com tipo, sempre); <code>returns numeric</code> dizendo o que sai; <code>language
+sql</code> avisando que o corpo é uma consulta comum; <code>stable</code> dizendo que ela só lê; e o corpo
+entre <code>$f$ … $f$</code>. Dentro dele, <code>p_id</code> é o parâmetro — e repare que o nome da coluna
+é <code>pedido_id</code>, com prefixo, para não confundir com o parâmetro. Essa confusão é o primeiro erro
+de quem escreve a primeira função: <code>where pedido_id = pedido_id</code> compara a coluna com ela mesma e
+devolve o total de todos os pedidos.</p>
+
+<p>Depois de criada, a função é usada como qualquer outra: <code>select total_pedido(1)</code> devolve
+<code>37.40</code>. Se você rodar o código inicial antes de criar a função, o painel responde
+<code>ERROR: function total_pedido(integer) does not exist</code> — a mesma mensagem que aparece quando você
+erra o nome de uma função nativa. É proposital: função criada por você e função do PostgreSQL são
+indistinguíveis na hora de chamar.</p>
+
+<p>Duas observações que economizam tempo. A primeira: <code>create or replace function</code> substitui uma
+função existente sem apagar; use sempre essa forma ao ajustar a receita, porque <code>create function</code>
+puro dá <code>function … already exists</code> na segunda vez. A segunda: se você não puser
+<code>language</code>, o banco assume <code>sql</code> — mas escrever é melhor do que confiar na
+memória.</p>
+
+<h2>4. <code>plpgsql</code>: o bloco com <code>begin</code> e <code>end</code></h2>
+
+<p>Funções em <code>language sql</code> são uma consulta com nome. Quando a regra tem decisão —
+“se o preço for negativo, recuse” —, a linguagem precisa de <code>if</code>, variáveis e
+<code>return</code>. É para isso que existe o <code>plpgsql</code>: uma linguagem procedural, parecida com
+o que se escreve em qualquer linguagem de programação, que roda dentro do PostgreSQL e fala SQL
+nativamente.</p>
+
+<p>A estrutura é sempre a mesma: um bloco que abre com <code>begin</code> e fecha com <code>end;</code>,
+com as instruções no meio, cada uma terminando em ponto e vírgula. Opcionalmente há um
+<code>declare</code> antes do <code>begin</code>, para criar variáveis. E o corpo da função fica entre
+cifrões — <code>$$ … $$</code> ou <code>$f$ … $f$</code> —, que é o jeito de escrever um texto longo com
+aspas simples dentro sem precisar escapar cada uma.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As partes de uma função, em ordem</caption>
+<thead><tr><th>Parte</th><th>Exemplo</th><th>Se faltar</th></tr></thead>
+<tbody>
+<tr><td>nome e parâmetros</td><td><code>total_pedido(p_id int)</code></td><td>Não compila: falta o nome</td></tr>
+<tr><td>retorno</td><td><code>returns numeric</code></td><td>Erro de sintaxe no <code>create</code></td></tr>
+<tr><td>linguagem</td><td><code>language plpgsql</code></td><td>Assume <code>sql</code>, e o <code>begin</code> falha</td></tr>
+<tr><td>corpo</td><td><code>as $$ … $$</code></td><td>Erro: falta a definição</td></tr>
+<tr><td>volatilidade</td><td><code>stable</code>, <code>volatile</code></td><td>Assume <code>volatile</code>, que é o mais conservador</td></tr>
+<tr><td>segurança</td><td><code>security definer</code></td><td>Roda com os privilégios de quem chamou</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O ponto e vírgula é a fonte número um de erro em <code>plpgsql</code>: ele termina a instrução
+<em>interna</em>, e o <code>end;</code> também leva o seu. Se a mensagem for
+<code>syntax error at or near "end"</code>, procure a instrução anterior sem ponto e vírgula. E há uma
+pegadinha de leitura: o erro aponta a linha do <code>end</code>, mas o problema está uma linha acima.</p>
+
+<h2>5. De função para gatilho: <code>new</code> e <code>old</code></h2>
+
+<p>Um gatilho não é uma função diferente: é uma função com um contrato especial, chamada pelo banco no
+momento do evento, sem que ninguém a chame no <code>select</code>. O contrato tem duas exigências.
+Primeira: <code>returns trigger</code>, não <code>returns numeric</code>. Segunda: o corpo recebe duas
+linhas prontas, <code>new</code> e <code>old</code>, com as colunas da tabela.</p>
+
+<p><code>old</code> é a linha como estava antes do comando; <code>new</code> é a linha como vai ficar depois.
+Num <code>insert</code> só existe <code>new</code>; num <code>delete</code> só existe <code>old</code>;
+num <code>update</code> existem os dois — e essa é a diferença que permite escrever regras do tipo “o preço
+não pode cair mais da metade”.</p>
+
+<p>O gatilho em si é uma linha que liga o evento à função: <code>before update on precos</code> diz
+<em>quando</em>, <code>for each row</code> diz <em>quantas vezes</em>, e
+<code>execute function marca_mudanca()</code> diz <em>o quê</em>. Repare no <code>for each row</code>: sem
+ele, a função rodaria uma vez por comando, e não uma vez por linha alterada — o que muda tudo num
+<code>update</code> que atinge mil linhas.</p>
+
+<h2>6. O gatilho do <code>atualizado_em</code></h2>
+
+<p>Com <code>new</code> em mãos, carimbar a data é uma atribuição. O gatilho roda <em>antes</em> de a linha
+ser gravada, então o que ele escrever em <code>new.atualizado_em</code> é o que vai para o disco. Rode a
+caixa e compare a coluna antes e depois de o gatilho existir.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from precos where atualizado_em > criado_em=1">
+  <p class="try-task">Faça o banco carimbar <code>atualizado_em</code> sozinho em toda alteração de preço.
+  Depois do <code>update</code>, a linha 1 tem de ter <code>atualizado_em</code> maior que
+  <code>criado_em</code>.</p>
+<pre class="sql">create table precos (
+  id int primary key,
+  nome text,
+  preco numeric(10,2),
+  criado_em timestamptz
+    default now(),
+  atualizado_em timestamptz
+    default now()
+);
+
+insert into precos (id, nome, preco)
+values (1, 'Pão francês', 10.00);
+
+update precos set preco = 10.50
+where id = 1;
+
+select atualizado_em &gt; criado_em
+       as mudou
+from precos where id = 1;
+</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+UPDATE 1
+mudou
+-----
+f
+(1 row)
+</pre>
+<pre class="solucao">create table precos (
+  id int primary key,
+  nome text,
+  preco numeric(10,2),
+  criado_em timestamptz
+    default now(),
+  atualizado_em timestamptz
+    default now()
+);
+
+insert into precos (id, nome, preco)
+values (1, 'Pão francês', 10.00);
+
+create function marca_mudanca()
+returns trigger
+language plpgsql
+as $f$
+begin
+  new.atualizado_em :=
+    clock_timestamp();
+  return new;
+end;
+$f$;
+
+create trigger precos_mudanca
+before update on precos
+for each row
+execute function marca_mudanca();
+
+update precos set preco = 10.50
+where id = 1;
+
+select atualizado_em &gt; criado_em
+       as mudou
+from precos where id = 1;
+</pre>
+</div>
+
+<p>O código inicial mostra <code>mudou = f</code>: as duas datas são iguais, porque ambas foram preenchidas
+pelo <code>default now()</code> na hora do <code>insert</code>. Com a solução, <code>mudou = t</code> — e
+nunca mais ninguém precisa lembrar de atualizar a coluna. Os três detalhes do corpo:</p>
+
+<p><code>new.atualizado_em := clock_timestamp()</code> atribui. O <code>:=</code> é a atribuição do
+<code>plpgsql</code> (um <code>=</code> simples também funciona). <code>return new</code> devolve a linha
+alterada para o banco gravar — se você esquecer o <code>return</code>, o gatilho falha com
+<code>control reached end of trigger procedure without RETURN</code>. E <code>clock_timestamp()</code> não é
+capricho: <code>now()</code> devolve o horário de <em>início da transação</em>, que é o mesmo valor para
+todos os comandos dela. Num <code>update</code> isolado dá no mesmo, mas num script longo com várias
+alterações o <code>now()</code> gravaria o mesmo instante para todas. O
+<code>clock_timestamp()</code> olha o relógio de verdade, a cada chamada.</p>
+
+<p>Uma ressalva que vale ouro: o gatilho só roda para <code>update</code>. Um <code>insert</code> não
+precisa dele, porque o <code>default now()</code> já preencheu as duas colunas. E o carimbo acontece dentro
+da mesma transação da alteração: se o <code>update</code> for desfeito, a data volta atrás com ele. Nada de
+data “meio atualizada”.</p>
+
+<h2>7. <code>before</code> ou <code>after</code>?</h2>
+
+<p>Essa escolha confunde no começo, e a regra é simples: <strong>se o gatilho precisa mudar a linha, use
+<code>before</code>; se precisa reagir ao que já aconteceu, use <code>after</code></strong>. No
+<code>before</code>, o banco ainda não gravou nada e o <code>new</code> é uma proposta que você pode
+alterar. No <code>after</code>, a linha já está no lugar — mexer em <code>new</code> não tem efeito
+nenhum.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption><code>before</code> e <code>after</code>: o que cada um permite</caption>
+<thead><tr><th>Momento</th><th>Serve para</th><th>Não serve para</th></tr></thead>
+<tbody>
+<tr><td><code>before</code></td><td>Carimbar datas, normalizar texto, validar e recusar com <code>raise</code></td><td>Ler o resultado final de contas que o próprio comando faz</td></tr>
+<tr><td><code>after</code></td><td>Gravar histórico em outra tabela, avisar outro sistema, somar em um total</td><td>Alterar a linha que acabou de ser gravada</td></tr>
+<tr><td><code>for each row</code></td><td>Regra que depende do conteúdo da linha</td><td>Trabalho que só precisa rodar uma vez por comando</td></tr>
+<tr><td><code>for each statement</code></td><td>Uma ação por comando, mesmo com mil linhas</td><td>Ver <code>new</code> e <code>old</code>, que não existem nesse escopo</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Dois cuidados práticos completam o quadro. O primeiro é a ordem: se a mesma tabela tem vários gatilhos
+do mesmo evento, eles rodam em ordem alfabética de nome — por isso nomes como
+<code>precos_mudanca</code> ajudam a prever a sequência. O segundo é o efeito em cascata: um gatilho
+<code>after</code> que dá <code>update</code> na mesma tabela dispara gatilhos de novo, e é assim que se
+cria um laço infinito sem perceber. O banco não impede; ele só roda.</p>
+
+<h2>8. O gatilho que recusa: <code>raise exception</code></h2>
+
+<p>Nem todo gatilho carimba. Alguns existem para dizer não, quando a regra não cabe num <code>check</code>
+— porque depende do valor antigo, de outra tabela ou do horário. O verbo para isso é
+<code>raise exception</code>: ele interrompe o comando, desfaz o que ele faria e devolve a mensagem para
+quem tentou.</p>
+
+<div class="trypg" data-goal="erro:queda grande;;valor:select preco from produtos_preco where id = 1=10.00">
+  <p class="try-task">Impeça que uma alteração derrube o preço para menos da metade do valor anterior. A
+  tentativa de mudar de 10,00 para 2,00 tem de ser recusada com a mensagem
+  <code>queda grande</code>, e o preço tem de continuar 10,00.</p>
+<pre class="sql">create table produtos_preco (
+  id int primary key,
+  nome text,
+  preco numeric(10,2)
+);
+
+insert into produtos_preco
+values (1, 'Pão francês', 10.00);
+
+update produtos_preco
+set preco = 2.00
+where id = 1;
+
+select preco from produtos_preco
+where id = 1;
+</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+UPDATE 1
+preco
+-----
+ 2.00
+(1 row)
+</pre>
+<pre class="solucao">create table produtos_preco (
+  id int primary key,
+  nome text,
+  preco numeric(10,2)
+);
+
+insert into produtos_preco
+values (1, 'Pão francês', 10.00);
+
+create function trava_queda()
+returns trigger
+language plpgsql
+as $f$
+begin
+  if new.preco &lt; old.preco * 0.5
+  then
+    raise exception
+      'queda grande: % para %',
+      old.preco, new.preco;
+  end if;
+  return new;
+end;
+$f$;
+
+create trigger trava_queda_trg
+before update on produtos_preco
+for each row
+execute function trava_queda();
+
+update produtos_preco
+set preco = 2.00
+where id = 1;
+
+select preco from produtos_preco
+where id = 1;
+</pre>
+</div>
+
+<p>A saída do código inicial tem <code>preco = 2.00</code>: sem gatilho, nada impede o estrago. Na solução, o
+<code>update</code> morre com <code>ERROR: queda grande: 10.00 para 2.00</code> e a consulta seguinte mostra
+que o preço continua 10,00 — o comando inteiro foi desfeito, não metade dele. Os <code>%</code> na mensagem
+são marcadores: cada um é substituído, na ordem, por um dos valores passados depois da string. É o mesmo
+esquema do <code>printf</code> das linguagens de programação, e vale a pena usar: a mensagem
+<code>queda grande</code> sozinha não diria de quanto para quanto.</p>
+
+<p>Duas extensões úteis do mesmo verbo, que você vai encontrar em código de produção: <code>raise
+notice</code> grava um aviso e <strong>continua</strong> a execução (bom para depurar), e <code>raise
+exception … using hint = '…'</code> acrescenta uma linha de dica à mensagem de erro, do mesmo jeito que o
+PostgreSQL faz nas mensagens nativas. E uma observação de honestidade sobre o painel do guia: todo comando
+de definição — <code>create function</code>, <code>create trigger</code>, <code>create extension</code> —
+aparece na saída dele com o rótulo <code>CREATE TABLE</code>. É só o rótulo do simulador; o objeto criado é
+o que você pediu.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A função existe, mas a conta continua errada</p>
+<p>A Ana criou <code>total_pedido()</code> e o relatório da noite continuou dando outro número. O motivo:
+aquele relatório tinha a soma copiada dentro dele, e a cópia usava <code>preco</code> em vez de
+<code>preco_unitario</code>. Função no banco não conserta consulta que não a chama. O caminho é achar as
+cópias — <code>grep</code> no código da aplicação, ou <code>pg_stat_statements</code> para ver o que roda
+de verdade — e trocar por <code>select total_pedido(pedido_id)</code>. Enquanto houver duas versões da
+regra, uma delas vai errar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O gatilho deixou a importação lenta</p>
+<p>Um script que atualiza dez mil preços de uma vez, com um gatilho <code>for each row</code>, executa a
+função dez mil vezes. Não é erro: é o contrato. Se a função só carimba uma data, o custo é pequeno; se ela
+consulta outra tabela a cada linha, o tempo cresce na mesma proporção. As saídas honestas são reescrever a
+rotina em um único comando (um <code>update</code> que já carimba a coluna), usar
+<code>for each statement</code> com tabelas de transição quando a regra permitir, ou — em último caso —
+<code>alter table … disable trigger nome</code> durante a carga, com a certeza de que aquela regra pode
+esperar o fim do processo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O gatilho não aparece no <code>\d</code></p>
+<p>No <code>psql</code> de verdade, <code>\d precos</code> termina com uma seção <code>Triggers:</code>
+listando cada gatilho. O <code>\d</code> do painel do guia é simplificado e mostra só colunas, índices e
+constraints — então a ausência ali não quer dizer que o gatilho não exista. A conferência que funciona em
+qualquer lugar é no catálogo: <code>select tgname from pg_trigger where not tgisinternal;</code> lista os
+gatilhos que você criou, sem os internos que o banco usa para as chaves estrangeiras.</p>
+</div>
+
+<pre class="term">loja=# \d precos
+                 Table "public.precos"
+    Column     |           Type           | Nullable |
+---------------+--------------------------+----------
+ id            | integer                  | not null |
+ nome          | text                     |          |
+ preco         | numeric(10,2)            |          |
+ criado_em     | timestamp with time zone |          |
+ atualizado_em | timestamp with time zone |          |
+Indexes:
+    "precos_pkey" PRIMARY KEY, btree (id)
+Triggers:
+    precos_mudanca BEFORE UPDATE ON precos FOR EACH ROW
+      EXECUTE FUNCTION marca_mudanca()</pre>
+
+<p>A transcrição acima é de um servidor PostgreSQL de verdade, com as colunas de largura reduzidas para
+caber na tela — o bloco <code>Triggers:</code> no fim é o que o <code>psql</code> mostra e o painel não.
+Para o catálogo, a consulta é esta, e a saída abaixo é do próprio painel:</p>
+
+<pre class="term">tgname
+--------------
+precos_mudanca
+(1 row)</pre>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. Num gatilho <code>before update</code>, o que
+<code>new</code> contém?</p>
+<label><input type="radio" name="q1"> a linha como vai ficar depois da alteração, que o gatilho pode mudar antes de gravar</label>
+<label><input type="radio" name="q1"> a linha como estava antes da alteração, só para leitura</label>
+<label><input type="radio" name="q1"> uma cópia da tabela inteira, linha por linha</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>for each row</code> muda no comportamento do
+gatilho?</p>
+<label><input type="radio" name="q2"> faz o gatilho rodar só na primeira linha do comando</label>
+<label><input type="radio" name="q2"> obriga o gatilho a devolver <code>old</code> em vez de <code>new</code></label>
+<label><input type="radio" name="q2"> faz o gatilho rodar uma vez por linha afetada, e não uma por comando</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Um gatilho <code>before update</code> executa
+<code>raise exception</code>. O que acontece com o <code>update</code> que disparou o gatilho?</p>
+<label><input type="radio" name="q3"> grava as linhas já processadas e ignora a que falhou</label>
+<label><input type="radio" name="q3"> é desfeito por inteiro, e nada daquele comando fica no banco</label>
+<label><input type="radio" name="q3"> vira um aviso e o comando continua até o fim</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o gatilho</p>
+<p>A Ana está ligando a função <code>marca_mudanca()</code> à tabela <code>precos</code> e deixou a palavra
+do meio em branco. É a que o PostgreSQL 11 passou a exigir no lugar do antigo <code>procedure</code>.</p>
+<div class="ex-code">create trigger precos_mudanca
+before update on precos
+for each row
+execute <input data-answer="function" placeholder="..."> marca_mudanca();</div>
+<p class="ex-dica">Dica: são oito letras, em inglês, e é a mesma palavra que aparece em
+<code>create function</code> — o gatilho executa uma função, não uma procedure.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Função é uma receita escrita no banco: um nome, um <code>returns</code>, uma <code>language</code> e um
+corpo. Em <code>language sql</code> o corpo é uma consulta; em <code>plpgsql</code> é um bloco que abre com
+<code>begin</code> e fecha com <code>end;</code>, com <code>if</code>, variáveis e <code>raise</code>.
+Chama-se com <code>select nome(args)</code> e se ajusta com <code>create or replace function</code>.</p>
+
+<p>Gatilho é a ligação entre um evento de uma tabela e uma função que devolve <code>trigger</code>. O corpo
+recebe <code>new</code> (a linha que vai ser gravada) e <code>old</code> (a que estava lá), e
+<code>return new</code> entrega a linha alterada ao banco. <code>before</code> serve para mudar ou recusar;
+<code>after</code>, para reagir. <code>for each row</code> roda por linha; <code>for each statement</code>,
+uma vez por comando. E <code>raise exception</code> desfaz o comando inteiro, com uma mensagem que você
+escreve.</p>
+
+<p>O exemplo do <code>atualizado_em</code> resume tudo: uma função de três linhas e um gatilho de quatro
+tira das costas de quem digita a tarefa de lembrar da data — para sempre, em qualquer programa que use o
+banco. Na próxima aula, a Ana precisa rodar várias instruções como uma unidade só e descobre que
+<code>procedure</code> não é sinônimo de <code>function</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

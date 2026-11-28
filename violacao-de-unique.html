@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unique violado | Guia PostgreSQL</title>
+<meta name="description" content="Unique violado no PostgreSQL: ler a mensagem duplicate key, o DETAIL com o valor repetido, o índice único por trás, ON CONFLICT DO NOTHING e como corrigir a duplicata.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Unique <span class="hl">violado</span></h1>
+<p class="intro">A Ana tentou cadastrar a cliente Ana de novo — mesma pessoa, mesmo e-mail — e o banco
+recusou: <em>duplicate key value violates unique constraint "clientes_email_key"</em>. Não é erro de
+digitação nem de tipo: o valor existe, é válido, e já está lá. O <code>UNIQUE</code> é a regra que garante
+que aquele valor apareça uma vez só, e quem a implementa é um índice. Nesta aula a Ana lê a mensagem, acha o
+índice por trás, evita a duplicata com <code>ON CONFLICT</code> e aprende por que o número do id fica com
+buracos depois de um erro desses.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Ler <code>duplicate key value violates unique constraint</code> e o <code>DETAIL</code> com o valor
+  repetido.</li>
+  <li>Onde achar o nome da constraint e o índice que a sustenta com <code>\d</code>.</li>
+  <li>Como evitar o erro quando a duplicata é esperada, com <code>ON CONFLICT</code>.</li>
+  <li>Por que <code>NULL</code> não conta como duplicata numa coluna única.</li>
+  <li>O que acontece com o <code>serial</code> depois de um <code>INSERT</code> recusado.</li>
+  <li>Quando o conserto é o dado e quando é a regra.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o e-mail repetido</h2>
+
+<p>O cadastro de clientes da padaria usa o e-mail como identidade: é por ele que o cliente recebe o aviso de
+que o pedido saiu para entrega e é por ele que o site recupera a senha. Dois cadastros com o mesmo e-mail
+significariam dois históricos de pedido para a mesma pessoa — e nenhuma forma de saber qual é o certo. Por
+isso a coluna <code>email</code> nasceu com <code>UNIQUE</code>.</p>
+
+<p>Na sexta, a Ana digitou o cadastro da Ana de novo, com o mesmo e-mail e o nome um pouco diferente. O banco
+recusou na hora. A mensagem é curta e tem duas informações valiosas: qual regra foi violada
+(<code>clientes_email_key</code>) e qual valor já existia (<code>Key (email)=(ana@loja.test) already
+exists</code>). Com essas duas, o diagnóstico é imediato: não é problema de formulário, é uma linha que já
+está na tabela.</p>
+
+<p><code>UNIQUE</code> é diferente de <code>NOT NULL</code> em natureza. O <code>NOT NULL</code> olha uma
+linha só: “esta coluna tem valor?”. O <code>UNIQUE</code> olha a tabela inteira: “este valor já aparece em
+outra linha?”. É por isso que ele precisa de um índice — sem uma estrutura que responda “já existe?” em
+tempo curto, cada <code>INSERT</code> viraria uma varredura completa da tabela.</p>
+
+<h2>2. O que o <code>UNIQUE</code> protege</h2>
+
+<p>A regra vale por coluna ou por conjunto de colunas. Na padaria, <code>clientes.email</code> é única
+sozinha; em <code>itens_pedido</code>, a chave primária é o par <code>(pedido_id, produto_id)</code> — o mesmo
+produto não pode aparecer duas vezes no mesmo pedido. Nos dois casos, o mecanismo é o mesmo: um índice único
+que o banco consulta antes de gravar.</p>
+
+<dl class="anatomy">
+<dt><code>UNIQUE</code></dt>
+<dd>A regra declarada na tabela: nenhum valor repetido naquela coluna (ou conjunto). Pode ser criada junto
+com a tabela ou depois, com <code>ALTER TABLE … ADD CONSTRAINT</code>.</dd>
+<dt>constraint</dt>
+<dd>O nome da regra, que é o que a mensagem de erro cita. Quando você não escolhe o nome, o PostgreSQL inventa
+um previsível: <code>clientes_email_key</code> (tabela + coluna + <code>key</code>).</dd>
+<dt>índice único</dt>
+<dd>A estrutura que implementa a regra. Aparece no <code>\d</code> em dois lugares: em <em>Indexes</em>, pelo
+nome, e em <em>Constraints</em>, com a definição <code>UNIQUE (email)</code>.</dd>
+<dt><code>ON CONFLICT</code></dt>
+<dd>A cláusula que diz o que fazer quando a duplicata acontece: <code>DO NOTHING</code> ignora,
+<code>DO UPDATE</code> atualiza. Sem ela, a duplicata é erro.</dd>
+<dt><code>NULL</code></dt>
+<dd>Não conta como duplicata. Uma coluna única aceita vários <code>NULL</code>, porque ausência de valor não é
+igual a ausência de valor — e é por isso que <code>clientes.email</code> aceita vários clientes sem
+e-mail.</dd>
+</dl>
+
+<p>Como a regra é implementada por um índice, ela também tem custo: cada <code>INSERT</code> precisa
+consultar esse índice antes de gravar, e cada <code>UPDATE</code> na coluna precisa removê-lo e recriá-lo. Em
+troca, a busca por um e-mail vira uma descida curta em vez de uma varredura — é por isso que “coloque um
+índice único” quase sempre resolve dois problemas de uma vez: impede a duplicata e acelera a busca por aquele
+valor. O preço aparece na escrita, e em tabela de carga pesada isso conta.</p>
+
+<p>Repare que o nome da constraint é a chave do diagnóstico. Ele diz em qual tabela e em qual coluna a regra
+mora, mesmo quando você tem dez tabelas e trinta regras. Decorar o padrão
+<code>tabela_coluna_key</code> economiza tempo; quando o nome for escolhido pelo time, ele costuma ser ainda
+mais explícito (<code>clientes_email_unico</code>, por exemplo).</p>
+
+<h2>3. A mensagem e o nome da constraint</h2>
+
+<p>A mensagem do <code>UNIQUE</code> tem a mesma forma da anterior — um <code>ERROR</code> e um
+<code>DETAIL</code> — e nenhum caret. O que muda é o conteúdo do <code>DETAIL</code>: em vez da linha
+inteira, ele mostra a chave que colidiu, com o valor entre parênteses e a frase “already exists”.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select count(*) from clientes=4">
+  <p class="try-task">O e-mail da Ana já está cadastrado. Rode, leia a mensagem e cadastre a Ana Maria com um
+  e-mail novo, para a tabela ficar com quatro clientes.</p>
+<pre class="sql">insert into clientes (nome, email)
+values ('Ana', 'ana@loja.test');</pre>
+<pre class="out">
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(ana@loja.test) already exists.
+</pre>
+<pre class="solucao">insert into clientes (nome, email)
+values ('Ana Maria', 'ana.maria@loja.test');</pre>
+</div>
+
+<p>O <code>DETAIL</code> é o presente da vez: <code>Key (email)=(ana@loja.test) already exists</code>. Ele
+mostra o nome da coluna e o valor que já está lá, o que permite conferir a suspeita sem abrir a tabela. Numa
+carga de mil linhas, é com isso que você acha a linha repetida — e é a diferença entre “o sistema está
+quebrado” e “a linha 412 repete um e-mail”.</p>
+
+<p>Vale notar o que a regra está dizendo sobre o negócio. Se o e-mail é único, o e-mail é a identidade do
+cliente: dois cadastros com o mesmo e-mail são o mesmo cliente. Isso é uma decisão de produto, escrita em uma
+linha de esquema. Quando a padaria decidir aceitar o mesmo e-mail em dois cadastros (o marido e a mulher que
+compartilham a caixa de entrada, por exemplo), a regra precisa cair — e cair de propósito, não por causa de um
+erro que alguém contornou com <code>ON CONFLICT</code>.</p>
+
+<p>Quando a chave é composta, o <code>DETAIL</code> traz as duas colunas:
+<code>Key (pedido_id, produto_id)=(1, 1) already exists</code>. É a mensagem que aparece quando alguém tenta
+incluir o mesmo produto duas vezes no mesmo pedido — e, nesse caso, a regra nem é um <code>UNIQUE</code>
+separado, é a chave primária composta da tabela <code>itens_pedido</code>.</p>
+
+<h2>4. O índice por trás</h2>
+
+<p>Quando a mensagem cita um nome que você não reconhece, o caminho é olhar o esquema. O
+<code>\d clientes</code> mostra as colunas, os índices e as constraints da tabela — e é ali que o
+<code>clientes_email_key</code> aparece duas vezes, uma em cada bloco.</p>
+
+<div class="trypg" data-goal="texto:clientes_email_key;;texto:UNIQUE (email)">
+  <p class="try-task">A caixa está mostrando a estrutura de <code>produtos</code>. Troque para
+  <code>clientes</code> e encontre o nome da constraint que a mensagem citou.</p>
+<pre class="sql">\d produtos</pre>
+<pre class="out">
+Table "public.produtos"
+Column    | Type    | Nullable | Default
+----------+---------+----------+-------------------------------------
+id        | integer | NO       | nextval('produtos_id_seq'::regclass)
+nome      | text    | NO       |
+categoria | text    | NO       |
+preco     | numeric | NO       |
+estoque   | integer | NO       | 0
+(5 rows)
+Indexes:
+    "produtos_pkey"
+Constraints:
+    produtos_pkey PRIMARY KEY (id)
+    produtos_preco_check CHECK ((preco &gt; (0)::numeric))
+</pre>
+<pre class="solucao">\d clientes</pre>
+</div>
+
+<p>A saída tem três partes. Primeiro a lista de colunas, com tipo, <em>Nullable</em> e <em>Default</em> — e é
+ali que se vê que <code>email</code> aceita nulo (por isso vários clientes sem e-mail convivem). Depois o
+bloco <em>Indexes</em>, com <code>"clientes_email_key"</code> e <code>"clientes_pkey"</code>. Por fim o bloco
+<em>Constraints</em>, com <code>clientes_email_key UNIQUE (email)</code> e
+<code>clientes_pkey PRIMARY KEY (id)</code>.</p>
+
+<p>Essa leitura vale para qualquer mensagem de constraint: o nome entre aspas no erro é o mesmo que aparece no
+<code>\d</code>. E repare que nem todo índice é constraint: um índice comum (para acelerar busca) aparece em
+<em>Indexes</em> e não em <em>Constraints</em>. O único que impede gravação é o índice <code>UNIQUE</code>.</p>
+
+<h2>5. Quando a duplicata é esperada</h2>
+
+<p>Nem toda repetição é erro. “Cadastre se ainda não existir” é uma operação legítima, e fazê-la com
+<code>SELECT</code> seguido de <code>INSERT</code> tem uma corrida embutida: entre a consulta e a gravação,
+outra sessão pode inserir. A solução é declarar a intenção na própria escrita, com
+<code>ON CONFLICT</code>.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 0;;valor:select count(*) from clientes=3">
+  <p class="try-task">Faça o <code>INSERT</code> da Ana não falhar quando o e-mail já existir, e sem
+  cadastrar ninguém de novo: o painel tem de mostrar <code>INSERT 0 0</code> e a tabela continuar com três
+  clientes.</p>
+<pre class="sql">insert into clientes (nome, email)
+values ('Ana', 'ana@loja.test');</pre>
+<pre class="out">
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(ana@loja.test) already exists.
+</pre>
+<pre class="solucao">insert into clientes (nome, email)
+values ('Ana', 'ana@loja.test')
+on conflict (email) do nothing;</pre>
+</div>
+
+<p><code>INSERT 0 0</code> é a resposta que você quer ver: o comando rodou, nada foi inserido. Note que o alvo
+do <code>ON CONFLICT</code> é a coluna (<code>email</code>), e não a constraint por nome — o banco acha o
+índice correspondente sozinho. Se você preferir citar a constraint, existe
+<code>on conflict on constraint clientes_email_key do nothing</code>, útil quando o índice é por expressão e
+não dá para nomear a coluna.</p>
+
+<p>Quando a intenção é atualizar em vez de ignorar, a cláusula vira <code>do update set nome =
+excluded.nome</code>. O <code>excluded</code> é o registro que <em>seria</em> inserido: ele carrega os valores
+do <code>VALUES</code>, e é dele que você copia para a linha existente. É o famoso “upsert”, e ele resolve o
+caso de a planilha trazer o nome novo da mesma cliente.</p>
+
+<h2>6. O id que não voltou</h2>
+
+<p>Um detalhe que assusta quem olha a tabela depois: os ids ficam com buracos. O <code>INSERT</code> recusado
+pediu o próximo número do <code>serial</code> antes de ser validado, e número pedido não volta. Se o último
+cliente era o 3 e a tentativa falhou, o próximo cadastro que der certo recebe 5 — e o 4 nunca existiu.</p>
+
+<pre class="term">ana@notebook:~$ psql -d loja
+loja=# begin;
+BEGIN
+loja=*# insert into clientes (nome, email) values ('Dora', 'dora@loja.test');
+INSERT 0 1
+
+(na segunda janela, o mesmo insert fica esperando o commit)
+loja=# insert into clientes (nome, email) values ('Dora', 'dora@loja.test');
+
+(na primeira janela)
+loja=*# commit;
+COMMIT
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(dora@loja.test) already exists.</pre>
+
+<p>Essa transcrição de duas sessões reais mostra o comportamento que mais confunde em produção. O segundo
+<code>INSERT</code> não falha na hora: ele <em>espera</em>, porque a linha que ele quer inserir ainda não foi
+confirmada pela primeira sessão. Quando o <code>COMMIT</code> chega, a duplicata aparece e o erro é da segunda
+sessão. Quem olha só o log da primeira vê sucesso; quem olha o da segunda vê o erro.</p>
+
+<p>Dá para ver o mesmo efeito numa janela só, e vale fazer uma vez para entender: abra uma transação,
+insira um e-mail, tente inserir o mesmo e-mail na mesma transação e veja o erro. A diferença é que, numa
+janela só, o segundo <code>INSERT</code> não espera — ele enxerga a linha que a própria transação acabou de
+gravar. O bloqueio só aparece quando são duas sessões, e é por isso que o problema costuma surgir em produção
+e não no teste.</p>
+
+<p>Buraco na numeração, portanto, não é corrupção nem sinal de exclusão: é o preço de reservar o número antes
+de saber se a linha entra. E o segundo <code>INSERT</code> pode ficar bloqueado por tempo indeterminado —
+assunto de concorrência, no Nível 3.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O cadastro duplicado no balcão</p>
+<p>A cliente chegou sem lembrar que já tinha cadastro. O atendente preencheu tudo de novo, com o mesmo e-mail,
+e a tela mostrou “erro”. O conserto certo não é afrouxar a regra: é a tela procurar o e-mail antes de salvar e
+oferecer “já existe, é você?”. A regra no banco é a última linha de defesa, não a primeira.</p>
+</div>
+<div class="cenario">
+<p class="cen-titulo">A carga que repetiu o arquivo</p>
+<p>O script de importação rodou duas vezes e a segunda falhou na primeira linha repetida. Trocar para
+<code>ON CONFLICT DO NOTHING</code> faria a segunda execução não fazer nada — mas esconderia linhas alteradas.
+Para carga, o mais seguro é rodar dentro de uma transação e conferir a contagem antes do commit.</p>
+</div>
+<div class="cenario">
+<p class="cen-titulo">O índice que não pôde ser criado</p>
+<p>O time decidiu proibir dois cadastros com o mesmo e-mail ignorando maiúsculas. O
+<code>CREATE UNIQUE INDEX … (lower(email))</code> falhou porque já havia duas linhas iguais quando
+comparadas sem maiúscula. Não é bug: o banco se recusa a criar uma regra que os dados atuais já violam.</p>
+</div>
+
+<h2>8. Como consertar</h2>
+
+<p>Primeiro pergunte: a duplicata é erro ou é esperada? Se é erro, o conserto é no dado — trocar o e-mail,
+corrigir a planilha, unificar os cadastros. Se é esperada, o conserto é na escrita, com
+<code>ON CONFLICT</code>. E se a regra está errada (o negócio passou a permitir dois cadastros com o mesmo
+e-mail), o conserto é no esquema, com <code>ALTER TABLE … DROP CONSTRAINT</code> — decisão de produto, não de
+programador.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os consertos possíveis para uma duplicata</caption>
+<thead><tr><th>Situação</th><th>Conserto</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td>o valor já existe e o novo é errado</td><td>corrigir o valor</td><td>conferir se não é o mesmo
+cliente com outro e-mail</td></tr>
+<tr><td>a repetição é esperada</td><td><code>ON CONFLICT DO NOTHING</code></td><td>a linha existente não é
+atualizada</td></tr>
+<tr><td>a linha existente deve ser atualizada</td><td><code>ON CONFLICT DO UPDATE</code></td><td>usar
+<code>excluded</code> para os valores novos</td></tr>
+<tr><td>a regra deixou de fazer sentido</td><td><code>DROP CONSTRAINT</code></td><td>conversar com quem usa o
+dado antes</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Quando o problema é criar a regra sobre dados que já existem, a mensagem é outra — e a transcrição
+abaixo é de um servidor real, com dois cadastros que diferem só pela maiúscula:</p>
+
+<pre class="term">loja=# create unique index clientes_email_unico
+loja-#   on clientes (lower(email));
+ERROR:  could not create unique index "clientes_email_unico"
+DETAIL:  Key (lower(email))=(ana@loja.test) is duplicated.</pre>
+
+<p>O <code>CREATE INDEX</code> varre a tabela inteira antes de existir, e é aí que ele encontra o par
+repetido. Não é bug nem ordem errada dos comandos: é o banco se recusando a criar uma promessa que os dados
+atuais já quebram.</p>
+
+<p>A tradução é a mesma da mensagem anterior:
+“achei duas linhas com a mesma chave, então não vou criar um índice que promete o contrário”. O caminho é limpar as duplicatas primeiro
+— com um <code>SELECT … GROUP BY … HAVING count(*) &gt; 1</code> para achá-las — e só depois criar o
+índice.</p>
+
+<h2>9. O mapa rápido e o exercício</h2>
+
+<p>Três mensagens desta família aparecem juntas no dia a dia. <code>duplicate key value</code> é a violação
+em si; <code>could not create unique index</code> é a criação da regra sobre dados sujos; e
+<code>null value in column</code> é a regra vizinha, de presença. As três terminam em “constraint”, e é o nome
+citado que diz onde olhar.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde olhar na mensagem de UNIQUE</caption>
+<thead><tr><th>Pedaço</th><th>O que revela</th><th>Como usar</th></tr></thead>
+<tbody>
+<tr><td>o nome entre aspas</td><td>a constraint violada</td><td>achar no <code>\d tabela</code>, em
+<em>Constraints</em></td></tr>
+<tr><td><code>Key (col)=(valor)</code></td><td>a chave e o valor repetidos</td><td>procurar esse valor na
+tabela</td></tr>
+<tr><td><code>already exists</code></td><td>a linha já está gravada</td><td>decidir entre corrigir o novo ou
+atualizar o antigo</td></tr>
+<tr><td>a ausência de <code>LINE</code></td><td>o problema é o dado, não a escrita</td><td>não procure caret:
+conserte o valor</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício é a cláusula que transforma erro em rotina: complete o <code>INSERT</code> para que a duplicata
+seja ignorada.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o ON CONFLICT</p>
+<div class="ex-code">insert into clientes (nome, email)
+values ('Ana', 'ana@loja.test')
+on conflict (email) do <input data-answer="nothing">;</div>
+<p class="ex-dica">Dica: é a palavra que diz “não faça nada” — o par dela, para atualizar, é
+<code>update</code>.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p><code>UNIQUE</code> garante que um valor apareça uma vez só, e quem garante isso é um índice único. A
+mensagem cita o nome da constraint (<code>clientes_email_key</code>) e o <code>DETAIL</code> mostra a chave e
+o valor repetidos; não há <code>LINE</code> nem caret, porque o problema é o dado. O nome citado é o mesmo que
+aparece no <code>\d</code>, em <em>Constraints</em>.</p>
+
+<p>Quando a repetição é esperada, a escrita declara a intenção: <code>ON CONFLICT (coluna) DO NOTHING</code>
+devolve <code>INSERT 0 0</code>, e <code>DO UPDATE SET … = excluded.…</code> atualiza a linha existente. Sem
+a cláusula, a duplicata é erro — e dentro de transação ela deixa a sessão abortada até o
+<code>ROLLBACK</code>.</p>
+
+<p><code>NULL</code> não é duplicata: uma coluna única aceita vários nulos, e é isso que permite vários
+clientes sem e-mail. Já o <code>serial</code> cobra o seu preço: o número reservado por um
+<code>INSERT</code> recusado não volta, e a numeração fica com buracos.</p>
+
+<p>Na próxima aula, o valor é único, tem o tipo certo e está presente — e ainda assim é recusado, porque
+aponta para uma linha que não existe: a chave estrangeira.</p>
+
+<h2>Resumo</h2>
+
+<p><code>UNIQUE</code> impede valor repetido, e o erro vem como <code>duplicate key value violates unique
+constraint "nome"</code>, com <code>DETAIL: Key (coluna)=(valor) already exists</code>. O índice único é a
+estrutura que implementa a regra; o <code>\d</code> mostra o mesmo nome em <em>Indexes</em> e em
+<em>Constraints</em>.</p>
+
+<p>Para a duplicata esperada existe <code>ON CONFLICT (coluna) DO NOTHING</code> (que devolve
+<code>INSERT 0 0</code>) e <code>DO UPDATE SET campo = excluded.campo</code> (que atualiza a linha existente).
+Sem a cláusula, o <code>INSERT</code> falha — e, em transação, deixa a sessão abortada até o
+<code>ROLLBACK</code>.</p>
+
+<p><code>NULL</code> não conta como repetição: vários nulos convivem numa coluna única. A chave primária
+composta é a mesma regra em duas colunas, e o <code>DETAIL</code> mostra o par completo. E o
+<code>serial</code> não devolve o número reservado por uma tentativa falha.</p>
+
+<p>O conserto depende da intenção: corrigir o dado, declarar <code>ON CONFLICT</code> ou derrubar a regra.
+Antes de criar uma regra nova sobre dados existentes, limpe as duplicatas — <code>could not create unique
+index</code> é o banco se recusando a prometer o que os dados já violam.</p>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que o <code>DETAIL</code> de uma violação de
+<code>UNIQUE</code> mostra?</p>
+<label><input type="radio" name="q1"> a linha do comando onde o erro começou</label>
+<label><input type="radio" name="q1"> o plano de execução da consulta</label>
+<label><input type="radio" name="q1"> a coluna e o valor que já existiam</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. O que <code>INSERT 0 0</code> significa depois de um
+<code>ON CONFLICT DO NOTHING</code>?</p>
+<label><input type="radio" name="q2"> o comando rodou e nenhuma linha foi inserida</label>
+<label><input type="radio" name="q2"> o comando falhou e foi desfeito</label>
+<label><input type="radio" name="q2"> duas linhas foram inseridas</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Quantos clientes sem e-mail (<code>NULL</code>) uma coluna
+única aceita?</p>
+<label><input type="radio" name="q3"> nenhum: <code>NULL</code> também duplica</label>
+<label><input type="radio" name="q3"> vários: <code>NULL</code> não conta como valor
+repetido</label>
+<label><input type="radio" name="q3"> exatamente um</label>
+</div>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

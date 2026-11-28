@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Funções de janela | Guia PostgreSQL</title>
+<meta name="description" content="Funções de janela no PostgreSQL: o que é a janela do over (), por que ela não é o group by, como o partition by divide a conta e por que o where não aceita window.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Funções de <span class="hl">janela</span></h1>
+<p class="intro">A Ana quer um relatório simples de falar e chato de escrever: a lista dos pedidos, com o
+total de cada um <em>e</em> uma coluna com o total geral da padaria no mesmo período. Ela já sabe somar com
+<code>sum</code>, mas a soma devolve um número só — e ela precisa de quatro linhas com esse número repetido
+em todas. Nesta aula a Ana conhece as <strong>funções de janela</strong>: as mesmas somas, contagens e
+médias que ela já usa, só que calculadas <em>sem juntar as linhas</em>. É o primeiro passo do grupo
+“Janelas”, e é a ideia que sustenta as cinco aulas seguintes.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma janela e o que a cláusula <code>over ()</code> faz.</li>
+  <li>Por que <code>sum(total)</code> devolve uma linha e <code>sum(total) over ()</code> devolve
+  quatro.</li>
+  <li>A diferença entre <code>group by</code> e função de janela — e quando cada um serve.</li>
+  <li>Como dividir a conta por grupo com <code>partition by</code>, sem perder as linhas.</li>
+  <li>As três peças do <code>over</code>: <code>partition by</code>, <code>order by</code> e o frame.</li>
+  <li>Por que a janela não pode aparecer no <code>where</code> e como contornar isso.</li>
+</ul>
+</div>
+
+<h2>1. A cena: um total que precisa aparecer em todas as linhas</h2>
+
+<p>O relatório que a Ana quer mostrar tem quatro linhas — uma por pedido — e três colunas: o número do
+pedido, o total daquele pedido e o total geral da padaria. A terceira coluna é a novidade. Ela não varia:
+em todas as linhas aparece <code>83.80</code>, que é a soma dos quatro pedidos. O que muda é a linha.</p>
+
+<p>A Ana tentou o caminho que já conhece: <code>sum(total)</code>. O banco reclamou, com uma mensagem que
+ela não entendeu. Depois ela tentou agrupar, e aí conseguiu um número só, com uma linha — mas perdeu os
+pedidos. As duas tentativas têm o mesmo problema de fundo: a soma que ela aprendeu é uma
+<strong>agregação</strong>, e agregação existe para <em>reduzir</em> linhas. O que ela quer é outra coisa:
+somar sem reduzir.</p>
+
+<p>A imagem que resolve: imagine a lista de pedidos numa folha e uma janelinha recortada que você desliza
+sobre ela. Para escrever o valor de uma linha, a janelinha se abre e mostra algumas linhas — todas, no
+caso do total geral; só as do mesmo cliente, no caso do total por cliente. O valor é calculado olhando por
+essa janela, e a linha original continua existindo. É literalmente daí que vem o nome: <em>window
+function</em>, função de janela.</p>
+
+<p>A vantagem aparece na hora de comparar. Com o total geral em cada linha, a Ana calcula a participação
+de cada pedido (<code>24.90</code> é quase 30% do faturamento), ordena pelo maior sem perder o contexto e
+monta o gráfico que o contador pediu. Tudo isso sem uma segunda consulta, sem <code>join</code>, sem
+variável na mão: a mesma varredura da tabela serve para os quatro números.</p>
+
+<h2>2. O que é uma janela</h2>
+
+<p>Uma janela é o <strong>conjunto de linhas que a função enxerga</strong> enquanto calcula o valor de uma
+linha. A cláusula <code>over</code> é o que declara essa janela, e ela vem sempre depois da chamada da
+função: <code>sum(total) over ()</code>. Os parênteses vazios não são enfeite — eles dizem “a janela é o
+resultado inteiro, sem recorte nenhum”.</p>
+
+<p>Repare que a função não muda: é a mesma <code>sum</code> de sempre. O que muda é o <em>lugar</em> onde
+ela aparece. Escrita sozinha, ela é uma agregação e o <code>select</code> devolve uma linha. Escrita com
+<code>over</code>, ela vira uma função de janela e o <code>select</code> devolve uma linha para cada linha
+de entrada, com o valor calculado do lado. O PostgreSQL tem um conjunto de funções que só existem como
+janela — <code>row_number</code>, <code>rank</code>, <code>lag</code> — e é por isso que o assunto tem um
+nível inteiro.</p>
+
+<p>Três peças podem entrar dentro do <code>over</code>, e cada uma responde a uma pergunta diferente. O
+<code>partition by</code> responde “quais linhas entram na conta?”: separa a lista em grupos e faz a conta
+dentro de cada um. O <code>order by</code> responde “em que ordem?”: define a sequência que funções como
+<code>row_number</code> e <code>lag</code> vão seguir. E o <code>frame</code> responde “qual pedaço do
+grupo?”: diz se a conta olha todas as linhas do grupo ou só um trecho em volta da linha atual. Nesta aula
+a gente usa os dois primeiros; o frame é a última aula do bloco.</p>
+
+<dl class="anatomy">
+<dt>over</dt>
+<dd>A cláusula que transforma uma agregação em função de janela. Vem sempre depois da função, entre
+parênteses.</dd>
+<dt>janela</dt>
+<dd>O conjunto de linhas que a função enxerga para calcular o valor de uma linha.</dd>
+<dt>partition by</dt>
+<dd>O recorte por grupo dentro do <code>over</code>: a conta recomeça a cada grupo, sem juntar as
+linhas.</dd>
+<dt>order by (no over)</dt>
+<dd>A ordem dentro da janela. Não é a ordem da saída: quem manda na saída é o <code>order by</code> do
+fim da consulta.</dd>
+<dt>frame</dt>
+<dd>O pedaço da partição que a conta usa: tudo, ou uma faixa em volta da linha atual.</dd>
+<dt>função de janela</dt>
+<dd>Função que devolve um valor por linha sem reduzir o resultado: <code>row_number</code>,
+<code>rank</code>, <code>lag</code>, e as agregações com <code>over</code>.</dd>
+</dl>
+
+<p>Uma confusão que vale desfazer agora: <code>over ()</code> não ordena nada e não filtra nada. Ele só
+declara o que a função pode ver. Se você quer a lista em ordem de data, escreve <code>order by</code> no
+fim da consulta, como sempre fez. A janela trabalha com as linhas que sobraram do <code>where</code>, na
+ordem que ela mesma define — e o resultado sai na ordem que você pedir no fim.</p>
+
+<h2>3. A primeira janela: over ()</h2>
+
+<p>A caixa abaixo começa com a tentativa da Ana: <code>sum(total)</code> sem <code>over</code>, misturada
+com colunas que não estão agrupadas. Rode como está, leia o erro, e depois acrescente o
+<code>over ()</code>. A diferença entre as duas versões é de onze caracteres e muda o resultado por
+completo.</p>
+
+<div class="trypg" data-goal="texto:total_geral;;texto:83.80">
+  <p class="try-task">O <code>sum</code> sem <code>over</code> derruba a consulta. Faça a soma virar
+  janela — <code>sum(total) over ()</code> — e confira o total geral <code>83.80</code> repetido nas
+  quatro linhas.</p>
+<pre class="sql">select id, total, sum(total) as total_geral
+  from pedidos
+ order by id;</pre>
+<pre class="out">
+ERROR:  column "pedidos.id" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select id, total, sum(total) as total_geral
+               ^
+</pre>
+<pre class="solucao">select id, total, sum(total) over () as total_geral
+  from pedidos
+ order by id;</pre>
+</div>
+
+<p>A mensagem do erro merece ser lida devagar, porque ela volta em outras aulas:
+<code>column "pedidos.id" must appear in the GROUP BY clause or be used in an aggregate function</code>.
+Traduzindo: “você pediu a coluna <code>id</code>, mas ela não está agrupada nem dentro de uma função de
+agregação”. O banco está dizendo que não sabe qual <code>id</code> mostrar, já que a consulta inteira
+virou <em>uma</em> linha. O caret aponta justamente para o <code>id</code>.</p>
+
+<p>Com o <code>over ()</code>, o problema desaparece sem <code>group by</code>: a consulta continua com
+quatro linhas, e cada uma recebe a soma de todas. O painel mostra <code>83.80</code> nas quatro — o mesmo
+número, repetido, porque a janela é a mesma para todas as linhas. Se você mudar o <code>where</code> para
+pegar só os pedidos de novembro até o dia 22, o total muda para a soma do que sobrou: é assim que a janela
+se comporta, sempre depois do filtro.</p>
+
+<h2>4. Por que isso não é group by</h2>
+
+<p>As duas ferramentas respondem perguntas parecidas e produzem resultados diferentes. O
+<code>group by</code> junta as linhas de cada grupo em <strong>uma linha por grupo</strong>; a função de
+janela devolve <strong>uma linha por linha</strong>, com o valor do grupo ao lado. O total é o mesmo, o
+formato não.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption><code>group by</code> e função de janela, lado a lado</caption>
+<thead><tr><th></th><th><code>group by</code></th><th>função de janela</th></tr></thead>
+<tbody>
+<tr><td>Quantas linhas saem</td><td>uma por grupo</td><td>uma por linha de entrada</td></tr>
+<tr><td>As colunas originais</td><td>só as agrupadas</td><td>todas</td></tr>
+<tr><td>Como se escreve</td><td><code>sum(total) … group by cliente_id</code></td><td><code>sum(total) over (partition by cliente_id)</code></td></tr>
+<tr><td>Serve para</td><td>o resumo: “quanto cada cliente gastou”</td><td>o detalhe com contexto: “quanto este pedido representa do cliente”</td></tr>
+<tr><td>Com <code>where</code></td><td>filtra antes de agrupar</td><td>filtra antes da janela; para filtrar o resultado, só em volta</td></tr>
+<tr><td>Ordem das linhas</td><td>livre, sem garantia</td><td>livre, sem garantia — use <code>order by</code> no fim</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma consequência prática: quando o relatório precisa das duas coisas — o resumo e o detalhe —, você
+escreve as duas consultas, ou usa uma dentro da outra. O banco não tem como adivinhar que você queria 3
+linhas num lugar e 4 no outro. E há um caso em que as duas aparecem na <em>mesma</em> consulta: com
+<code>group by</code> no fim e uma janela em cima do resultado agrupado. Funciona porque a janela é
+calculada <em>depois</em> do agrupamento — é o que a seção 7 explica com o mapa da ordem de execução.</p>
+
+<pre class="term">loja=# select cliente_id, count(*) as pedidos, sum(total) as soma
+loja-#   from pedidos group by cliente_id order by cliente_id;
+ cliente_id | pedidos |  soma
+------------+---------+-------
+          1 |       2 | 36.90
+          2 |       1 | 37.00
+          3 |       1 |  9.90
+(3 rows)</pre>
+
+<p>Três linhas, porque são três clientes. Se a Ana quiser, na mesma tela, o nome do cliente e o total
+dele, o <code>group by</code> resolve com um <code>join</code>. Se ela quiser <em>cada pedido</em> com o
+total do cliente ao lado, é a janela. Repare que a soma do cliente 1 é <code>36.90</code> — a mesma que vai
+aparecer repetida nas duas linhas da Ana na próxima caixa.</p>
+
+<pre class="term">loja=# select id, cliente_id, total,
+loja-#        sum(total) over (partition by cliente_id) as soma
+loja-#   from pedidos order by cliente_id, id;
+ id | cliente_id | total | soma
+----+------------+-------+-------
+  1 |          1 | 24.90 | 36.90
+  2 |          1 | 12.00 | 36.90
+  3 |          2 | 37.00 | 37.00
+  4 |          3 |  9.90 |  9.90
+(4 rows)</pre>
+
+<p>As quatro linhas continuam lá — o que mudou foi a coluna nova, calculada dentro da janela. É essa
+diferença que separa a janela da agregação: o <code>group by</code> junta linhas, a janela acrescenta
+colunas.</p>
+
+<h2>5. Dividindo a janela: partition by</h2>
+
+<p>O <code>over ()</code> vazio abre a janela para o resultado inteiro. Para fazer a conta por cliente sem
+perder as linhas, entra o <code>partition by</code> dentro do <code>over</code>:
+<code>over (partition by cliente_id)</code>. A leitura é “reabra a janela a cada cliente”. O número de
+linhas do resultado não muda — quatro pedidos continuam quatro pedidos —, mas a soma de cada linha passa a
+ser a do seu grupo.</p>
+
+<p>Na caixa, a consulta da Ana está somando tudo para todo mundo. A missão é trocar a janela vazia por uma
+janela por cliente e ver os três totais aparecerem: <code>36.90</code> para a Ana,
+<code>37.00</code> para a Bia e <code>9.90</code> para o Caio.</p>
+
+<div class="trypg" data-goal="texto:36.90;;texto:37.00;;texto:9.90">
+  <p class="try-task">A soma está usando a janela inteira. Divida por cliente com
+  <code>partition by cliente_id</code> e confira os totais <code>36.90</code>, <code>37.00</code> e
+  <code>9.90</code>.</p>
+<pre class="sql">select cliente_id, id, total,
+       sum(total) over () as total_cliente
+  from pedidos
+ order by id;</pre>
+<pre class="out">
+cliente_id | id | total | total_cliente
+-----------+----+-------+--------------
+         1 |  1 | 24.90 |         83.80
+         1 |  2 | 12.00 |         83.80
+         2 |  3 | 37.00 |         83.80
+         3 |  4 |  9.90 |         83.80
+(4 rows)
+</pre>
+<pre class="solucao">select cliente_id, id, total,
+       sum(total) over (partition by cliente_id) as total_cliente
+  from pedidos
+ order by id;</pre>
+</div>
+
+<p>O resultado tem quatro linhas e três valores diferentes: a Ana aparece duas vezes com
+<code>36.90</code>, a Bia uma vez com <code>37.00</code> e o Caio com <code>9.90</code>. É a mesma conta do
+<code>group by</code> da seção 4, só que sem colapsar nada. Quem olha a tabela consegue, ao mesmo tempo,
+saber quanto custou cada pedido e quanto aquele cliente já gastou.</p>
+
+<p>O <code>partition by</code> aceita mais de uma coluna, como o <code>group by</code>:
+<code>over (partition by cliente_id, status)</code> reabre a janela para cada combinação de cliente e
+status. E aceita expressão, como <code>partition by date_trunc('month', feito_em)</code>, que é como se faz
+total por mês sem agrupar. A regra mental é a mesma: cada partição é uma lista separada, e a função
+recomeça do zero em cada uma.</p>
+
+<p>Uma diferença fina entre <code>partition by</code> e <code>order by</code> dentro do <code>over</code>:
+o primeiro não ordena nada. As linhas de uma partição chegam na ordem que o plano do banco entregou, e é
+por isso que <code>sum</code> com <code>partition by</code> e sem <code>order by</code> soma o grupo
+inteiro. Assim que você acrescenta o <code>order by</code>, a soma passa a ser acumulada — e isso é o
+assunto da aula de soma acumulada, mais adiante no bloco.</p>
+
+<h2>6. As três peças do over</h2>
+
+<p>Vale fixar o vocabulário, porque as próximas cinco aulas só mudam o que entra entre esses parênteses.
+Um <code>over</code> pode ter três partes, sempre nesta ordem: <code>partition by</code>,
+<code>order by</code> e a cláusula de frame (<code>rows between …</code> ou
+<code>range between …</code>). Nenhuma delas é obrigatória; o <code>over ()</code> sozinho é a janela
+inteira, sem divisão e sem ordem.</p>
+
+<p>Quando você escreve <code>over (partition by cliente_id)</code>, está dizendo: “separe em grupos por
+cliente; dentro de cada grupo, considere todas as linhas”. Quando escreve
+<code>over (order by feito_em)</code>, está dizendo: “não separe em grupos; ordene por data”. E quando
+escreve <code>over (partition by cliente_id order by feito_em)</code>, está dizendo as duas coisas: grupos
+por cliente e, dentro de cada grupo, a sequência das datas.</p>
+
+<p>A ordem das palavras não é livre, mas é a mesma em toda função de janela. Isso ajuda: aprender
+<code>row_number</code> é aprender onde fica o <code>order by</code>; aprender <code>lag</code> é aprender
+o que fazer quando a linha anterior não existe. O esqueleto <code>função() over (…)</code> não muda
+nunca.</p>
+
+<h2>7. Onde a janela não entra: no where</h2>
+
+<p>Agora o tropeço clássico. A Ana quer só os pedidos acima da média. Ela escreve o filtro com a média
+dentro dele — e leva um erro que parece injusto: <code>window functions are not allowed in WHERE</code>. O
+motivo é a ordem em que o banco executa as partes da consulta. O <code>where</code> roda antes de as
+janelas existirem; portanto, no momento do filtro, o valor da janela ainda não foi calculado.</p>
+
+<p>A ordem real é: <code>from</code> (juntar as tabelas), <code>where</code> (filtrar linhas),
+<code>group by</code> e <code>having</code> (resumir), <strong>janelas</strong>, <code>select</code>
+(escolher e apelidar colunas), <code>order by</code> (ordenar) e por fim <code>limit</code>. Ler essa lista
+em voz alta uma vez economiza uma tarde de tentativa e erro: cada etapa só enxerga o que as anteriores
+produziram. O <code>where</code> está duas etapas antes da janela; por isso não a vê.</p>
+
+<p>O contorno é embrulhar a consulta com janela numa subconsulta e filtrar <em>fora</em>, no
+<code>where</code> de fora — que roda depois. É o que a caixa pede: primeiro calcule a média com a janela,
+depois compare.</p>
+
+<div class="trypg" data-goal="texto:24.90;;texto:37.00;;texto:(2 rows)">
+  <p class="try-task">Filtre os pedidos acima da média sem usar janela no <code>where</code>: calcule a
+  média numa subconsulta e compare na consulta de fora. Têm de sobrar dois pedidos.</p>
+<pre class="sql">select id, total
+  from pedidos
+ where total &gt; avg(total) over ()
+ order by id;</pre>
+<pre class="out">
+ERROR:  window functions are not allowed in WHERE
+LINE 3:  where total &gt; avg(total) over ()
+                       ^
+</pre>
+<pre class="solucao">select id, total, round(media, 2) as media
+  from (select id, total, avg(total) over () as media
+          from pedidos) t
+ where total &gt; media
+ order by id;</pre>
+</div>
+
+<p>O erro da versão inicial é seco e aponta o lugar: <code>window functions are not allowed in WHERE</code>,
+com o caret embaixo do <code>over</code>. Não é limitação do PostgreSQL, é a ordem de execução que vale em
+qualquer banco sério. Depois do conserto, sobram os pedidos <code>24.90</code> e <code>37.00</code>, ambos
+acima da média <code>20.95</code>.</p>
+
+<p>O mesmo vale para <code>having</code> e para <code>group by</code>: janela ali também não entra. Se você
+quer filtrar pelo resultado de <code>row_number</code> — “só o primeiro de cada cliente” —, o caminho é o
+mesmo: calcula na subconsulta, filtra fora. Essa técnica é tão comum que tem nome próprio no bloco:
+deduplicar com janela, duas aulas depois desta.</p>
+
+<h2>8. Quando vale a pena (e quando não)</h2>
+
+<p>Função de janela não substitui <code>join</code> nem <code>group by</code>: ela resolve uma família
+específica de problemas, quase sempre a de “comparar cada linha com um conjunto do qual ela faz parte”.
+Se a pergunta é “quanto cada cliente gastou”, <code>group by</code> é mais simples e mais barato. Se é
+“quanto este pedido representa do cliente”, a janela é o caminho.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Perguntas que a janela responde bem</caption>
+<thead><tr><th>Pergunta da padaria</th><th>Janela</th></tr></thead>
+<tbody>
+<tr><td>Quanto cada pedido representa do faturamento?</td><td><code>100 * total / sum(total) over ()</code></td></tr>
+<tr><td>Qual é o total do cliente nesta mesma linha?</td><td><code>sum(total) over (partition by cliente_id)</code></td></tr>
+<tr><td>Quantos pedidos o relatório tem ao todo?</td><td><code>count(*) over ()</code></td></tr>
+<tr><td>Qual é a média para comparar com este pedido?</td><td><code>avg(total) over ()</code></td></tr>
+<tr><td>Qual foi o primeiro pedido de cada cliente?</td><td>aula de <code>row_number</code> e de <code>lag</code></td></tr>
+<tr><td>Qual é a soma acumulada do mês?</td><td>aula de soma acumulada</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas ressalvas de quem já se queimou. A primeira: janela custa. Ela obriga o banco a ordenar ou separar
+as linhas em partições, e isso aparece no <code>explain</code> como <em>WindowAgg</em>, muitas vezes em
+cima de um <em>Sort</em>. Em tabela de quatro linhas, irrelevante; em tabela de milhões, é a diferença
+entre um relatório de dois segundos e um de dois minutos. A segunda: janela não é grátis de ler. Uma
+consulta com três janelas diferentes é difícil de revisar; se o relatório precisa de quatro cálculos
+independentes, às vezes três consultas simples dizem mais do que uma gigante.</p>
+
+<p>E há o caso em que a janela é a única saída honesta: quando você precisa de duas “granularidades” na
+mesma linha. Participação, ranking, comparação com a linha anterior, acumulado — todas as quatro são
+perguntas que o <code>group by</code> não responde sozinho, porque ele perde a linha individual no
+caminho.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que veio com três linhas em vez de quatro</p>
+<p>A Ana pediu “os pedidos com o total do cliente” e recebeu uma tabela de três linhas. O colega tinha usado
+<code>group by cliente_id</code> — correto para “quanto cada cliente gastou”, errado para “cada pedido com
+o total do cliente”. O conserto foi trocar o <code>group by</code> por
+<code>sum(total) over (partition by cliente_id)</code> e apagar o <code>having</code> que sobrou. A lição:
+antes de escrever, decida quantas linhas a resposta tem.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A participação que somava 100% e não devia</p>
+<p>Num relatório de participação, a coluna de porcentagem fechava exatamente 100% em todos os filtros — o
+que parecia ótimo até alguém notar que o filtro de status estava sendo aplicado <em>depois</em> da janela.
+A participação era calculada sobre o total de todos os status e comparada com o subconjunto filtrado. O
+conserto foi filtrar dentro da subconsulta, para a janela enxergar só o que devia. Janela não respeita
+filtro que roda depois dela.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O total geral que virou total de nada</p>
+<p>Com a tabela vazia, <code>sum(total) over ()</code> devolve <code>NULL</code>, e não zero — porque somar
+nada é diferente de somar zero. O relatório mostrou uma célula em branco e o leitor achou que era erro. Se
+o número precisa aparecer, use <code>coalesce(sum(total) over (), 0)</code>. É o mesmo cuidado que a Ana já
+tem com <code>count</code> e com <code>avg</code> nas aulas de agregação.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que a cláusula <code>over ()</code> faz numa
+agregação?</p>
+<label><input type="radio" name="q1"> ordena o resultado pela primeira coluna</label>
+<label><input type="radio" name="q1"> transforma a agregação em janela: calcula para cada linha, sem
+reduzir o resultado</label>
+<label><input type="radio" name="q1"> junta as linhas em grupos, como o <code>group by</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Qual é a diferença entre <code>group by</code> e
+<code>over (partition by …)</code>?</p>
+<label><input type="radio" name="q2"> nenhuma: os dois devolvem o mesmo número de linhas</label>
+<label><input type="radio" name="q2"> o <code>group by</code> é mais moderno e substitui a janela</label>
+<label><input type="radio" name="q2"> o <code>group by</code> devolve uma linha por grupo; a janela devolve
+uma linha por linha, com o valor do grupo ao lado</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>where total &gt; avg(total) over ()</code>
+não funciona?</p>
+<label><input type="radio" name="q3"> porque o <code>where</code> roda antes das janelas: no momento do
+filtro, a média ainda não existe</label>
+<label><input type="radio" name="q3"> porque <code>avg</code> não aceita <code>over</code></label>
+<label><input type="radio" name="q3"> porque falta <code>partition by</code> dentro do
+<code>over</code></label>
+</div>
+
+<p>O exercício fecha com a conta que a Ana mais usa: a participação de cada pedido no faturamento. Ela quer
+a porcentagem com uma casa decimal, então o <code>round</code> precisa das duas coisas — a multiplicação
+por 100 e a janela com a soma.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a participação</p>
+<div class="ex-code">select id, total,
+       round(100 * total / sum(total) <input data-answer="over ()">, 1) as participacao
+  from pedidos
+ order by id;</div>
+<p class="ex-dica">Dica: sem a cláusula, o <code>sum</code> volta a ser agregação e a consulta quebra com o
+erro de <code>group by</code>. Os parênteses vazios querem dizer “a lista inteira”.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Função de janela é uma agregação que não junta linhas. A cláusula <code>over</code> declara o conjunto
+de linhas que a função enxerga, e o resultado mantém todas as linhas de entrada. Sem argumento,
+<code>over ()</code> abre a janela para o resultado inteiro; com <code>partition by</code>, reabre a conta a
+cada grupo; com <code>order by</code>, define a sequência que as funções de posição vão seguir.</p>
+
+<p>O <code>group by</code> continua sendo a ferramenta do resumo, e a janela é a ferramenta do detalhe com
+contexto: participação, total do grupo repetido na linha, comparação com a média. E a janela é calculada
+depois do <code>where</code> e do <code>group by</code>, mas antes do <code>order by</code> — por isso não
+entra no <code>where</code> e por isso se contorna com subconsulta. Na próxima aula a Ana usa a primeira
+função que só existe como janela: <code>row_number</code>, para numerar as linhas de um relatório.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

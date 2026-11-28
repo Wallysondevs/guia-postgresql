@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Percentis e moda | Guia PostgreSQL</title>
+<meta name="description" content="Percentis e moda no PostgreSQL: percentile_cont e percentile_disc, a mediana que a média esconde, mode() within group e o que fazer com o valor interpolado.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Percentis e moda</span></h1>
+<p class="intro">A Ana olha o relatório da padaria e vê que a média dos pedidos é 20,95. A mediana é 18,45.
+As duas descrevem “o pedido típico”, mas contam histórias diferentes — e a média muda de humor com um único
+pedido grande. É a Ana quem pergunta, na reunião de segunda: “se quase todo mundo gasta menos que a média, por
+que o relatório só mostra a média?”. Nesta aula entram as funções que respondem “qual é o valor do meio”, “qual é
+o valor que quase ninguém passa” e “qual é o valor mais comum”: <code>percentile_cont</code>,
+<code>percentile_disc</code> e <code>mode</code>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um percentil e por que ele precisa de <code>within group (order by …)</code>.</li>
+  <li>A diferença entre <code>percentile_cont</code> (interpola) e <code>percentile_disc</code> (escolhe um valor
+  que existe).</li>
+  <li>Como a mediana é calculada quando o número de linhas é par.</li>
+  <li>Como achar a moda com <code>mode() within group</code>.</li>
+  <li>Por que o percentil sai com tantas casas e como arredondar sem medo.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a média que esconde</h2>
+
+<p>A base da padaria tem quatro pedidos: 9,90, 12,00, 24,90 e 37,00. A média é 20,95. A mediana — o valor que
+divide a lista ao meio — é 18,45. A diferença parece pequena, mas o significado não: três dos quatro pedidos
+estão abaixo da média. Quem olha só a média pensa em um pedido “típico” de 21 reais; a realidade é uma maioria
+de pedidos menores e um pedido grande puxando o número para cima.</p>
+
+<p>Esse é o motivo de existir percentil. A média soma tudo e divide; um valor extremo entra na soma com o peso
+inteiro e desloca o resultado. A mediana só olha a posição: o valor do meio da lista ordenada. Um pedido de mil
+reais muda a média e não muda a mediana.</p>
+
+<p>A moda é a terceira pergunta: não “qual é o meio”, mas “qual é o valor mais repetido”. Num catálogo, serve
+para saber qual status predomina; numa pesquisa, qual resposta apareceu mais. As três funções moram na mesma
+família — as agregações ordenadas —, e todas usam a mesma sintaxe esquisita com <code>within group</code>.</p>
+
+<p>Vale um exemplo do mundo real: relatório de salários, de tempo de atendimento ou de ticket de loja raramente
+usa só a média, porque a média é sensível a extremos. Um único cliente corporativo muda o ticket médio do mês
+inteiro; a mediana não se mexe. É por isso que painel sério mostra as duas — e é por isso que estas três funções
+existem no PostgreSQL: sem elas, a mediana exigiria ordenar a tabela em uma subconsulta, contar as linhas e
+buscar a posição do meio no meio do <code>select</code>.</p>
+
+<h2>2. Percentil: ordenar e cortar</h2>
+
+<p>Percentil é uma posição numa lista ordenada. O percentil 50 — a mediana — é o valor que deixa metade das
+linhas abaixo dele. O percentil 90 é o valor que deixa 90% abaixo. O 25 e o 75 são os quartis, e juntos com a
+mediana desenham a caixa do “box plot” que aparece em todo relatório de distribuição.</p>
+
+<p>A conta parece simples: ordene, conte as linhas, ache a posição. O problema é que a posição raramente cai
+exatamente em cima de uma linha. Com quatro pedidos, o percentil 50 cai entre o segundo e o terceiro valores. Aí
+o banco tem duas escolhas — interpolar entre os dois ou pegar um deles —, e é por isso que existem duas
+funções.</p>
+
+<p>A sintaxe é a parte que assusta. Em vez de <code>percentile_cont(0.5, total)</code>, o PostgreSQL usa
+<code>percentile_cont(0.5) within group (order by total)</code>. A ordem faz parte da conta — percentil sem
+ordem não significa nada —, e o SQL resolveu isso com uma cláusula própria, a
+<code>within group</code>.</p>
+
+<p>Repare que a fração é <code>0.5</code>, não <code>50</code>: a função espera um número entre 0 e 1. Quem
+escreve <code>percentile_cont(50)</code> recebe um erro de valor fora da faixa, e quem escreve
+<code>percentile_cont(0.5)</code> acerta. É uma convenção da matemática, não do banco, e vale para todas as
+funções de percentil.</p>
+
+<p>Outra confusão comum é achar que <code>within group (order by …)</code> é o mesmo que o <code>order by</code>
+do fim da consulta. Não é: o <code>order by</code> final ordena as linhas do resultado; o
+<code>within group</code> diz à agregação em que ordem os valores entram na conta. Uma consulta pode ter os dois,
+com colunas diferentes, e isso é normal.</p>
+
+<h2>3. A mediana com <code>percentile_cont</code></h2>
+
+<p><code>percentile_cont</code> interpola: se a posição cai entre dois valores, ele calcula o ponto intermediário
+proporcional. É a mediana da estatística, aquela que aparece nos livros, e a que responde “o valor que divide a
+lista em duas metades iguais”.</p>
+
+<dl class="anatomy">
+<dt><code>percentile_cont(0.5)</code></dt>
+<dd>A fração pedida, entre 0 e 1. <code>0.5</code> é a mediana; <code>0.9</code> é o percentil 90;
+<code>0.25</code> e <code>0.75</code> são os quartis.</dd>
+<dt><code>within group (order by total)</code></dt>
+<dd>A coluna que define a ordem. Sem ela a função não sabe o que é “o meio”. É obrigatória e vem sempre
+depois do parênteses da função.</dd>
+<dt><code>percentile_disc(0.5)</code></dt>
+<dd>Mesma sintaxe, comportamento diferente: devolve um valor que existe na tabela, em vez de
+interpolar.</dd>
+<dt><code>mode() within group (order by status)</code></dt>
+<dd>A moda. Não recebe fração — não há “posição” aqui, e sim frequência. O parênteses fica vazio e a coluna
+vai na ordem.</dd>
+<dt>o tipo do resultado</dt>
+<dd><code>percentile_cont</code> devolve <code>double precision</code>; <code>percentile_disc</code> devolve o
+tipo da coluna. É a origem das casas decimais compridas.</dd>
+<dt><code>filter (where …)</code></dt>
+<dd>Funciona aqui também: dá para calcular o percentil de um recorte na mesma consulta, sem subconsulta.</dd>
+</dl>
+
+<div class="trypg" data-goal="texto:18.45">
+  <p class="try-task">A consulta traz só a média, 20,95, e o relatório precisa da mediana ao lado. Acrescente
+  <code>percentile_cont(0.5) within group (order by total)</code>.</p>
+<pre class="sql">select round(avg(total), 2) as media
+from pedidos;</pre>
+<pre class="out">
+media
+-----
+20.95
+(1 row)
+</pre>
+  <pre class="solucao">select round(avg(total), 2) as media,
+       percentile_cont(0.5)
+         within group (order by total)
+         as mediana
+from pedidos;</pre>
+</div>
+
+<p>A média sai 20,95 e a mediana 18,45. Com os quatro valores ordenados — 9,90, 12,00, 24,90 e 37,00 —, a
+mediana é a média aritmética dos dois do meio: (12,00 + 24,90) / 2 = 18,45. Quando o número de linhas é ímpar, a
+posição cai em cima de um valor e a mediana é ele mesmo, sem conta.</p>
+
+<p>Vale reparar que a média dos dois do meio é uma escolha. A outra seria pegar o menor dos dois (12,00) ou o
+maior (24,90). As duas aparecem em relatórios por aí, e é aí que entra a segunda função.</p>
+
+<h2>4. O valor que existe: <code>percentile_disc</code></h2>
+
+<p><code>percentile_disc</code> nunca inventa um valor: ele devolve o primeiro dado cuja posição acumulada
+alcança a fração pedida. Com os quatro pedidos, o percentil 50 discreto é 12,00 — o segundo valor —, e o
+percentil 90 é 37,00, o maior.</p>
+
+<div class="trypg" data-goal="texto:37.00">
+  <p class="try-task">O relatório quer o valor de pedido que quase ninguém passa, mas só aceita valor que exista
+  de verdade. Troque <code>percentile_cont</code> por <code>percentile_disc</code>.</p>
+<pre class="sql">select percentile_cont(0.9)
+         within group (order by total)
+         as p90
+from pedidos;</pre>
+<pre class="out">
+               p90
+------------------
+33.370000000000005
+(1 row)
+</pre>
+  <pre class="solucao">select percentile_disc(0.9)
+         within group (order by total)
+         as p90
+from pedidos;</pre>
+</div>
+
+<p>A versão contínua devolve <code>33.370000000000005</code> — um valor entre 24,90 e 37,00, calculado na
+proporção de 70% do caminho. A versão discreta devolve <code>37.00</code>, que é um pedido que existe na
+tabela.</p>
+
+<p>A escolha depende da pergunta. Para “qual é o valor que separa os 10% maiores”, o discreto é mais honesto:
+você quer apontar um pedido real. Para “qual é o corte teórico”, o contínuo é o certo — e é o que estatística
+chama de percentil. Em relatório de negócio, o discreto costuma ser mais fácil de explicar, porque o número
+aparece na lista.</p>
+
+<p>Há um caso em que os dois coincidem: quando a fração cai exatamente sobre uma linha. Com cinco pedidos, o
+percentil 50 cai na terceira linha, e as duas funções devolvem o mesmo número. A diferença aparece justamente
+quando a posição cai no meio de duas linhas — que, com número par de linhas, é sempre o caso da mediana.</p>
+
+<p>Outro detalhe do discreto: com valores repetidos, ele devolve o valor da linha alcançada, não uma média entre
+repetições. Numa coluna com muitos empates — status, categoria, nota de 1 a 5 —, o resultado é sempre um dos
+valores que existem, o que faz dele a escolha natural para relatório que precisa apontar uma linha.</p>
+
+<h2>5. Os dois lado a lado</h2>
+
+<p>No terminal, a diferença fica evidente — mesmo pedido, mesmas quatro linhas, respostas diferentes:</p>
+
+<pre class="term">loja=# select percentile_disc(0.5) within group (order by total) as mediana_disc,
+loja-#        percentile_cont(0.5) within group (order by total) as mediana_cont
+loja-# from pedidos;
+ mediana_disc | mediana_cont
+--------------+--------------
+        12.00 |        18.45
+(1 row)</pre>
+
+<p>O discreto devolve <code>12.00</code>, que é o valor da segunda linha ordenada; o contínuo devolve
+<code>18.45</code>, que é a média entre a segunda e a terceira. Nenhum dos dois está errado: eles respondem
+perguntas diferentes com o mesmo nome popular.</p>
+
+<p>Por isso, em relatório, vale escrever na legenda qual dos dois foi usado. “Mediana: 18,45” e “mediana: 12,00”
+na mesma reunião, para a mesma tabela, é o tipo de divergência que consome meia hora de discussão e nenhuma
+linha de código.</p>
+
+<h2>6. A moda: <code>mode() within group</code></h2>
+
+<p>A moda é o valor que mais aparece. No PostgreSQL, ela vem na mesma família das agregações ordenadas, mas com
+uma diferença de sintaxe que confunde: o parênteses fica vazio, e a coluna vai na cláusula
+<code>within group</code>. Quem tenta <code>mode(status)</code> leva um erro na cara.</p>
+
+<div class="trypg" data-goal="texto:entregue;;texto:(1 row)">
+  <p class="try-task">A consulta tenta usar <code>mode</code> como uma agregação comum e o banco recusa. Escreva
+  a forma certa, com <code>mode()</code> e <code>within group (order by status)</code>.</p>
+<pre class="sql">select mode(status) as status_comum
+from pedidos;</pre>
+<pre class="out">
+ERROR:  WITHIN GROUP is required for ordered-set aggregate mode
+LINE 1: select mode(status) as status_comum
+               ^
+</pre>
+  <pre class="solucao">select mode() within group
+         (order by status)
+         as status_comum,
+       count(*) as pedidos
+from pedidos;</pre>
+</div>
+
+<p>O resultado é <code>entregue</code>, com quatro pedidos na base: dois entregues, um pago e um aberto. A moda
+do status é o valor com mais ocorrências. Repare que a moda não é “o status mais importante” nem “o último
+status”: é puramente frequência.</p>
+
+<p>Um cuidado: quando dois valores empatam na maior frequência, o banco escolhe um deles e não avisa. Se a
+decisão depende do desempate, a moda não é a ferramenta — use um <code>group by</code> com
+<code>count(*)</code> e uma regra explícita de desempate, para o resultado ser previsível.</p>
+
+<p>A moda é útil em coluna de texto e de categoria, onde média e mediana não fazem sentido. “Qual é a forma de
+pagamento mais usada”, “qual é o bairro que mais pede”: perguntas de frequência, não de grandeza.</p>
+
+<h2>7. Percentil por grupo e as casas decimais</h2>
+
+<p>As duas funções combinam com <code>group by</code> como qualquer agregação: dá para calcular a mediana por
+categoria, por mês, por cliente. A forma é a mesma, e o resultado vem com uma linha por grupo.</p>
+
+<p>O que muda é a leitura: com poucas linhas por grupo, o percentil fica instável. Uma categoria com dois pedidos
+tem mediana igual à média dos dois — informação quase nula. Percentil é ferramenta de conjunto grande; com
+quatro linhas, ele descreve os quatro.</p>
+
+<p>E aí voltam as casas decimais. <code>percentile_cont</code> devolve <code>double precision</code>, que é
+ponto flutuante: o <code>33.370000000000005</code> não é bug, é a representação binária de 33,37. Para exibir,
+arredonde com um <code>cast</code> para <code>numeric</code>:
+<code>round(percentile_cont(0.9)::numeric, 2)</code>. Sem o cast, o <code>round</code> arredonda o
+<code>double</code> e o texto pode voltar a mostrar as casas compridas.</p>
+
+<p><code>percentile_disc</code> não tem esse problema: ele devolve o valor da coluna, com o tipo e as casas
+originais. É mais uma razão para preferi-lo quando o número vai direto para a tela.</p>
+
+<p>Sobre o custo, vale saber o que acontece por dentro: o banco ordena os valores antes de cortar. Numa tabela
+grande, isso é trabalho de verdade, e aparece no <code>explain</code> como um <code>Sort</code> antes do
+<code>Aggregate</code>. Calcular três percentis na mesma consulta não ordena três vezes — o banco aproveita a
+mesma ordenação —, então juntar mediana, quartis e p90 numa consulta só é mais barato do que três consultas
+separadas.</p>
+
+<p>E não espere que um índice resolva: o índice ajuda a <em>achar</em> linhas por uma condição, não a entregar a
+tabela inteira em ordem para uma agregação. Se o relatório de percentil virar gargalo, o caminho é reduzir o
+universo com <code>where</code> (o mês, a categoria) antes de calcular, não criar mais um índice.</p>
+
+<p>O <code>filter</code> da aula anterior combina com as agregações ordenadas, e a ordem das cláusulas é a que você
+já viu: primeiro <code>within group (order by …)</code>, depois <code>filter (where …)</code>. Numa consulta só dá
+para ter a mediana geral e a mediana dos entregues, lado a lado, sem subconsulta e sem repetir a tabela — o mesmo
+raciocínio de recorte que vale para <code>count</code> e <code>sum</code>.</p>
+
+<p>A moda também aceita <code>filter</code>, e isso é útil mais do que parece: “qual é o status mais comum entre os
+pedidos do mês” é uma pergunta de frequência com recorte, e sai numa linha. Só lembre que a moda é uma função de
+texto e categoria: aplicada a uma coluna de dinheiro, ela devolve o valor exato mais repetido, que quase sempre é
+uma coincidência e não um padrão.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O ticket médio que assustava a Ana</p>
+<p>O relatório mensal mostrava ticket médio de 20,95, e a Ana achava que a loja vendia bem. Quando o painel
+passou a mostrar a mediana ao lado, ela viu 18,45 e entendeu o que já sabia: a maioria dos pedidos era pequena, e
+um pedido grande puxava a média. A decisão seguinte — combos menores — veio dessa leitura, não da média.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O p90 que ninguém passava</p>
+<p>Um relatório de desempenho avisava quando o tempo de resposta passava do percentil 90. O número vinha de
+<code>percentile_cont</code>, e o time de plantão reclamava que “nenhuma requisição tinha aquele tempo”. Fazia
+sentido: o valor interpolado não existe nos dados. A troca para <code>percentile_disc</code> apontou um tempo
+real, e a investigação passou a olhar a requisição certa.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A moda que escolhia sozinha</p>
+<p>Uma pesquisa de satisfação tinha duas notas com a mesma frequência, e a moda mostrava sempre a mesma — porque
+o banco pegava a primeira que encontrava. O relatório mudava de resultado quando a ordem interna dos dados mudava,
+o que ninguém entendia. A correção foi trocar a moda por um <code>group by</code> com <code>count(*)</code> e
+mostrar as duas notas empatadas.</p>
+</div>
+
+<h2>9. As duas tabelas para consultar com pressa</h2>
+
+<p>A primeira resume as três funções; a segunda, os erros e as armadilhas que aparecem quando se usa
+<code>within group</code>.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três funções ordenadas do dia a dia</caption>
+<thead><tr><th>Função</th><th>Devolve</th><th>Use quando</th></tr></thead>
+<tbody>
+<tr><td><code>percentile_cont(0.5)</code></td><td>valor interpolado (<code>double</code>)</td><td>quer o corte estatístico, mesmo que não exista na tabela</td></tr>
+<tr><td><code>percentile_disc(0.5)</code></td><td>valor que existe na coluna</td><td>quer apontar uma linha real (um pedido, um tempo de resposta)</td></tr>
+<tr><td><code>mode()</code></td><td>valor mais frequente</td><td>coluna de texto ou categoria, pergunta de frequência</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros e armadilhas com percentis</caption>
+<thead><tr><th>Sintoma</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>function percentile_cont(numeric) does not exist</code></td><td>faltou a cláusula <code>within group</code></td><td><code>percentile_cont(0.5) within group (order by total)</code></td></tr>
+<tr><td><code>WITHIN GROUP is required for ordered-set aggregate mode</code></td><td><code>mode(coluna)</code> em vez de <code>mode()</code></td><td><code>mode() within group (order by coluna)</code></td></tr>
+<tr><td><code>33.370000000000005</code> na tela</td><td><code>double precision</code> do <code>percentile_cont</code></td><td><code>round(…::numeric, 2)</code></td></tr>
+<tr><td>mediana igual à média</td><td>grupo com uma ou duas linhas</td><td>percentil só faz sentido com conjunto maior</td></tr>
+<tr><td>medianas diferentes para a mesma tabela</td><td>uma consulta usou <code>cont</code>, outra <code>disc</code></td><td>escolher um e escrever na legenda</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. O erro que ensina a sintaxe</h2>
+
+<p>A mensagem do <code>mode</code> é curta, direta e uma das melhores do PostgreSQL: ela diz exatamente qual
+cláusula falta. Vale conhecê-la porque o mesmo erro aparece com <code>percentile_cont</code> — só que com outra
+mensagem.</p>
+
+<pre class="term">loja=# select mode(status) from pedidos;
+ERROR:  WITHIN GROUP is required for ordered-set aggregate mode
+LINE 1: select mode(status) from pedidos
+               ^</pre>
+
+<p>“WITHIN GROUP is required for ordered-set aggregate mode”: a função <code>mode</code> é uma agregação
+ordenada, e agregação ordenada exige a cláusula. O conserto é escrever <code>mode()</code> sem argumento e levar
+a coluna para <code>within group (order by status)</code>.</p>
+
+<p>Com <code>percentile_cont</code>, o erro é diferente: o banco procura uma função com aquele nome e aquela
+assinatura, não encontra e responde <code>function percentile_cont(numeric) does not exist</code>. É a mesma
+causa — falta do <code>within group</code> — com uma mensagem que fala de função em vez de cláusula. Nas duas,
+o caminho é o mesmo: a coluna que define a ordem não vai nos parênteses da função.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select percentile_cont(0.5)
+         <input data-answer="within"> group (order by total)
+         as mediana
+from pedidos;</div>
+<p class="ex-dica">Dica: é a palavra que abre a cláusula de ordenação das agregações ordenadas — a que vem logo
+depois do parênteses da função.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>percentile_cont</code> faz quando a posição cai
+entre duas linhas?</p>
+<label><input type="radio" name="q1"> devolve <code>NULL</code></label>
+<label><input type="radio" name="q1"> interpola um valor entre as duas</label>
+<label><input type="radio" name="q1"> escolhe a linha mais próxima</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que o resultado de <code>percentile_cont</code> traz
+tantas casas decimais?</p>
+<label><input type="radio" name="q2"> porque o PostgreSQL guarda dezesseis casas para tudo</label>
+<label><input type="radio" name="q2"> porque a tabela tem <code>numeric(10,2)</code></label>
+<label><input type="radio" name="q2"> porque o retorno é <code>double precision</code>, ponto flutuante</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual é a forma correta da moda?</p>
+<label><input type="radio" name="q3"> <code>mode() within group (order by status)</code></label>
+<label><input type="radio" name="q3"> <code>mode(status)</code></label>
+<label><input type="radio" name="q3"> <code>mode(distinct status)</code></label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>percentile_cont(f)</code> e <code>percentile_disc(f)</code> pedem a fração nos parênteses e a coluna em
+<code>within group (order by …)</code>. O contínuo interpola e devolve <code>double precision</code>; o discreto
+devolve um valor que existe na coluna, com o tipo original. A mediana é o percentil 0,5; os quartis são 0,25 e
+0,75.</p>
+
+<p><code>mode() within group (order by coluna)</code> devolve o valor mais frequente — útil em texto e categoria,
+onde média não faz sentido. Em caso de empate, o banco escolhe um e não avisa: se o desempate importa, use
+<code>group by</code> com <code>count(*)</code>.</p>
+
+<p>A média e a mediana contam histórias diferentes: 20,95 e 18,45 para os mesmos quatro pedidos. Mostre as duas,
+diga na legenda qual percentil foi usado e arredonde o <code>double</code> com <code>cast</code> para
+<code>numeric</code>. Na próxima aula começa o bloco de subconsultas, com a subconsulta escalar: um valor
+calculado dentro do <code>select</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

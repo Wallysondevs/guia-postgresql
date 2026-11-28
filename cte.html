@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CTE | Guia PostgreSQL</title>
+<meta name="description" content="CTE no PostgreSQL: with nome as (...), a consulta com nome, encadear etapas, usar a mesma conta duas vezes e quando vale materializar o resultado.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">CTE</span></h1>
+<p class="intro">A Ana já escreveu a mesma conta duas vezes na mesma consulta — o total por cliente, repetido no
+<code>select</code> e de novo dentro do <code>where</code> — e viveu o problema clássico: mudou a regra num
+lugar e esqueceu o outro. A <strong>CTE</strong> resolve isso dando um nome à conta. É a mesma ideia da tabela
+derivada da aula passada, com duas diferenças que mudam o dia a dia: o nome fica no começo do comando e pode ser
+usado quantas vezes você quiser.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A forma <code>with nome as (…)</code> e onde ela fica no comando.</li>
+  <li>Quebrar uma consulta comprida em etapas com nome.</li>
+  <li>Encadear uma CTE na outra e usar a mesma CTE duas vezes.</li>
+  <li>CTE, tabela derivada e view: quando cada uma é a escolha.</li>
+  <li>O que é materialização e o que muda com <code>as materialized</code>.</li>
+  <li>Por que a CTE some no fim do comando — e por que isso é bom.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a mesma conta, duas vezes</h2>
+
+<p>O relatório da Ana precisa mostrar o nome do cliente, o total que ele gastou e uma palavrinha dizendo se ele
+está acima ou abaixo da média dos clientes. São três coisas: uma tabela (<code>clientes</code>), uma conta
+(<code>sum(total)</code> agrupada) e uma comparação com a média dessa conta.</p>
+
+<p>Sem dar nome à conta, a saída é repetir o mesmo bloco de SQL em dois lugares. Isso funciona uma vez. Depois, a
+regra muda — “só os pedidos pagos”, “só do último mês” —, alguém altera o primeiro bloco e esquece o segundo, e
+o relatório passa a comparar coisas diferentes entre si. O erro é silencioso: os números aparecem, só não fazem
+sentido.</p>
+
+<p>A CTE (do inglês <em>common table expression</em>, expressão de tabela comum) resolve com uma ideia simples:
+você escreve a consulta uma vez, dá um nome a ela e usa esse nome como se fosse uma tabela. A diferença em
+relação à tabela derivada é o lugar: em vez de ficar dentro do <code>from</code>, ela fica no começo, antes do
+<code>select</code>, e vale para o comando inteiro.</p>
+
+<p>A analogia da padaria: a CTE é a folha de rascunho que a Ana prega no balcão antes de começar o atendimento.
+“Total por cliente” está ali, calculado uma vez. Durante o resto do dia, ela consulta a folha em vez de refazer a
+conta — e quando a regra muda, muda na folha, num lugar só.</p>
+
+<h2>2. A forma: <code>with</code> nome <code>as</code></h2>
+
+<p>Uma CTE começa com a palavra <code>with</code>, seguida do nome que você escolhe, da palavra <code>as</code>
+e da consulta entre parênteses. Depois vem o <code>select</code> normal, que pode usar esse nome como se fosse
+uma tabela:</p>
+
+<pre class="file" data-file="gasto.sql">with gasto as (
+  select cliente_id, sum(total) as total
+  from pedidos
+  group by cliente_id
+)
+select c.nome, g.total
+from clientes c
+join gasto g on g.cliente_id = c.id
+order by c.id;</pre>
+
+<p>Leia de cima para baixo: primeiro a conta, depois o uso. A CTE se chama <code>gasto</code> e devolve duas
+colunas; a consulta principal junta <code>clientes</code> com <code>gasto</code> pela chave e mostra o nome com o
+total. O resultado é o mesmo da tabela derivada da aula passada — mesma consulta, outra arrumação.</p>
+
+<dl class="anatomy">
+<dt><code>with</code></dt>
+<dd>A palavra que abre o comando e anuncia “vou dar nomes a consultas”. Vem antes do <code>select</code>, e só
+existe um por comando (as outras CTEs entram na mesma lista, separadas por vírgula).</dd>
+<dt>nome</dt>
+<dd>O nome da CTE, escolhido por você. Vale como tabela no resto do comando e desaparece no fim dele. Bom nome
+diz o conteúdo: <code>gasto</code>, <code>contagem</code>, <code>media</code>.</dd>
+<dt><code>as ( … )</code></dt>
+<dd>A consulta que define a CTE. Pode ter <code>join</code>, <code>where</code>, <code>group by</code> — tudo
+o que uma consulta normal tem.</dd>
+<dt>lista de colunas</dt>
+<dd>Opcional: <code>with gasto (cliente, total) as (…)</code> renomeia as colunas da CTE de uma vez, sem
+<code>as</code> em cada uma.</dd>
+<dt>vírgula</dt>
+<dd>O que separa uma CTE da seguinte. Esquecer a vírgula é o erro de sintaxe mais comum de quem está
+começando.</dd>
+<dt>escopo</dt>
+<dd>A CTE vale do <code>with</code> até o ponto e vírgula. Depois disso, o nome não existe mais — o banco não
+guarda a consulta em lugar nenhum.</dd>
+</dl>
+
+<p>O escopo é a parte que surpreende. Terminado o comando, a CTE não existe: não dá para consultá-la depois, não
+dá para outra pessoa usar, não fica salva no banco. Se você precisa de algo permanente, o nome disso é
+<strong>view</strong> — e é outro assunto. A CTE é descartável por desenho: nasce, serve e morre com o
+comando.</p>
+
+<div class="trypg" data-goal="texto:36.90;;texto:37.00">
+  <p class="try-task">A conta está escrita sem o <code>with</code> e o banco recusa. Conserte para que a CTE
+  <code>gasto</code> exista e a consulta devolva o total por cliente.</p>
+<pre class="sql">gasto as (
+  select cliente_id,
+         sum(total) as total
+  from pedidos
+  group by cliente_id
+)
+select c.nome, g.total
+from clientes c
+join gasto g
+  on g.cliente_id = c.id
+order by c.id;</pre>
+<pre class="out">
+ERROR:  syntax error at or near "gasto"
+LINE 1: gasto as (
+        ^
+</pre>
+  <pre class="solucao">with gasto as (
+  select cliente_id,
+         sum(total) as total
+  from pedidos
+  group by cliente_id
+)
+select c.nome, g.total
+from clientes c
+join gasto g
+  on g.cliente_id = c.id
+order by c.id;</pre>
+</div>
+
+<p>O erro <code>syntax error at or near "as"</code> é a assinatura do <code>with</code> esquecido: sem ele, o
+banco não tem como saber que <code>gasto</code> é o nome de uma consulta — e tenta ler a linha como se fosse o
+começo de um <code>select</code>. O caret aponta para o <code>as</code>, que é onde a frase deixou de fazer
+sentido.</p>
+
+<p>Repare na legibilidade. A mesma consulta escrita com tabela derivada tem parênteses dentro de parênteses e
+obriga o olho a entrar no meio do <code>from</code>. Com CTE, a leitura é linear: primeiro a conta, depois o uso.
+Em consulta de duas etapas a diferença é pequena; em consulta de cinco, é a diferença entre entender e
+desistir.</p>
+
+<h2>3. Encadear: uma CTE que usa a outra</h2>
+
+<p>CTEs podem ser encadeadas: a segunda usa a primeira como se fosse tabela. Isso permite montar a consulta em
+etapas nomeadas, cada uma com uma responsabilidade. É o jeito mais próximo de “pensar em passos” que o SQL
+oferece.</p>
+
+<div class="trypg" data-goal="texto:abaixo;;texto:acima">
+  <p class="try-task">A segunda CTE não está separada da primeira e o banco recusa. Coloque a vírgula que falta e
+  veja a classificação de cada cliente.</p>
+<pre class="sql">with gasto as (
+  select cliente_id,
+         sum(total) as total
+  from pedidos
+  group by cliente_id
+)
+media as (
+  select avg(total) as m from gasto
+)
+select c.nome,
+       case when g.total &gt; m.m
+            then 'acima' else 'abaixo'
+       end as posicao
+from clientes c
+join gasto g
+  on g.cliente_id = c.id
+cross join media m
+order by c.id;</pre>
+<pre class="out">
+ERROR:  syntax error at or near "media"
+LINE 7: media as (
+        ^
+</pre>
+  <pre class="solucao">with gasto as (
+  select cliente_id,
+         sum(total) as total
+  from pedidos
+  group by cliente_id
+),
+media as (
+  select avg(total) as m from gasto
+)
+select c.nome,
+       case when g.total &gt; m.m
+            then 'acima' else 'abaixo'
+       end as posicao
+from clientes c
+join gasto g
+  on g.cliente_id = c.id
+cross join media m
+order by c.id;</pre>
+</div>
+
+<p>O resultado tem três linhas: Ana e Bia acima da média, Caio abaixo. A média é 27,93 — a soma dos três totais
+(36,90 + 37,00 + 9,90 = 83,80) dividida por três. Repare que a CTE <code>media</code> lê a CTE
+<code>gasto</code>: é o encadeamento funcionando, e a ordem importa — a segunda só pode citar a primeira porque
+vem depois dela.</p>
+
+<p>O <code>cross join media m</code> merece uma explicação: a CTE <code>media</code> devolve uma linha só, e o
+<code>cross join</code> liga essa linha a todas as outras, sem condição. É o jeito de carregar um valor global
+para dentro de uma consulta linha a linha — o mesmo papel da subconsulta escalar, com a vantagem de o valor ser
+calculado uma vez e ficar legível no topo.</p>
+
+<p>Esse é o desenho que a Ana vai reutilizar: uma CTE para a conta, outra para a média, e o <code>select</code>
+final só junta as peças. Quando a regra mudar — por exemplo, “média só dos pedidos pagos” —, ela mexe na CTE
+<code>gasto</code> e as duas pontas acompanham.</p>
+
+<h2>4. Usar a mesma CTE duas vezes</h2>
+
+<p>Aqui está o ganho que justifica a CTE existir. Uma tabela derivada vive dentro de um <code>from</code>; para
+usar o mesmo resultado em dois lugares, seria preciso escrever a subconsulta duas vezes. A CTE tem nome no
+comando inteiro, então pode aparecer quantas vezes você quiser — inclusive com apelidos diferentes.</p>
+
+<pre class="file" data-file="comparacao.sql">with gasto as (
+  select cliente_id, sum(total) as total
+  from pedidos
+  group by cliente_id
+)
+select c.nome, g.total
+from clientes c
+join gasto g on g.cliente_id = c.id
+where g.total = (select max(total) from gasto)
+order by c.nome;</pre>
+
+<p>O <code>where</code> usa <code>gasto</code> outra vez, agora para pegar o maior total. A conta é escrita uma
+vez e lida duas — e não há risco de as duas versões divergirem. O resultado é Bia, com 37,00.</p>
+
+<div class="trypg" data-goal="texto:(1 row);;texto:Bia">
+  <p class="try-task">O filtro está com um número fixo e devolve duas linhas. Troque o número por uma
+  subconsulta na própria CTE <code>gasto</code>, para comparar com o maior total.</p>
+<pre class="sql">with gasto as (
+  select cliente_id,
+         sum(total) as total
+  from pedidos
+  group by cliente_id
+)
+select c.nome, g.total
+from clientes c
+join gasto g
+  on g.cliente_id = c.id
+where g.total &gt;= 30
+order by c.id;</pre>
+<pre class="out">
+nome | total
+-----+------
+Ana  | 36.90
+Bia  | 37.00
+(2 rows)
+</pre>
+  <pre class="solucao">with gasto as (
+  select cliente_id,
+         sum(total) as total
+  from pedidos
+  group by cliente_id
+)
+select c.nome, g.total
+from clientes c
+join gasto g
+  on g.cliente_id = c.id
+where g.total = (select max(total) from gasto)
+order by c.id;</pre>
+</div>
+
+<p>O painel mostra uma linha só, a da Bia. O <code>where</code> lê <code>gasto</code> outra vez, agora como
+subconsulta escalar, e a comparação passa a valer para qualquer que seja o maior total — sem número fixo
+envelhecendo no meio da consulta.</p>
+
+<p>Vale conhecer três detalhes que economizam depuração. Primeiro: a CTE pode ser referenciada dentro de uma
+subconsulta, como no exemplo acima. Segundo: o mesmo nome não pode ser usado duas vezes no mesmo
+<code>with</code> — isso dá erro. Terceiro: uma CTE posterior pode citar as anteriores, nunca as seguintes,
+porque a leitura é de cima para baixo.</p>
+
+<p>O que a CTE <em>não</em> faz é guardar o resultado entre comandos. Se você rodar a mesma consulta duas vezes,
+a conta é refeita duas vezes. Quem quer guardar resultado usa tabela temporária, view materializada ou uma tabela
+de verdade — e cada uma tem o seu custo.</p>
+
+<h2>5. CTE, derivada e view</h2>
+
+<p>As três formas guardam uma consulta com nome, e a diferença é onde esse nome vive e quanto tempo dura. A
+tabela abaixo é a comparação que resolve a dúvida na hora de escolher.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde guardar uma consulta</caption>
+<thead><tr><th>Forma</th><th>Onde vive</th><th>Dura</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td>tabela derivada</td><td>dentro de um <code>from</code></td><td>aquela consulta</td><td>uma conta que vira tabela para juntar ou filtrar</td></tr>
+<tr><td>CTE</td><td>no começo do comando</td><td>aquele comando</td><td>usar duas vezes, encadear etapas, dar nome à conta</td></tr>
+<tr><td>view</td><td>no banco, com nome</td><td>até alguém apagar</td><td>consulta reaproveitada por várias pessoas</td></tr>
+<tr><td>view materializada</td><td>no banco, com dados guardados</td><td>até ser atualizada</td><td>conta cara, lida muitas vezes</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A escolha começa pelo tempo de vida. Se a consulta é usada só ali, CTE ou derivada; se é usada por outras
+pessoas e outros comandos, view. Depois vem a legibilidade: se a conta aparece duas vezes, CTE; se é uma
+subconsulta curta dentro de um <code>from</code>, derivada resolve e não polui o topo.</p>
+
+<p>Há uma diferença de comportamento que vale saber: a view é uma consulta salva, e o banco a executa toda vez
+que alguém a consulta. A view materializada guarda o resultado em disco e precisa ser atualizada
+(<code>refresh materialized view</code>) — ótima para relatório pesado, ruim para dado que muda a cada
+minuto.</p>
+
+<h2>6. Materialização: o que o banco faz por baixo</h2>
+
+<p>Até a versão 11, o PostgreSQL calculava toda CTE uma vez e guardava o resultado — materializava, sempre. A
+partir da 12, ele passou a fazer o contrário: se a CTE é usada uma vez só e não tem nada que impeça, ele
+<em>desmonta</em> a CTE e junta as condições na consulta principal, como se você tivesse escrito tudo junto. Isso
+costuma ser mais rápido, porque permite usar índices e filtrar antes de agregar.</p>
+
+<p>O programador pode opinar. <code>with gasto as materialized (…)</code> força o cálculo e o armazenamento do
+resultado; <code>with gasto as not materialized (…)</code> força a desmontagem. Na dúvida, deixe o banco decidir
+e confira com <code>explain</code>: se a CTE foi materializada, aparece um nó separado com o nome dela; se foi
+desmontada, o plano mostra as tabelas originais juntas.</p>
+
+<p>Quando vale forçar a materialização? Quando a conta é cara e a CTE é usada várias vezes — aí calcular uma vez
+e reusar ganha. Quando vale forçar a desmontagem? Quando a CTE é uma etapa simples e o filtro de fora poderia
+reduzir drasticamente o trabalho — materializar cedo demais calcula coisa que seria descartada.</p>
+
+<p>Um exemplo de cada. A CTE <code>media</code>, que lê três linhas, não ganha nada em ser materializada. Já uma
+CTE que varre um milhão de pedidos e é citada três vezes na consulta principal provavelmente ganha. Sem
+<code>explain</code>, é chute; com ele, é decisão.</p>
+
+<pre class="term">loja=# with gasto (cliente, total) as (
+loja(#   select cliente_id, sum(total)
+loja(#   from pedidos group by cliente_id
+loja(# )
+loja-# select * from gasto order by cliente;
+ cliente | total
+---------+-------
+       1 | 36.90
+       2 | 37.00
+       3 |  9.90
+(3 rows)</pre>
+
+<p>E o nome vale só ali. Fora do comando, o banco não sabe do que você está falando:</p>
+
+<pre class="term">loja=# with gasto as (select 1 as x) select * from gasto;
+ x
+---
+ 1
+(1 row)
+
+loja=# select * from gasto;
+ERROR:  relation "gasto" does not exist
+LINE 1: select * from gasto;
+                         ^</pre>
+
+<p>Essa transcrição mostra a lista de colunas da CTE — <code>with gasto (cliente, total) as …</code> —, que
+renomeia as colunas de saída sem precisar de <code>as</code> em cada uma. É útil quando a CTE devolve expressão
+sem nome (<code>sum(total)</code>, por exemplo) e você quer que a coluna se chame <code>total</code> lá
+embaixo.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que comparava coisas diferentes</p>
+<p>O total por cliente aparecia duas vezes na consulta: uma no <code>select</code>, outra na subconsulta que
+calculava a média. Quando a regra passou a considerar só pedidos pagos, alguém alterou o primeiro bloco e
+esqueceu o segundo. O relatório continuou rodando, com metade dos clientes “acima da média” por engano. A
+reescrita com CTE eliminou a possibilidade: uma conta, um lugar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A vírgula que faltou</p>
+<p>Duas CTEs, uma embaixo da outra, e o banco reclamando de <code>syntax error at or near "media"</code>. A
+causa era a vírgula que separa as duas definições — um caractere, meia hora de procura. Hoje a Ana escreve a
+vírgula no fim da primeira linha antes de escrever a segunda CTE.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A CTE que não existia mais</p>
+<p>Depois de rodar a consulta, a Ana tentou <code>select * from gasto</code> e levou
+<code>relation "gasto" does not exist</code>. A CTE vale só dentro do comando. Para consultar depois, o caminho
+é criar uma view — ou repetir o <code>with</code> na consulta nova.</p>
+</div>
+
+<h2>8. As duas tabelas de referência</h2>
+
+<p>A primeira é a da sintaxe, com os pedaços na ordem em que aparecem. A segunda é a dos erros, com a mensagem e
+o conserto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>A forma da CTE, pedaço por pedaço</caption>
+<thead><tr><th>Pedaço</th><th>Exemplo</th><th>Observação</th></tr></thead>
+<tbody>
+<tr><td>abertura</td><td><code>with gasto as (</code></td><td>uma vez por comando</td></tr>
+<tr><td>definição</td><td><code>select cliente_id, sum(total) from pedidos group by 1</code></td><td>consulta completa</td></tr>
+<tr><td>fechamento</td><td><code>)</code></td><td>fecha a consulta da CTE</td></tr>
+<tr><td>mais CTEs</td><td><code>), media as ( … )</code></td><td>vírgula entre elas, sem <code>with</code> repetido</td></tr>
+<tr><td>uso</td><td><code>select … from gasto g</code></td><td>o nome vale como tabela</td></tr>
+<tr><td>fim</td><td><code>;</code></td><td>a CTE morre aqui</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros comuns com CTE</caption>
+<thead><tr><th>Mensagem</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>syntax error at or near "as"</code></td><td>faltou o <code>with</code> antes do nome</td><td>começar com <code>with</code></td></tr>
+<tr><td><code>syntax error at or near "media"</code></td><td>faltou a vírgula entre duas CTEs</td><td>vírgula no fim da primeira</td></tr>
+<tr><td><code>relation "gasto" does not exist</code></td><td>usar a CTE fora do comando que a definiu</td><td>repetir o <code>with</code> ou criar uma view</td></tr>
+<tr><td><code>column "total" does not exist</code></td><td>a CTE não devolveu essa coluna</td><td>conferir a lista de colunas da CTE</td></tr>
+<tr><td><code>WITH query "gasto" does not have a RETURNING clause</code></td><td>CTE com <code>insert</code>/<code>update</code> sem <code>returning</code></td><td>acrescentar <code>returning</code> se quiser ler o resultado</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A última linha é de um uso mais avançado — CTE que escreve dados e devolve o que escreveu. Fica para o nível
+de escrita; aqui o que importa é saber que existe, porque a mensagem aparece de vez em quando em código de
+outra pessoa.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer um relatório de categorias: quantos produtos cada uma tem e o preço médio. É uma conta só, com
+duas agregações — e cabe numa CTE com nome, para o <code>select</code> final ficar curto e legível.</p>
+
+<p>O raciocínio em etapas: a CTE <code>resumo</code> agrupa por categoria e calcula <code>count(*)</code> e
+<code>avg(preco)</code>; o <code>select</code> de fora só lê e ordena. Se amanhã a Ana quiser filtrar por
+quantidade mínima, o filtro entra no <code>select</code> de fora, sem tocar na conta.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code"><input data-answer="with"> resumo as (
+  select categoria,
+         count(*) as produtos,
+         round(avg(preco), 2) as media
+  from produtos
+  group by categoria
+)
+select categoria, produtos, media
+from resumo
+order by produtos desc;</div>
+<p class="ex-dica">Dica: é a palavra que abre o comando e anuncia que uma consulta vai ganhar nome.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>A CTE dá nome a uma consulta no começo do comando, com <code>with nome as ( … )</code>. O nome vale como
+tabela até o ponto e vírgula e depois desaparece — não fica no banco, não serve para outra sessão. Em troca, a
+consulta fica legível em etapas, e a mesma conta pode ser usada quantas vezes você quiser.</p>
+
+<p>Encadear é a parte prática: a segunda CTE lê a primeira, e a vírgula separa as definições. Usar duas vezes é
+o ganho real: uma conta, um lugar, sem risco de as versões divergirem. E o banco decide se materializa ou
+desmonta; <code>as materialized</code> e <code>as not materialized</code> existem para quando você quiser
+opinar.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Onde fica a CTE no comando?</p>
+<label><input type="radio" name="q1"> depois do <code>select</code>, antes do <code>from</code></label>
+<label><input type="radio" name="q1"> no começo, antes do <code>select</code>, com <code>with</code></label>
+<label><input type="radio" name="q1"> dentro do <code>from</code>, entre parênteses</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que acontece com o nome de uma CTE depois do ponto e
+vírgula?</p>
+<label><input type="radio" name="q2"> continua valendo na sessão</label>
+<label><input type="radio" name="q2"> vira uma view automaticamente</label>
+<label><input type="radio" name="q2"> deixa de existir: o escopo é o comando</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Duas CTEs no mesmo comando precisam de quê entre elas?</p>
+<label><input type="radio" name="q3"> uma vírgula</label>
+<label><input type="radio" name="q3"> outro <code>with</code></label>
+<label><input type="radio" name="q3"> um ponto e vírgula</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>with nome as (consulta)</code> dá nome a uma consulta no começo do comando. O nome vale como tabela até
+o fim do comando e desaparece depois: não é view, não fica no banco. Serve para deixar a consulta legível em
+etapas, para encadear contas (a segunda lê a primeira) e para usar a mesma conta duas vezes sem repetir
+código.</p>
+
+<p>As CTEs são separadas por vírgula, e a ordem importa: cada uma só enxerga as anteriores. A lista de colunas
+opcional (<code>with gasto (cliente, total) as …</code>) renomeia a saída de uma vez. E o escopo é o comando:
+fora dele, <code>relation "gasto" does not exist</code>.</p>
+
+<p>Por baixo, o PostgreSQL moderno desmonta a CTE quando ela é usada uma vez, e materializa quando vale a pena —
+com <code>as materialized</code> e <code>as not materialized</code> para opinar. A regra prática é: nomeie a
+conta, deixe o banco escolher e confira com <code>explain</code> quando a consulta começar a demorar. Na próxima
+aula, a CTE aprende a se chamar a si mesma: a CTE recursiva.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

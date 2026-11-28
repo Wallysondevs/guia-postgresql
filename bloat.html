@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloat | Guia PostgreSQL</title>
+<meta name="description" content="Bloat no PostgreSQL: por que update e delete deixam espaço morto, como medir o inchaço da tabela, quando reorganizar com VACUUM FULL e o custo de ignorar o problema.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Bloat</span></h1>
+<p class="intro">A tabela de histórico de preços da padaria começou com 72 kB e, três meses depois,
+ocupava 544 kB. Os dados cresceram pouco: o que cresceu foi o espaço morto. A Ana já sabe que
+<code>UPDATE</code> e <code>DELETE</code> não devolvem disco na hora; nesta aula ela aprende a
+<strong>medir</strong> esse inchaço — que os ingleses chamam de <em>bloat</em> —, a decidir quando vale
+reorganizar a tabela e a entender o que acontece com quem deixa o problema correr solto.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é bloat: espaço reservado que não guarda mais dado vivo.</li>
+  <li>Quais operações inflam uma tabela e por quê.</li>
+  <li>Como medir o tamanho do arquivo e o tamanho dos dados vivos.</li>
+  <li>Por que o <code>VACUUM</code> comum não encolhe o arquivo.</li>
+  <li>Quando reorganizar com <code>VACUUM FULL</code> e o que ele custa.</li>
+  <li>Como reconstruir uma tabela sem depender dele.</li>
+  <li>O preço de ignorar: leitura mais lenta, índice maior, backup maior.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a tabela que engordou sem crescer</h2>
+
+<p>Todo dia a Ana ajusta o preço de algum produto, e o sistema guarda uma linha de histórico para cada
+mudança. A tabela <code>historico_precos</code> nasceu pequena. Três meses depois, ela ocupa 544 kB e
+continua com o mesmo tanto de linhas. O disco da máquina não é problema — ainda —, mas a leitura ficou
+mais lenta e o backup cresceu. O banco está fazendo o que prometeu; o problema é que ninguém contou a
+ela o resto da história.</p>
+
+<p>A história é assim: o PostgreSQL nunca sobrescreve uma linha no lugar. Quando você faz
+<code>UPDATE</code>, ele grava uma versão nova em outro ponto do arquivo e marca a antiga como morta.
+Quando você faz <code>DELETE</code>, marca a linha como morta e segue em frente. Isso é o que permite
+que duas transações vejam o banco em momentos diferentes sem se atrapalhar — e é também o que produz
+espaço morto.</p>
+
+<p>Espaço morto, por si só, não é doença: é área de rascunho. O problema começa quando ele vira a
+maior parte do arquivo. Aí a tabela passa a ter páginas que o PostgreSQL precisa ler, pular e manter no
+cache para encontrar poucas linhas vivas. Esse inchaço tem nome: <em>bloat</em>.</p>
+
+<h2>2. O que é bloat, exatamente</h2>
+
+<p>O PostgreSQL guarda cada tabela em páginas de 8 KB. Uma página tem espaço para algumas linhas, e
+cada linha ocupa o espaço do seu conteúdo mais um cabeçalho. Quando uma linha é atualizada, a versão
+antiga continua na página até o <code>VACUUM</code> passar. Quando é apagada, o mesmo. O
+<code>VACUUM</code> marca esses espaços como disponíveis para reuso — mas a página continua alocada, e
+o arquivo continua do mesmo tamanho.</p>
+
+<p>Bloat é a diferença entre o que o arquivo ocupa e o que os dados vivos precisariam ocupar. Ele
+aparece de três formas, e as três contam. A primeira é a linha morta: versão antiga que ninguém mais
+vê. A segunda é o espaço livre dentro da página: a linha saiu, o buraco ficou, e uma linha nova pode ou
+não caber ali. A terceira é a página inteira vazia no meio do arquivo: ela não serve para nada, mas
+continua sendo lida.</p>
+
+<p>Índices também têm bloat. Cada entrada de índice aponta para uma versão de linha; quando a linha
+morre, a entrada do índice também fica para trás até o vacuum limpar. Um índice inchado ocupa disco,
+entra no backup e, pior, ocupa espaço no cache que faria falta para dados de verdade. Por isso uma
+tabela “pequena” pode ter um <code>pg_total_relation_size</code> muitas vezes maior que o
+<code>pg_relation_size</code> dela.</p>
+
+<dl class="anatomy">
+<dt>página</dt>
+<dd>A unidade de 8 KB em que o PostgreSQL guarda as linhas. O arquivo da tabela é uma sequência delas.</dd>
+<dt>tupla morta</dt>
+<dd>Versão antiga de uma linha, que ninguém mais enxerga mas ainda ocupa espaço na página.</dd>
+<dt>bloat</dt>
+<dd>Espaço alocado que não guarda dado vivo: linhas mortas, buracos dentro das páginas e páginas vazias.</dd>
+<dt>fillfactor</dt>
+<dd>O percentual da página que o PostgreSQL enche ao gravar. Deixar espaço livre ajuda o
+<code>UPDATE</code> a caber na mesma página.</dd>
+<dt>reorganizar</dt>
+<dd>Reescrever a tabela só com as linhas vivas, devolvendo o espaço ao sistema operacional.</dd>
+<dt>pgstattuple</dt>
+<dd>Extensão que mede o bloat por dentro, com precisão. Precisa ser instalada; sem ela, a medida é
+indireta.</dd>
+</dl>
+
+<h2>3. Como o bloat nasce</h2>
+
+<p>Nem toda operação engorda a tabela do mesmo jeito, e saber qual delas está acontecendo muda a
+decisão. Um <code>INSERT</code> que falha no meio de uma transação desfeita deixa linha morta. Um
+<code>UPDATE</code> que muda só uma coluna reescreve a linha inteira. Um <code>DELETE</code> de dez mil
+linhas deixa dez mil buracos. E um <code>UPDATE</code> que aumenta o tamanho do texto pode não caber na
+página original, forçando uma linha nova em outro lugar.</p>
+
+<p>Há um caso especialmente traiçoeiro: atualizar uma coluna que fica no fim da linha, como um campo de
+observação longo, para um valor muito maior. A linha nova não cabe onde a antiga estava, então ela vai
+para outra página — e a página antiga fica com um buraco que talvez nunca seja preenchido. Repetir isso
+todo dia em toda a tabela é a receita do inchaço acelerado.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que engorda uma tabela</caption>
+<thead><tr><th>Operação</th><th>O que deixa para trás</th><th>Quanto pesa</th></tr></thead>
+<tbody>
+<tr><td><code>update</code> de uma coluna</td><td>a versão antiga inteira</td><td>alto: cada linha gera uma cópia</td></tr>
+<tr><td><code>update</code> que aumenta muito o texto</td><td>a versão antiga e o buraco na página</td><td>alto, e o buraco pode nunca ser reusado</td></tr>
+<tr><td><code>delete</code> de muitas linhas</td><td>todas as versões apagadas</td><td>médio: o espaço é reusado por inserts futuros</td></tr>
+<tr><td><code>insert</code> desfeito por <code>rollback</code></td><td>as linhas que iam entrar</td><td>baixo, mas some só no vacuum</td></tr>
+<tr><td>índice em coluna muito atualizada</td><td>entradas apontando para versões mortas</td><td>médio: o índice pode crescer mais que a tabela</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que o <code>delete</code> é o caso menos grave quando a tabela continua recebendo inserções:
+o espaço liberado é reaproveitado pelas linhas novas, e o arquivo para de crescer. O caso que mais
+assusta é a tabela que só recebe <code>update</code> e nunca cresce em linhas — ela engorda para sempre,
+porque o espaço morto é reusado apenas se a linha nova couber ali e o vacuum tiver passado antes.</p>
+
+<h2>4. Medindo o tamanho do arquivo</h2>
+
+<p>A primeira medida é a mais fácil: quanto a tabela ocupa. O PostgreSQL tem funções para isso, e elas
+devolvem bytes — que a função <code>pg_size_pretty</code> transforma em algo legível. Vale conhecer as
+três, porque elas respondem perguntas diferentes: <code>pg_relation_size</code> é o arquivo da tabela,
+<code>pg_indexes_size</code> são os índices dela, e <code>pg_total_relation_size</code> é a soma dos
+dois mais o que estiver guardado à parte.</p>
+
+<pre class="term">select pg_size_pretty(pg_relation_size('produtos')) as tabela,
+       pg_size_pretty(pg_indexes_size('produtos')) as indices,
+       pg_size_pretty(pg_total_relation_size('produtos')) as total;
+tabela     | indices | total
+-----------+---------+------
+8192 bytes | 16 kB   | 32 kB
+(1 row)</pre>
+
+<p>Aqui a tabela tem 8 KB, os índices somam 16 kB e o total é 32 kB. Note que o total não é a soma
+exata: ele inclui também o TOAST, o espaço separado onde o PostgreSQL guarda textos muito grandes.
+Para acompanhar bloat, o par que interessa é <code>pg_relation_size</code> (o arquivo da tabela) e
+<code>pg_total_relation_size</code> (tudo o que ela puxa junto).</p>
+
+<div class="trypg" data-goal="texto:VACUUM;;valor:select (pg_relation_size('historico') &gt; 400000)::int=1">
+  <p class="try-task">Esta tabela de histórico perdeu metade das linhas e o arquivo continua com 472 kB.
+  Rode o vacuum comum e mostre o tamanho de novo: ele vai continuar grande.</p>
+<pre class="sql">
+create table historico (
+  id int, detalhe text
+);
+insert into historico
+select g, repeat('x', 200)
+from generate_series(1, 2000) g;
+delete from historico
+where id % 2 = 0;
+
+select pg_size_pretty(
+  pg_relation_size('historico')
+) as arquivo;
+</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2000
+DELETE 1000
+arquivo
+-------
+472 kB
+(1 row)
+</pre>
+<pre class="solucao">create table historico (id int, detalhe text);
+insert into historico select g, repeat('x', 200) from generate_series(1, 2000) g;
+delete from historico where id % 2 = 0;
+
+vacuum historico;
+
+select pg_size_pretty(pg_relation_size('historico')) as arquivo;</pre>
+</div>
+
+<p>A saída é a mesma antes e depois: <code>472 kB</code>. Não é bug e não é teimosia. O
+<code>VACUUM</code> fez o trabalho dele — as páginas agora estão marcadas como reutilizáveis —, mas o
+arquivo não encolhe. Quem encolhe é o <code>VACUUM FULL</code>, que reescreve a tabela, ou uma
+reconstrução manual, que a seção 6 mostra.</p>
+
+<p>Uma ressalva que vale para produção: o <code>VACUUM</code> comum pode devolver espaço ao sistema
+operacional num caso específico — quando páginas inteiras no <em>fim</em> do arquivo ficam vazias e ele
+as trunca. É uma exceção bem-vinda, não uma estratégia. Se o seu problema é “o arquivo não diminui”,
+contar com essa exceção é apostar contra a estatística.</p>
+
+<h2>5. O bloat que o update cria</h2>
+
+<p>O caso mais comum na padaria não é o <code>DELETE</code>: é o <code>UPDATE</code>. A tabela
+<code>precos</code> começa com duas mil linhas de texto curto e ocupa 72 kB. Um dia o sistema passa a
+gravar uma observação de duzentos caracteres em cada linha, e todas são atualizadas. O arquivo salta
+para 544 kB — sete vezes maior — sem nenhuma linha nova.</p>
+
+<pre class="term">loja=# select pg_size_pretty(pg_relation_size('precos')) as arquivo;
+ arquivo
+---------
+ 72 kB
+(1 row)
+
+loja=# update precos set observacao = repeat('x', 200);
+UPDATE 2000
+loja=# select pg_size_pretty(pg_relation_size('precos')) as arquivo;
+ arquivo
+---------
+ 544 kB
+(1 row)
+
+loja=# vacuum precos;
+VACUUM
+loja=# select pg_size_pretty(pg_relation_size('precos')) as arquivo;
+ arquivo
+---------
+ 544 kB
+(1 row)</pre>
+
+<p>Aí vem a parte que confunde: rodar <code>VACUUM</code> não devolve os 544 kB. O vacuum libera as
+páginas antigas para reuso, e o arquivo continua do mesmo tamanho até que novas linhas ocupem aquele
+espaço. Se a tabela não cresce em linhas, o espaço fica lá, parado, esperando. Para devolver de verdade,
+é preciso reescrever — e reescrever tem preço.</p>
+
+<div class="trypg" data-goal="valor:select (pg_relation_size('precos') &lt; 500000)::int=1;;texto:VACUUM">
+  <p class="try-task">A tabela de preços engordou de 72 kB para 544 kB depois de um update em todas as
+  linhas. Reorganize o arquivo e confira que ele ficou menor.</p>
+<pre class="sql">
+create table precos (
+  id int, observacao text
+);
+insert into precos
+select g, 'ok'
+from generate_series(1, 2000) g;
+update precos
+set observacao = repeat('x', 200);
+
+select pg_size_pretty(
+  pg_relation_size('precos')
+) as arquivo;
+</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2000
+UPDATE 2000
+arquivo
+-------
+544 kB
+(1 row)
+</pre>
+<pre class="solucao">create table precos (id int, observacao text);
+insert into precos select g, 'ok' from generate_series(1, 2000) g;
+update precos set observacao = repeat('x', 200);
+
+vacuum full precos;
+
+select pg_size_pretty(pg_relation_size('precos')) as arquivo;</pre>
+</div>
+
+<p>O <code>VACUUM FULL</code> reescreve a tabela num arquivo novo, copiando só as linhas vivas, e troca
+um pelo outro no fim. O resultado é <code>472 kB</code> — o tamanho que a tabela deveria ter. Repare que
+o número não é 72 kB: as linhas realmente cresceram, porque cada uma agora carrega duzentos caracteres.
+O que o comando fez foi eliminar o excesso, não encolher os dados.</p>
+
+<p>Esse é o raciocínio que separa “tabela grande” de “tabela inchada”. Grande é quando há muitos dados;
+inchada é quando há muito arquivo para pouco dado. A comparação entre o tamanho do arquivo e o tamanho
+dos dados vivos é a medida que importa — e é o que a seção 6 ensina a fazer sem precisar de extensão
+nenhuma.</p>
+
+<h2>6. Medindo o bloat sem extensão</h2>
+
+<p>O jeito preciso de medir é a extensão <code>pgstattuple</code>, que percorre a tabela e devolve
+quantas páginas estão livres, quantas linhas estão mortas e qual é a porcentagem de espaço
+desperdiçado. Ela não vem instalada por padrão e não está disponível no motor deste guia; num servidor
+de verdade, o comando é <code>create extension pgstattuple;</code> e depois
+<code>select * from pgstattuple('produtos');</code>.</p>
+
+<p>Sem ela, a medida é indireta e surpreendentemente útil: compare o tamanho do arquivo com o tamanho de
+uma cópia limpa dos mesmos dados. A cópia nasce compacta, porque o <code>create table as select</code>
+grava as linhas em páginas novas, sem herdar buraco nenhum. A razão entre os dois números é o bloat, em
+ordem de grandeza.</p>
+
+<div class="trypg" data-goal="existe:tabela:precos;;valor:select (pg_relation_size('precos') &lt; 540000)::int=1">
+  <p class="try-task">A tabela <code>precos</code> está inchada. Reconstrua-a sem usar
+  <code>vacuum full</code>: crie uma tabela nova a partir dos dados vivos, apague a antiga e renomeie a
+  nova para ocupar o lugar dela.</p>
+<pre class="sql">
+create table precos (
+  id int, observacao text
+);
+insert into precos
+select g, 'ok'
+from generate_series(1, 2000) g;
+update precos
+set observacao = repeat('x', 200);
+
+select pg_size_pretty(
+  pg_relation_size('precos')
+) as antes;
+</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2000
+UPDATE 2000
+antes
+------
+544 kB
+(1 row)
+</pre>
+<pre class="solucao">create table precos (id int, observacao text);
+insert into precos select g, 'ok' from generate_series(1, 2000) g;
+update precos set observacao = repeat('x', 200);
+
+create table precos_novo as select * from precos;
+drop table precos;
+alter table precos_novo rename to precos;
+
+select pg_size_pretty(pg_relation_size('precos')) as depois;</pre>
+</div>
+
+<p>A cópia termina em 512 kB, contra os 544 kB do original. Não é o mesmo número do
+<code>VACUUM FULL</code> — 472 kB —, porque as páginas novas são preenchidas de um jeito ligeiramente
+diferente; o que importa é que o excesso sumiu. A reconstrução faz o mesmo que o
+<code>VACUUM FULL</code>, com duas diferenças que importam. A
+primeira é que ela não copia índices, constraints, valores padrão nem permissões: tudo isso precisa ser
+recriado à mão, e esquecer é a origem de tabela sem chave primária em produção. A segunda é que ela não
+é atômica entre os passos — entre o <code>drop</code> e o <code>rename</code>, a tabela simplesmente não
+existe para quem tentar ler.</p>
+
+<p>Por isso, em servidor de verdade, quem faz esse trabalho é o <code>pg_repack</code>: ele copia a
+tabela, sincroniza as mudanças que acontecem no meio e troca tudo com um bloqueio de segundos, sem
+perder índices nem constraints. É a ferramenta certa para tabela grande em produção; a reconstrução
+manual fica para tabela pequena e janela tranquila.</p>
+
+<h2>7. O custo de ignorar</h2>
+
+<p>O bloat cobra em quatro moedas. A primeira é a leitura: cada consulta que varre a tabela percorre
+todas as páginas, inclusive as vazias. Numa tabela com metade do arquivo morto, é como procurar um
+documento em um arquivo com metade das gavetas vazias — você abre todas. A segunda é o cache: o
+PostgreSQL guarda páginas na memória, e página morta ocupa espaço que faria falta para página viva.</p>
+
+<p>A terceira é o índice: índice inchado é lido inteiro nas buscas por faixa e ocupa mais espaço no
+disco. A quarta é o backup: um banco com 40% de espaço morto gera um dump 40% maior, demora mais para
+restaurar e ocupa mais fita, nuvem ou o que for que você use para guardar cópia. Nenhuma dessas dores
+aparece num gráfico de “consultas por segundo”; todas aparecem no dia em que o disco enche.</p>
+
+<p>Há um custo ainda menos visível: o vacuum fica mais caro. Quanto mais páginas mortas, mais tempo o
+processo automático leva para percorrer a tabela, e mais ele se atrasa — o que alimenta o próprio
+problema. É um ciclo, e a saída é sempre a mesma: medir, decidir, reorganizar com critério e manter o
+vacuum em dia.</p>
+
+<h2>8. Como evitar que o bloat cresça</h2>
+
+<p>A primeira defesa é o <code>fillfactor</code>. Por padrão, o PostgreSQL enche cada página até o
+limite antes de abrir outra. Se você sabe que as linhas daquela tabela são atualizadas com frequência,
+pode mandar deixar 10% ou 20% de folga: <code>alter table produtos set (fillfactor = 90);</code>. A
+atualização passa a caber na mesma página, e o arquivo para de crescer a cada mudança.</p>
+
+<p>A segunda é atualizar menos. Um <code>update</code> que muda uma coluna reescreve a linha inteira;
+atualizar em lote uma vez por hora gera muito menos lixo que atualizar a cada segundo. A terceira é não
+guardar histórico na mesma tabela do presente: uma tabela de histórico que só recebe
+<code>insert</code> não sofre bloat de update, e uma tabela de trabalho que só tem o estado atual sofre
+muito menos.</p>
+
+<p>A quarta é aceitar que alguma manutenção é necessária. O autovacuum cuida do reuso, mas não
+reorganiza arquivo. De tempos em tempos — uma vez por trimestre, ou quando a medida passar de um
+limite que você definiu — vale uma janela para <code>pg_repack</code> ou <code>VACUUM FULL</code> nas
+tabelas que mais incham. Sem essa rotina, o banco só acumula.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Quando vale reorganizar</caption>
+<thead><tr><th>Medida</th><th>O que significa</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td>arquivo até 1,2× a cópia limpa</td><td>saudável: o espaço livre é rascunho normal</td><td>acompanhar, nada a fazer</td></tr>
+<tr><td>arquivo entre 1,2× e 1,5×</td><td>começando a inchar</td><td>conferir vacuum em dia e avaliar <code>fillfactor</code></td></tr>
+<tr><td>arquivo acima de 1,5×</td><td>inchaço claro, com custo de leitura e backup</td><td>agendar janela de <code>pg_repack</code> ou <code>VACUUM FULL</code></td></tr>
+<tr><td>tabela só recebe <code>insert</code></td><td>cresce por dado novo, não por lixo</td><td>não é bloat: é crescimento; decidir retenção</td></tr>
+<tr><td>índice maior que a tabela</td><td>entradas apontando para versões mortas</td><td>reconstruir o índice com <code>reindex concurrently</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O disco encheu com a tabela do mesmo tamanho</p>
+<p>A tabela de pedidos tinha sempre as mesmas cinquenta mil linhas, mas o arquivo crescia um pouco por
+dia. O motivo: o status de cada pedido era atualizado várias vezes até a entrega, e cada atualização
+deixava a versão anterior no arquivo. O vacuum reciclava o espaço, mas o arquivo nunca voltava. A
+solução foi <code>fillfactor</code> mais uma reorganização trimestral.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A consulta que ficou lenta sem mudar</p>
+<p>A mesma consulta, com o mesmo plano, passou de 40 ms para 300 ms. O culpado era o bloat: o
+planejador estimava páginas com base no tamanho do arquivo, e metade delas não tinha dado vivo. Ele
+achava que ia ler muito mais do que precisava. Depois da reorganização, o tempo voltou. O plano era o
+mesmo; o arquivo é que estava mentindo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A reconstrução que perdeu a chave primária</p>
+<p>Para resolver o bloat sem janela, alguém fez <code>create table nova as select * from antiga</code>
+e trocou as tabelas. O banco ficou rápido e sem chave primária — porque o <code>create table as</code>
+copia dados, não constraints. O índice único que protegia o CPF do cliente desapareceu junto. A lição
+está na seção 6: reconstrução manual exige recriar tudo o que a tabela tinha.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. De onde vem o bloat de uma tabela?</p>
+<label><input type="radio" name="q1"> de linhas que nunca foram indexadas</label>
+<label><input type="radio" name="q1"> de consultas que rodam sem <code>where</code></label>
+<label><input type="radio" name="q1"> das versões antigas de linha e do espaço livre dentro das páginas</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. O que o <code>VACUUM</code> comum faz com o tamanho
+do arquivo?</p>
+<label><input type="radio" name="q2"> deixa do mesmo tamanho; ele libera espaço para reuso</label>
+<label><input type="radio" name="q2"> encolhe o arquivo até o tamanho dos dados vivos</label>
+<label><input type="radio" name="q2"> apaga o arquivo e recria no próximo insert</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Qual é o risco de reconstruir uma tabela com
+<code>create table as select</code>?</p>
+<label><input type="radio" name="q3"> o tamanho do arquivo aumenta</label>
+<label><input type="radio" name="q3"> índices, constraints e padrões não são copiados</label>
+<label><input type="radio" name="q3"> os dados são convertidos para texto</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a medida</p>
+<p>Para saber quanto a tabela <code>produtos</code> ocupa só de arquivo, sem contar os índices,
+complete o nome da função:</p>
+<div class="ex-code">select pg_size_pretty(<input data-answer="pg_relation_size|pg_relation_size('produtos')">('produtos'));</div>
+<p class="ex-dica">Dica: <code>pg_total_relation_size</code> soma índices e dados à parte;
+<code>pg_indexes_size</code> mostra só os índices. A que mede o arquivo da tabela é a menor das três.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Bloat é o espaço que o arquivo reserva e não guarda mais dado vivo: versões antigas de linha,
+buracos dentro das páginas e páginas inteiras vazias. Ele nasce do <code>UPDATE</code> e do
+<code>DELETE</code>, cresce calado e aparece no disco, no backup e na lentidão. O <code>VACUUM</code>
+comum recicla o espaço por dentro, mas não encolhe o arquivo; quem encolhe é o <code>VACUUM FULL</code>,
+o <code>pg_repack</code> ou uma reconstrução feita com cuidado.</p>
+
+<p>Medir é o primeiro passo e não exige extensão: compare o tamanho do arquivo com o de uma cópia limpa
+dos mesmos dados, ou acompanhe <code>pg_relation_size</code> e <code>pg_total_relation_size</code> ao
+longo do tempo. Com a medida na mão, a decisão deixa de ser palpite: tabela pequena aguenta
+reconstrução em janela; tabela grande pede ferramenta que não bloqueie. E a prevenção barata é
+<code>fillfactor</code>, atualização em lotes e vacuum em dia.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

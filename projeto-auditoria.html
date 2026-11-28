@@ -1,0 +1,725 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Auditoria | Guia PostgreSQL</title>
+<meta name="description" content="Projeto de auditoria na padaria: uma tabela de histórico, uma função de gatilho que registra quem mudou o quê e quando, e a consulta que responde a pergunta.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Auditoria</span></h1>
+<p class="intro">Numa terça-feira, o café coado amanheceu a três reais no sistema e a seis reais no
+balcão. Alguém tinha mexido no preço, e ninguém sabia quem, quando, nem qual era o valor antes. O banco
+guarda o presente: ele não tem memória do que mudou. Neste projeto a Ana constrói essa memória — uma
+tabela de histórico, uma função de gatilho que registra cada alteração e a consulta que responde “quem
+mudou o quê, quando e de quanto para quanto”.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um gatilho (<em>trigger</em>) e por que ele roda mesmo quando o programa esquece.</li>
+  <li>Como guardar o registro de antes e o de depois, com <code>to_jsonb</code>.</li>
+  <li>Como disparar só quando o campo que importa muda, com <code>update of</code> e <code>when</code>.</li>
+  <li>Como registrar também <code>insert</code> e <code>delete</code>, usando <code>tg_op</code>.</li>
+  <li>Quem é o “quem”: o papel <code>current_user</code> e os privilégios da aplicação.</li>
+  <li>A consulta que transforma histórico em resposta: o que mudou, quando e por quem.</li>
+  <li>Os erros que fazem o gatilho não disparar e o que cada um quer dizer.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>O resultado é uma auditoria de verdade, com três peças que trabalham juntas. A primeira é uma tabela
+<code>produtos_historico</code>, que guarda uma linha por alteração: qual produto, o registro de antes, o
+registro de depois, quem fez e quando. A segunda é uma função de gatilho, escrita em PL/pgSQL — a
+linguagem de programação que vem dentro do PostgreSQL —, que preenche essa tabela sozinha. A terceira é
+o gatilho propriamente dito, a regra que diz “depois de cada alteração em <code>produtos</code>, chame a
+função”.</p>
+
+<p>Com as três no lugar, a pergunta da terça-feira passa a ter resposta em uma consulta: quem mudou o
+preço do café, quando, de quanto para quanto. E a resposta não depende de o programa lembrar de gravar
+nada. O registro é feito pelo banco, no mesmo instante da alteração, dentro da mesma transação: se o
+<code>update</code> falhar, o histórico também não entra; se ele entrar, o histórico entra junto. Isso é
+o que separa auditoria de “boa intenção”.</p>
+
+<p>As três caixas seguem a ordem do trabalho: primeiro o gatilho simples, depois a precisão (registrar
+só o que importa), depois a cobertura completa (insert, update e delete). Cada uma começa com o banco da
+padaria recriado, por isso cada uma monta a sua própria tabela de histórico.</p>
+
+<h2>2. O problema da padaria</h2>
+
+<p>O banco da padaria tem quatro tabelas e nenhuma memória. Quando a Ana roda
+<code>update produtos set preco = 3.00 where id = 2</code>, a linha antiga simplesmente deixa de existir:
+o valor seis some, o três ocupa o lugar e o banco não guarda uma cópia do que havia antes. Se ninguém
+tirou um retrato antes, a informação está perdida.</p>
+
+<p>Existem três jeitos de resolver isso, e vale conhecer os três para escolher com consciência. O
+primeiro é a aplicação gravar na mão, antes e depois de cada alteração. Funciona até o dia em que alguém
+escreve um <code>update</code> direto no psql, ou um script de correção, ou uma migração — e aí o
+histórico tem um buraco. O segundo é o banco tirar fotos periódicas (backup, como no projeto anterior):
+recupera o estado de ontem, não as alterações de hoje. O terceiro é o gatilho: o próprio banco anota cada
+alteração, sem depender de quem está do outro lado.</p>
+
+<p>O preço dessa escolha é real e precisa ser dito. Gatilho é código que roda em toda alteração, e código
+com erro atrapalha a venda. Gatilho mal feito trava a linha por mais tempo, dispara em massa quando
+alguém roda um <code>update</code> sem <code>where</code> e enche o disco de histórico se ninguém
+combinar uma política de retenção. Por isso este projeto ensina três coisas juntas: registrar, registrar
+só o que interessa e saber consultar o que foi registrado.</p>
+
+<h2>3. Antes de começar: o que é um gatilho</h2>
+
+<p>Um gatilho é uma regra que o banco executa quando um evento acontece numa tabela. O evento pode ser
+<code>insert</code>, <code>update</code>, <code>delete</code> ou <code>truncate</code>. A regra aponta
+para uma função — a <em>função de gatilho</em> — que recebe dois registros especiais: <code>old</code>,
+com a linha como ela era antes, e <code>new</code>, com a linha como ela ficou depois. No
+<code>update</code>, os dois existem. No <code>insert</code>, só <code>new</code>. No
+<code>delete</code>, só <code>old</code>.</p>
+
+<p>A função devolve um registro e o momento em que ela roda importa. Um gatilho <code>before</code> roda
+antes da alteração ser gravada e pode mudar o <code>new</code> — é o lugar de validar e corrigir. Um
+gatilho <code>after</code> roda depois da gravação e não pode mudar nada; é o lugar de registrar, porque
+o dado já está consistente. Auditoria é sempre <code>after</code>. E o gatilho pode ser
+<code>for each row</code>, que roda uma vez por linha alterada, ou <code>for each statement</code>, que
+roda uma vez por comando. Auditoria de linha a linha é <code>for each row</code>: um
+<code>update</code> que mexe em dez linhas gera dez registros.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Momento</th><th>Quando roda</th><th>Pode mudar o dado?</th><th>Uso típico</th></tr>
+<tr><td><code>before</code></td><td>antes de gravar</td><td>sim, alterando <code>new</code></td><td>validar, normalizar, calcular campo</td></tr>
+<tr><td><code>after</code></td><td>depois de gravar</td><td>não</td><td>registrar histórico, avisar outro sistema</td></tr>
+<tr><td><code>for each row</code></td><td>uma vez por linha</td><td>—</td><td>auditoria linha a linha</td></tr>
+<tr><td><code>for each statement</code></td><td>uma vez por comando</td><td>—</td><td>contadores, estatística</td></tr>
+</table>
+</div>
+
+<p>Falta a peça do “quem”. O PostgreSQL sabe qual papel está executando o comando:
+<code>current_user</code> devolve o usuário efetivo da sessão. Num sistema bem montado, a aplicação
+conecta com um papel próprio — <code>padaria_app</code>, por exemplo — e é esse nome que aparece no
+histórico. No painel deste guia, tudo roda como <code>postgres</code>, então é isso que você vai ver; num
+servidor de verdade, o nome muda conforme quem está conectado. O mecanismo é o mesmo.</p>
+
+<h2>4. Passo 1 — a tabela de histórico e o gatilho</h2>
+
+<p>A tabela de histórico tem uma coluna para cada pergunta. <code>produto_id</code> diz de quem é a
+alteração; <code>antes</code> e <code>depois</code> guardam a linha inteira em <code>jsonb</code>, o que
+evita criar uma coluna nova cada vez que a tabela de produtos ganha um campo; <code>usuario</code> diz
+quem fez; <code>quando</code> diz a hora, com fuso, no instante da gravação.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from produtos_historico=1;;existe:funcao:auditar_produtos">
+  <p class="try-task">A tabela e a função estão prontas, mas ninguém as chamou: falta o gatilho. Crie-o
+  para rodar depois de cada alteração em <code>produtos</code> e prove que o histórico tem uma linha.</p>
+<pre class="sql">create table produtos_historico (
+  id bigserial primary key,
+  produto_id int not null,
+  antes jsonb not null,
+  depois jsonb not null,
+  usuario text not null,
+  quando timestamptz
+    not null default now()
+);
+
+create function
+  auditar_produtos()
+returns trigger
+language plpgsql
+as $$
+begin
+  insert into
+    produtos_historico
+    (produto_id, antes, depois,
+     usuario)
+  values (old.id,
+          to_jsonb(old),
+          to_jsonb(new),
+          current_user);
+  return new;
+end;
+$$;
+
+update produtos set preco = 1.20
+where id = 1;
+
+select count(*) as registros
+from produtos_historico;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+UPDATE 1
+registros
+---------
+        0
+(1 row)
+</pre>
+<pre class="solucao">create table produtos_historico (
+  id bigserial primary key,
+  produto_id int not null,
+  antes jsonb not null,
+  depois jsonb not null,
+  usuario text not null,
+  quando timestamptz
+    not null default now()
+);
+
+create function
+  auditar_produtos()
+returns trigger
+language plpgsql
+as $$
+begin
+  insert into
+    produtos_historico
+    (produto_id, antes, depois,
+     usuario)
+  values (old.id,
+          to_jsonb(old),
+          to_jsonb(new),
+          current_user);
+  return new;
+end;
+$$;
+
+create trigger produtos_auditoria
+after update on produtos
+for each row
+execute function
+  auditar_produtos();
+
+update produtos set preco = 1.20
+where id = 1;
+
+select count(*) as registros
+from produtos_historico;</pre>
+</div>
+
+<p>Antes de resolver, rode como está: a contagem dá zero. A função existe, o <code>update</code> roda, o
+preço muda — e nada é registrado, porque criar a função não cria o gatilho. É como instalar a campainha e
+esquecer de ligar o fio na porta.</p>
+
+<p>Depois de resolver, a contagem dá um. Repare no detalhe do retorno: a função termina com
+<code>return new</code>, mesmo sendo um gatilho <code>after</code>. Em <code>after</code>, o valor
+devolvido é ignorado, mas o PostgreSQL exige que a função devolva algo; devolver <code>new</code> é o
+hábito da comunidade. Se você esquecer o <code>return</code>, o <code>update</code> falha com
+<code>control reached end of trigger procedure without RETURN</code>.</p>
+
+<p>O <code>to_jsonb(old)</code> é o truque que faz a tabela de histórico durar anos. Em vez de uma coluna
+por campo — e uma migração a cada campo novo em <code>produtos</code> —, você guarda a linha inteira como
+JSON. Para ler um campo específico depois, <code>antes -&gt;&gt; 'preco'</code> devolve o texto do preço
+antigo. É o mesmo operador da aula de JSONB, agora a serviço da memória do banco.</p>
+
+<dl class="anatomy">
+<dt>gatilho (trigger)</dt>
+<dd>A regra que liga um evento da tabela a uma função. Sem ele, a função é só uma função.</dd>
+<dt>função de gatilho</dt>
+<dd>A função que recebe <code>old</code> e <code>new</code> e executa o trabalho. Declarada com
+<code>returns trigger</code>.</dd>
+<dt>old e new</dt>
+<dd>Os registros de antes e de depois. No <code>update</code> existem os dois; no <code>insert</code>, só
+<code>new</code>; no <code>delete</code>, só <code>old</code>.</dd>
+<dt>PL/pgSQL</dt>
+<dd>A linguagem procedural que vem dentro do PostgreSQL: variáveis, <code>if</code>, <code>begin</code> e
+<code>end</code>.</dd>
+<dt>histórico</dt>
+<dd>A tabela que guarda o passado. Cresce a cada alteração, então precisa de índice e de política de
+retenção.</dd>
+</dl>
+
+<h2>5. Passo 2 — disparar só quando importa</h2>
+
+<p>O gatilho da seção 4 tem um problema de volume: ele dispara em <em>qualquer</em> alteração de
+<code>produtos</code>, inclusive quando o estoque muda, quando o nome é corrigido e quando alguém grava o
+mesmo preço de novo. Cada disparo é uma linha no histórico. Depois de um mês, a tabela tem milhares de
+registros irrelevantes e a pergunta “quem mudou o preço?” vira uma agulha no palheiro.</p>
+
+<p>Duas cláusulas resolvem isso, e elas fazem coisas diferentes. <code>update of preco</code> diz que o
+gatilho só é chamado quando a coluna <code>preco</code> aparece no <code>set</code> do comando. E
+<code>when (old.preco is distinct from new.preco)</code> diz que ele só executa quando o valor
+efetivamente muda. As duas juntas cobrem os dois casos: o <code>update</code> que não mexe no preço e o
+<code>update</code> que mexe no preço deixando o mesmo valor.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from produtos_historico=1">
+  <p class="try-task">O gatilho está registrando até quando o estoque muda. Faça-o disparar só quando o
+  preço muda de verdade e confira que o histórico fica com uma linha só.</p>
+<pre class="sql">create table produtos_historico (
+  id bigserial primary key,
+  produto_id int not null,
+  antes jsonb not null,
+  depois jsonb not null,
+  usuario text not null,
+  quando timestamptz
+    not null default now()
+);
+
+create function
+  auditar_produtos()
+returns trigger
+language plpgsql
+as $$
+begin
+  insert into
+    produtos_historico
+    (produto_id, antes, depois,
+     usuario)
+  values (old.id,
+          to_jsonb(old),
+          to_jsonb(new),
+          current_user);
+  return new;
+end;
+$$;
+
+create trigger produtos_auditoria
+after update on produtos
+for each row
+execute function
+  auditar_produtos();
+
+update produtos set preco = 1.20
+where id = 1;
+update produtos set estoque = 190
+where id = 1;
+
+select count(*) as registros
+from produtos_historico;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+UPDATE 1
+UPDATE 1
+registros
+---------
+        2
+(1 row)
+</pre>
+<pre class="solucao">create table produtos_historico (
+  id bigserial primary key,
+  produto_id int not null,
+  antes jsonb not null,
+  depois jsonb not null,
+  usuario text not null,
+  quando timestamptz
+    not null default now()
+);
+
+create function
+  auditar_produtos()
+returns trigger
+language plpgsql
+as $$
+begin
+  insert into
+    produtos_historico
+    (produto_id, antes, depois,
+     usuario)
+  values (old.id,
+          to_jsonb(old),
+          to_jsonb(new),
+          current_user);
+  return new;
+end;
+$$;
+
+create trigger produtos_auditoria
+after update of preco on produtos
+for each row
+when (old.preco is distinct
+      from new.preco)
+execute function
+  auditar_produtos();
+
+update produtos set preco = 1.20
+where id = 1;
+update produtos set estoque = 190
+where id = 1;
+
+select count(*) as registros
+from produtos_historico;</pre>
+</div>
+
+<p>O resultado esperado é uma linha. Rode antes de resolver e você verá duas — a do preço e a do estoque.
+A segunda é ruído puro: ninguém vai querer saber quem mudou o estoque de 200 para 190 no meio de uma
+auditoria de preços. Se o estoque também for assunto de auditoria, ele merece o seu próprio gatilho e a
+sua própria pergunta, não uma linha genérica a cada alteração.</p>
+
+<p>Vale entender por que as duas cláusulas não são redundantes. <code>update of preco</code> olha o
+comando: se o <code>set</code> não cita <code>preco</code>, o gatilho nem é chamado. Já o
+<code>when</code> olha o valor: se o comando cita <code>preco</code> mas grava o mesmo número, o gatilho
+é chamado e a condição reprova. Sem o <code>when</code>, o histórico ganha uma linha dizendo “mudou de
+0,90 para 0,90”; sem o <code>update of</code>, o gatilho é chamado em toda alteração de linha e o
+<code>when</code> acaba sendo a única barreira — o que funciona, mas custa mais.</p>
+
+<h2>6. Passo 3 — cobrir insert, update e delete</h2>
+
+<p>Até aqui, o histórico só vê alterações. Se alguém apagar um produto ou inserir um novo com preço
+errado, o gatilho não toma conhecimento. A terceira etapa cobre as três operações com uma função só,
+usando <code>tg_op</code> — a variável que diz qual evento está acontecendo, com os valores
+<code>INSERT</code>, <code>UPDATE</code> ou <code>DELETE</code>.</p>
+
+<p>O cuidado está no <code>case</code>. Num gatilho de <code>delete</code>, o registro <code>new</code>
+não existe: ler <code>new.id</code> ali gera o erro <code>record "new" is not assigned yet</code>. Por
+isso cada acesso a <code>old</code> e <code>new</code> passa por um <code>case when tg_op = 'DELETE'</code>.
+O <code>case</code> só avalia o ramo escolhido, então o ramo perigoso nem é lido.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from produtos_historico where operacao = 'INSERT'=1;;valor:select count(*) from produtos_historico where operacao = 'DELETE'=1">
+  <p class="try-task">O gatilho só registra alterações. Faça-o cobrir também inserção e remoção, com
+  <code>tg_op</code>, e confira uma linha de cada operação no histórico.</p>
+<pre class="sql">create table produtos_historico (
+  id bigserial primary key,
+  operacao text not null,
+  produto_id int not null,
+  dados jsonb,
+  usuario text not null,
+  quando timestamptz
+    not null default now()
+);
+
+create function
+  auditar_produtos()
+returns trigger
+language plpgsql
+as $$
+declare
+  apagar boolean;
+begin
+  apagar := tg_op = 'DELETE';
+  insert into
+    produtos_historico
+    (operacao, produto_id,
+     dados, usuario)
+  values (tg_op,
+          case when apagar
+            then old.id
+            else new.id end,
+          to_jsonb(
+            case when apagar
+              then old
+              else new
+            end),
+          current_user);
+  if apagar then
+    return old;
+  end if;
+  return new;
+end;
+$$;
+
+create trigger produtos_auditoria
+after update on produtos
+for each row
+execute function
+  auditar_produtos();
+
+insert into produtos
+  (nome, categoria,
+   preco, estoque)
+values
+  ('Pão de queijo',
+   'padaria', 4.50, 30);
+
+update produtos set preco = 5.00
+where nome = 'Pão de queijo';
+
+delete from produtos
+where nome = 'Pão de queijo';
+
+select operacao, count(*)
+from produtos_historico
+group by operacao
+order by operacao;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+UPDATE 1
+DELETE 1
+operacao | count
+---------+------
+UPDATE   |     1
+(1 row)
+</pre>
+<pre class="solucao">create table produtos_historico (
+  id bigserial primary key,
+  operacao text not null,
+  produto_id int not null,
+  dados jsonb,
+  usuario text not null,
+  quando timestamptz
+    not null default now()
+);
+
+create function
+  auditar_produtos()
+returns trigger
+language plpgsql
+as $$
+declare
+  apagar boolean;
+begin
+  apagar := tg_op = 'DELETE';
+  insert into
+    produtos_historico
+    (operacao, produto_id,
+     dados, usuario)
+  values (tg_op,
+          case when apagar
+            then old.id
+            else new.id end,
+          to_jsonb(
+            case when apagar
+              then old
+              else new
+            end),
+          current_user);
+  if apagar then
+    return old;
+  end if;
+  return new;
+end;
+$$;
+
+create trigger produtos_auditoria
+after insert or update or delete
+on produtos
+for each row
+execute function
+  auditar_produtos();
+
+insert into produtos
+  (nome, categoria,
+   preco, estoque)
+values
+  ('Pão de queijo',
+   'padaria', 4.50, 30);
+
+update produtos set preco = 5.00
+where nome = 'Pão de queijo';
+
+delete from produtos
+where nome = 'Pão de queijo';
+
+select operacao, count(*)
+from produtos_historico
+group by operacao
+order by operacao;</pre>
+</div>
+
+<p>A saída tem três linhas: uma de <code>INSERT</code>, uma de <code>UPDATE</code> e uma de
+<code>DELETE</code>. Antes de resolver, só a de <code>UPDATE</code> aparece. Repare que o
+<code>delete</code> do produto não esbarra na chave estrangeira porque o pão de queijo foi criado dentro
+desta caixa e nenhum pedido aponta para ele; apagar um produto usado por um pedido falharia antes de o
+gatilho rodar, e isso é a chave estrangeira fazendo o trabalho dela.</p>
+
+<p>Também vale notar a ordem das linhas no histórico: <code>id</code> crescente acompanha a ordem dos
+acontecimentos. É por isso que <code>bigserial</code> é melhor que um número escolhido a dedo — o banco
+cuida do contador, e a sequência vira a linha do tempo.</p>
+
+<h2>7. Conferindo: a consulta que responde</h2>
+
+<p>Histórico sem consulta é arquivo morto. A pergunta da Ana tem quatro colunas: quem, quando, de quanto
+e para quanto. O SQL usa o que já está guardado, sem tocar na tabela de produtos:</p>
+
+<pre class="file" data-file="consulta.sql">select usuario,
+       antes -&gt;&gt; 'preco' as antes,
+       depois -&gt;&gt; 'preco' as depois,
+       quando
+from produtos_historico
+order by quando desc;</pre>
+
+<p>A transcrição abaixo é de um servidor real, com o banco da padaria e uma role de aplicação chamada
+<code>padaria_app</code>. No painel, o usuário seria <code>postgres</code>; o resto da saída é igual.</p>
+
+<pre class="term">loja=# select usuario,
+loja-#        antes ->> 'preco' as antes,
+loja-#        depois ->> 'preco' as depois
+loja-# from produtos_historico
+loja-# order by quando desc;
+ usuario     | antes | depois
+-------------+-------+--------
+ padaria_app | 0.90  | 1.20
+(1 row)</pre>
+
+<p>Essa tabela responde à pergunta original em uma linha. Para o caso do café, o <code>antes</code> seria
+seis e o <code>depois</code> três, com o nome de quem fez a alteração. E a consulta pode ficar mais
+afiada: filtrar por produto, por período, ou só as alterações em que o preço subiu. Como os valores estão
+em JSON, vale converter antes de comparar: <code>(depois -&gt;&gt; 'preco')::numeric</code> vira número e
+aceita <code>&gt;</code>, soma e média.</p>
+
+<pre class="term">loja=# create trigger produtos_auditoria
+loja-# after update of preco on produtos
+loja-# for each row
+loja-# execute function auditar_produtos();
+CREATE TRIGGER</pre>
+
+<p>A segunda transcrição mostra a resposta de verdade do psql ao criar o gatilho: <code>CREATE
+TRIGGER</code>. No painel desta página, todo <code>create</code> aparece como <code>CREATE TABLE</code>,
+porque o formatador do painel classifica pela primeira palavra do comando. É um rótulo do guia, não do
+PostgreSQL — e é bom saber para não achar que o seu gatilho não foi criado.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Coluna</th><th>Tipo</th><th>Por que existe</th></tr>
+<tr><td><code>id</code></td><td><code>bigserial</code></td><td>a ordem dos acontecimentos, sem empate</td></tr>
+<tr><td><code>operacao</code></td><td><code>text</code></td><td>diz se foi <code>INSERT</code>, <code>UPDATE</code> ou <code>DELETE</code></td></tr>
+<tr><td><code>produto_id</code></td><td><code>int</code></td><td>liga o histórico ao produto, mesmo depois de ele ser apagado</td></tr>
+<tr><td><code>dados</code></td><td><code>jsonb</code></td><td>a linha inteira, como era ou como ficou</td></tr>
+<tr><td><code>usuario</code></td><td><code>text</code></td><td>quem executou, segundo <code>current_user</code></td></tr>
+<tr><td><code>quando</code></td><td><code>timestamptz</code></td><td>o instante, com fuso, preenchido pelo banco</td></tr>
+</table>
+</div>
+
+<p>Uma decisão de projeto que vale discutir: por que não há chave estrangeira de
+<code>produto_id</code> para <code>produtos</code>? Porque o histórico precisa sobreviver ao produto. Se
+a chave estrangeira existisse com <code>on delete restrict</code>, apagar um produto viraria impossível;
+com <code>on delete cascade</code>, apagar o produto apagaria a prova. Histórico de auditoria não aponta
+com corrente para o que ele audita — ele guarda o identificador e segue contando a história.</p>
+
+<dl class="anatomy">
+<dt>antes e depois</dt>
+<dd>As duas fotos da linha, guardadas em <code>jsonb</code>. A diferença entre elas é a alteração.</dd>
+<dt>diferença (diff)</dt>
+<dd>A comparação entre as duas fotos. Extraia os campos com <code>-&gt;&gt;</code> e compare.</dd>
+<dt>retenção</dt>
+<dd>Por quanto tempo o histórico fica guardado. Sem política, a tabela cresce para sempre.</dd>
+<dt>índice</dt>
+<dd>O que faz a consulta por produto e período não varrer a tabela inteira. Um B-tree em
+<code>(produto_id, quando)</code> resolve.</dd>
+<dt>transação</dt>
+<dd>O histórico entra na mesma transação da alteração: ou os dois ficam, ou os dois somem.</dd>
+</dl>
+
+<h2>8. Quando não funciona</h2>
+
+<p>Os tropeços de auditoria são de três tipos: o gatilho não existe, o gatilho não é chamado, ou o
+gatilho é chamado e não consegue gravar. O primeiro é o mais fácil de diagnosticar, porque o erro é
+explícito na hora de criar:</p>
+
+<pre class="term">loja=# create trigger produtos_auditoria
+loja-# after update on produtos
+loja-# for each row
+loja-# execute function auditar_produtos();
+ERROR:  function auditar_produtos() does not exist</pre>
+
+<p>A mensagem diz o que faltou: a função precisa ser criada antes do gatilho, e o nome tem de ser
+idêntico — inclusive a caixa, se você escreveu entre aspas. O segundo tipo é o silencioso: o gatilho
+existe, mas não dispara. Quase sempre é o evento errado (<code>after insert</code> num
+<code>update</code>), a coluna errada no <code>update of</code>, ou uma condição no <code>when</code> que
+nunca é verdadeira.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Mensagem ou sintoma</th><th>Causa</th><th>O que fazer</th></tr>
+<tr><td><code>function x() does not exist</code></td><td>a função não foi criada, ou o nome difere</td><td>crie a função antes do gatilho, com o mesmo nome</td></tr>
+<tr><td><code>record "new" is not assigned yet</code></td><td>leu <code>new</code> num gatilho de <code>delete</code></td><td>use <code>case when tg_op = 'DELETE'</code></td></tr>
+<tr><td><code>control reached end of trigger procedure without RETURN</code></td><td>faltou o <code>return</code></td><td>devolva <code>new</code>, <code>old</code> ou <code>coalesce</code></td></tr>
+<tr><td>o histórico não cresce</td><td>o gatilho não cobre aquele evento</td><td>confira <code>insert or update or delete</code></td></tr>
+<tr><td><code>permission denied for table produtos_historico</code></td><td>a role da aplicação não pode gravar o histórico</td><td><code>grant insert</code> e <code>usage</code> na sequência</td></tr>
+</table>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O <code>update</code> sem <code>where</code> encheu o histórico</p>
+<p>Alguém rodou <code>update produtos set preco = 0.90</code> numa tabela de dez mil linhas. O gatilho
+<code>for each row</code> disparou dez mil vezes e o histórico ganhou dez mil registros de uma vez. Não é
+defeito: é o comportamento contratado. O conserto é operacional — revisar o comando antes de rodar,
+trabalhar com transação e <code>rollback</code> quando o número de linhas vier errado — e o histórico,
+nesse caso, é justamente o que permite desfazer a bagunça linha por linha.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O histórico registrava alteração que não mudou nada</p>
+<p>A Ana atualizou o preço do pão para 0,90 quando ele já era 0,90 e o histórico ganhou uma linha
+“mudou de 0,90 para 0,90”. O gatilho estava funcionando; o que faltava era a condição
+<code>when (old.preco is distinct from new.preco)</code>. Sem ela, todo <code>update</code> que cita a
+coluna vira registro, e o relatório de mudanças de preço fica cheio de ruído.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A aplicação não conseguia gravar o histórico</p>
+<p>Depois de criar a role <code>padaria_app</code> e dar <code>update</code> em <code>produtos</code>, a
+primeira alteração falhou com <code>permission denied for table produtos_historico</code>. O gatilho roda
+com os privilégios de quem executou o comando, não do dono da função. A solução foi dar
+<code>insert</code> na tabela de histórico e <code>usage</code> na sequência do <code>id</code> — ou,
+alternativa mais delicada, declarar a função com <code>security definer</code> para ela rodar como o
+dono, com o risco de virar um atalho de permissão.</p>
+</div>
+
+<h2>9. O que ficou de aprendizado</h2>
+
+<p>Auditoria com gatilho tem três virtudes que valem o preço. Ela é automática: não depende de o programa
+lembrar. Ela é atômica: histórico e alteração entram na mesma transação. E ela é honesta: registra o que
+aconteceu no banco, inclusive o que foi feito por fora da aplicação.</p>
+
+<p>Também tem três deveres. O primeiro é ser seletiva: disparar só quando o campo que importa muda, com
+<code>update of</code> e <code>when</code>. O segundo é ser consultável: índice em
+<code>(produto_id, quando)</code> e uma consulta pronta que responda à pergunta real. O terceiro é ter
+prazo: combinar por quanto tempo o histórico fica guardado e arquivar ou apagar o que passou desse
+prazo.</p>
+
+<p>Para treinar sozinho, três ideias. Acrescente uma coluna <code>ip</code> preenchida com
+<code>inet_client_addr()</code> e veja o que aparece quando você acessa por rede. Escreva um gatilho
+<code>before</code> que recusa preço negativo com <code>raise exception</code>, e compare com a
+constraint <code>check</code> que já existe. E faça uma consulta que devolva apenas as alterações em que
+o preço subiu mais de dez por cento — é o relatório que a Ana olharia toda segunda-feira.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o gatilho <code>after</code> faz?</p>
+<label><input type="radio" name="q1"> roda antes de gravar e pode mudar o registro</label>
+<label><input type="radio" name="q1"> roda depois de gravar e serve para registrar o que aconteceu</label>
+<label><input type="radio" name="q1"> roda só quando o comando é <code>insert</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Para que serve o <code>when (old.preco is distinct from
+new.preco)</code>?</p>
+<label><input type="radio" name="q2"> para comparar o preço com o estoque</label>
+<label><input type="radio" name="q2"> para escolher qual coluna o gatilho observa</label>
+<label><input type="radio" name="q2"> para só registrar quando o valor realmente muda</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que a tabela de histórico não tem chave estrangeira
+para <code>produtos</code>?</p>
+<label><input type="radio" name="q3"> para o histórico sobreviver ao produto apagado</label>
+<label><input type="radio" name="q3"> porque chave estrangeira não funciona com <code>jsonb</code></label>
+<label><input type="radio" name="q3"> porque a tabela de produtos não tem chave primária</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o gatilho</p>
+<p>O gatilho precisa rodar depois de cada alteração, linha por linha. Complete a cláusula que falta:</p>
+<div class="ex-code">create trigger produtos_auditoria
+after update on produtos
+<input data-answer="for each row"> execute function auditar_produtos();</div>
+<p class="ex-dica">Dica: são três palavras. Sem elas, o gatilho roda uma vez por comando e não vê
+<code>old</code> nem <code>new</code> de cada linha.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Auditoria no banco é uma tabela de histórico mais um gatilho que a preenche. A função recebe
+<code>old</code> e <code>new</code>, guarda as duas fotos em <code>jsonb</code> com
+<code>to_jsonb</code>, anota <code>current_user</code> e deixa o banco carimbar o <code>quando</code>. O
+gatilho é <code>after</code>, <code>for each row</code>, e cobre os eventos que importam — com
+<code>update of</code> e <code>when</code> para não registrar ruído.</p>
+
+<p>A consulta que responde extrai os campos com <code>-&gt;&gt;</code> e converte com
+<code>::numeric</code> quando precisa comparar. O histórico não aponta com chave estrangeira para a
+tabela auditada, justamente para sobreviver ao <code>delete</code>. E o gatilho roda com os privilégios
+de quem executa: a role da aplicação precisa de <code>insert</code> no histórico e <code>usage</code> na
+sequência, ou a alteração falha junto com o registro.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

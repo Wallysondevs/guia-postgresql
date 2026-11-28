@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ROLLUP e CUBE | Guia PostgreSQL</title>
+<meta name="description" content="ROLLUP e CUBE no PostgreSQL: subtotais por nível, a linha de total, GROUPING SETS, a função grouping() para nomear o subtotal e os cuidados com o NULL.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">ROLLUP e CUBE</span></h1>
+<p class="intro">Todo fim de mês a Ana monta o mesmo relatório: a receita por categoria, o subtotal de cada
+categoria e o total geral. Na aula de agrupar por vários, ela aprendeu a empilhar três consultas com
+<code>UNION ALL</code> para conseguir isso. Funciona, mas é trabalhoso e fácil de errar. O SQL tem um atalho:
+<code>ROLLUP</code>, <code>CUBE</code> e <code>GROUPING SETS</code> pedem ao banco os níveis de subtotal — e o
+banco devolve tudo numa consulta só.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que <code>rollup</code> acrescenta ao <code>group by</code> e por que aparece uma linha sem grupo.</li>
+  <li>A diferença entre <code>rollup</code>, <code>cube</code> e <code>grouping sets</code>.</li>
+  <li>Como dar nome ao subtotal com a função <code>grouping()</code> — e por que o <code>NULL</code> não
+  serve.</li>
+  <li>Ordenar o relatório para os subtotais caírem no lugar certo.</li>
+  <li>Quando o atalho custa caro e quando o <code>UNION ALL</code> ainda vale.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o relatório de três níveis</h2>
+
+<p>O pedido da Ana é simples de dizer e chato de escrever: “quero a receita de cada categoria, o subtotal de
+cada categoria e o total da loja”. O <code>GROUP BY</code> comum resolve um nível só. Cada linha do resultado é
+um grupo completo, e o total geral não é um grupo daquela lista — é outro recorte.</p>
+
+<p>Na aula de agrupar por vários, a solução foi empilhar consultas: uma com o par, uma com a categoria, uma sem
+agrupamento nenhum, todas com as mesmas colunas, unidas por <code>UNION ALL</code> e ordenadas por uma coluna
+numérica de nível. Funciona e vale saber fazer, porque mostra o que está acontecendo. Mas é o tipo de código que
+envelhece mal: mudar uma coluna significa mudar três consultas, e esquecer o <code>UNION ALL</code> em uma delas
+dá um erro de tipo que assusta.</p>
+
+<p>O atalho é dizer ao banco quais níveis você quer. <code>group by rollup (categoria)</code> significa “agrupe
+por categoria e, depois, some tudo”. <code>group by rollup (categoria, status)</code> significa “o par, depois só
+a categoria, depois tudo”. O banco monta as consultas e devolve uma tabela só.</p>
+
+<h2>2. O que o ROLLUP faz</h2>
+
+<p><code>ROLLUP</code> recebe uma lista de colunas, na ordem em que você escreve. Ele produz um grupo por
+prefixo da lista, do mais detalhado ao mais agregado, e termina com o total geral. A ordem importa: trocar as
+colunas muda os níveis que aparecem.</p>
+
+<dl class="anatomy">
+<dt><code>group by rollup (categoria)</code></dt>
+<dd>Dois níveis: um grupo por categoria e o total geral. Numa tabela de produtos, rende uma linha a mais do
+que o <code>group by</code> comum.</dd>
+<dt><code>group by rollup (categoria, status)</code></dt>
+<dd>Três níveis: o par (categoria, status), o subtotal de cada categoria e o total geral. O subtotal por
+status <em>não</em> aparece — para isso existe o <code>cube</code>.</dd>
+<dt><code>group by cube (categoria, status)</code></dt>
+<dd>Todas as combinações de presença e ausência das colunas: o par, cada coluna sozinha e o total. Com duas
+colunas são quatro níveis.</dd>
+<dt><code>group by grouping sets ((categoria), (status), ())</code></dt>
+<dd>Você escolhe os níveis um por um. O parênteses vazio, <code>()</code>, é o nível “sem coluna nenhuma”,
+ou seja, o total geral.</dd>
+<dt><code>grouping(coluna)</code></dt>
+<dd>Função que devolve <code>0</code> quando a coluna faz parte daquele grupo e <code>1</code> quando o
+<code>NULL</code> é de subtotal. É o que permite rotular a linha.</dd>
+<dt>a linha de total</dt>
+<dd>A linha mais agregada vem com <code>NULL</code> nas colunas que não se aplicam. O <code>NULL</code> não é
+um valor que estava na tabela: é a ausência do recorte.</dd>
+</dl>
+
+<p>Repare que o <code>rollup</code> não muda o que é uma agregação; ele só muda <em>quais grupos</em> são
+calculados. <code>sum</code>, <code>count</code> e <code>avg</code> continuam fazendo o mesmo trabalho. É por isso
+que a consulta fica curta: você descreve os níveis uma vez e o banco repete a agregação para cada um.</p>
+
+<p>No terminal, o <code>rollup</code> de duas colunas fica assim — dá para ver os três níveis convivendo na mesma
+saída, com as células vazias marcando o nível mais agregado:</p>
+
+<pre class="term">loja=# select pr.categoria, p.status, count(*) as itens
+loja-# from itens_pedido i
+loja-#   join produtos pr on pr.id = i.produto_id
+loja-#   join pedidos p on p.id = i.pedido_id
+loja-# group by rollup (pr.categoria, p.status)
+loja-# order by 1, 2;
+ categoria | status   | itens
+-----------+----------+------
+ bebidas   | aberto   |     1
+ bebidas   | entregue |     1
+ bebidas   | pago     |     1
+ bebidas   |          |     3
+ padaria   | entregue |     3
+ padaria   |          |     3
+           |          |     6
+(7 rows)</pre>
+
+<p>Leia de baixo para cima se quiser entender a hierarquia: a última linha é o total da loja (6 itens), as duas
+linhas com <code>status</code> vazio são os subtotais por categoria (3 itens cada) e as quatro primeiras são as
+combinações que existem nos dados. O <code>rollup</code> com duas colunas nunca produz o subtotal por
+<code>status</code> sozinho — só o par, o prefixo e o total.</p>
+
+<h2>3. A linha de total que aparece sozinha</h2>
+
+<p>A primeira surpresa é a linha extra. Sem <code>rollup</code>, agrupar por categoria devolve duas linhas na
+base da padaria: bebidas e padaria. Com <code>rollup</code>, aparece uma terceira linha, com a coluna
+<code>categoria</code> vazia e a soma de tudo.</p>
+
+<div class="trypg" data-goal="texto:96.30;;texto:(3 rows)">
+  <p class="try-task">A consulta soma a receita por categoria, mas o relatório precisa do total da loja. Peça
+  o nível extra ao banco com <code>rollup</code>.</p>
+<pre class="sql">select pr.categoria,
+       sum(i.quantidade *
+           i.preco_unitario) as receita
+from itens_pedido i
+  join produtos pr
+    on pr.id = i.produto_id
+group by pr.categoria
+order by pr.categoria;</pre>
+<pre class="out">
+categoria | receita
+----------+--------
+bebidas   |   31.80
+padaria   |   64.50
+(2 rows)
+</pre>
+  <pre class="solucao">select pr.categoria,
+       sum(i.quantidade *
+           i.preco_unitario) as receita
+from itens_pedido i
+  join produtos pr
+    on pr.id = i.produto_id
+group by rollup (pr.categoria)
+order by pr.categoria nulls last;</pre>
+</div>
+
+<p>O resultado tem três linhas: bebidas 31,80, padaria 64,50 e a linha sem categoria com 96,30. O
+<code>nulls last</code> no <code>order by</code> é o que empurra o total para o fim; sem ele, o PostgreSQL joga o
+<code>NULL</code> para o começo quando a ordem é crescente, e o relatório começa pelo total.</p>
+
+<p>Essa linha de total é o que a planilha faz com um clique e o SQL não fazia. E ela levanta uma dúvida legítima:
+e se existir uma categoria realmente vazia (<code>NULL</code>) na tabela? Aí a linha do subtotal e a linha do
+dado ficam iguais, e ninguém sabe qual é qual. A resposta é a função <code>grouping()</code>, do próximo
+trecho.</p>
+
+<h2>4. Dando nome ao subtotal</h2>
+
+<p>O <code>NULL</code> na coluna de agrupamento é feio no relatório e ambíguo. O jeito certo é trocar o rótulo
+por texto na hora de exibir, e para isso o banco oferece a função <code>grouping()</code>: ela devolve
+<code>1</code> quando aquela linha é um subtotal e <code>0</code> quando é um grupo de verdade.</p>
+
+<div class="trypg" data-goal="texto:total;;texto:(3 rows)">
+  <p class="try-task">A linha de total aparece com a categoria em branco. Dê nome a ela usando
+  <code>grouping()</code> e um <code>case</code>: quem é subtotal mostra a palavra <code>total</code>.</p>
+<pre class="sql">select pr.categoria,
+       sum(i.quantidade *
+           i.preco_unitario) as receita
+from itens_pedido i
+  join produtos pr
+    on pr.id = i.produto_id
+group by rollup (pr.categoria)
+order by pr.categoria nulls last;</pre>
+<pre class="out">
+categoria | receita
+----------+--------
+bebidas   |   31.80
+padaria   |   64.50
+          |   96.30
+(3 rows)
+</pre>
+  <pre class="solucao">select case
+         when grouping(pr.categoria) = 1
+         then 'total'
+         else pr.categoria
+       end as nivel,
+       sum(i.quantidade *
+           i.preco_unitario) as receita
+from itens_pedido i
+  join produtos pr
+    on pr.id = i.produto_id
+group by rollup (pr.categoria)
+order by grouping(pr.categoria),
+         pr.categoria;</pre>
+</div>
+
+<p>Agora a última linha diz <code>total</code>, e a leitura do relatório não deixa dúvida. Repare no
+<code>order by</code>: ele usa <code>grouping(pr.categoria)</code> como primeira chave, o que coloca os grupos de
+verdade (<code>0</code>) antes do subtotal (<code>1</code>), e depois ordena por categoria. Essa é a forma que
+funciona em qualquer caso — inclusive quando existem categorias nulas de verdade.</p>
+
+<p>O <code>case</code> também pode ir ao contrário, para marcar o nível de cada linha (“categoria” e “total”) em
+vez do nome. É o que o relatório costuma precisar quando tem mais de dois níveis: uma coluna
+<code>nivel</code> com <code>'par'</code>, <code>'categoria'</code> e <code>'total'</code>, exatamente como na
+montagem manual com <code>UNION ALL</code>.</p>
+
+<h2>5. CUBE: todas as combinações</h2>
+
+<p>O <code>rollup</code> segue a ordem da lista: agrupa pelo primeiro, depois pelo primeiro e segundo, e assim
+por diante. O <code>cube</code> não segue ordem nenhuma — ele produz todas as combinações possíveis de presença
+e ausência das colunas listadas. Com duas colunas, são quatro níveis: o par, a primeira sozinha, a segunda
+sozinha e o total.</p>
+
+<div class="trypg" data-goal="texto:(10 rows)">
+  <p class="try-task">O relatório já traz o par (categoria, status), o subtotal por categoria e o total geral,
+  mas falta o subtotal por status. Troque para <code>cube</code> e veja os dez grupos.</p>
+<pre class="sql">select pr.categoria, p.status,
+       count(*) as itens
+from itens_pedido i
+  join produtos pr
+    on pr.id = i.produto_id
+  join pedidos p
+    on p.id = i.pedido_id
+group by rollup (pr.categoria,
+                 p.status)
+order by 1, 2;</pre>
+<pre class="out">
+categoria | status   | itens
+----------+----------+------
+bebidas   | aberto   |     1
+bebidas   | entregue |     1
+bebidas   | pago     |     1
+bebidas   |          |     3
+padaria   | entregue |     3
+padaria   |          |     3
+          |          |     6
+(7 rows)
+</pre>
+  <pre class="solucao">select pr.categoria, p.status,
+       count(*) as itens
+from itens_pedido i
+  join produtos pr
+    on pr.id = i.produto_id
+  join pedidos p
+    on p.id = i.pedido_id
+group by cube (pr.categoria, p.status)
+order by 1, 2;</pre>
+</div>
+
+<p>A conta dos grupos: quatro combinações de categoria e status que existem nos dados, mais dois subtotais de
+categoria, mais três de status, mais o total geral — dez linhas. O <code>rollup</code> trazia sete: as mesmas
+quatro combinações, dois subtotais de categoria e o total, sem nenhum subtotal por status.</p>
+
+<p>É essa diferença que decide qual usar. Se o relatório é hierárquico (“categoria, depois tudo”), o
+<code>rollup</code> é o certo e produz menos linhas. Se o relatório é uma matriz, em que cada dimensão aparece
+sozinha em algum momento, o <code>cube</code> é o certo. Com três colunas, o <code>cube</code> já dá oito níveis,
+e a saída fica grande rápido.</p>
+
+<h2>6. GROUPING SETS: escolher os níveis na mão</h2>
+
+<p>Entre o <code>rollup</code> e o <code>cube</code> existe o controle total: <code>grouping sets</code> recebe
+a lista exata dos níveis que você quer. Se o relatório precisa do par, do subtotal por status e do total — e do
+subtotal por categoria <em>não</em> —, o <code>grouping sets</code> escreve exatamente isso.</p>
+
+<p>É a forma mais próxima da montagem com <code>UNION ALL</code>, e tem duas vantagens sobre ela: as colunas
+aparecem uma vez só, e o banco sabe que as consultas são irmãs, então pode reaproveitar o trabalho. O parênteses
+vazio <code>()</code> representa o nível sem coluna nenhuma, o total geral.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Quantos níveis cada forma pede</caption>
+<thead><tr><th>Escrita</th><th>Com uma coluna</th><th>Com duas colunas</th><th>Com três colunas</th></tr></thead>
+<tbody>
+<tr><td><code>rollup (a, b, c)</code></td><td>2 níveis</td><td>3 níveis</td><td>4 níveis</td></tr>
+<tr><td><code>cube (a, b, c)</code></td><td>2 níveis</td><td>4 níveis</td><td>8 níveis</td></tr>
+<tr><td><code>grouping sets (…)</code></td><td>quantos você listar</td><td>quantos você listar</td><td>até 8 níveis</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Com uma coluna, <code>rollup</code> e <code>cube</code> são idênticos — os dois níveis são o grupo e o total.
+A diferença aparece a partir da segunda coluna, e cresce rápido: é por isso que o <code>cube</code> com cinco
+colunas pede trinta e dois níveis, e quase nunca é o que o relatório precisa.</p>
+
+<p>Na prática, o <code>grouping sets</code> é o que se usa quando o relatório é uma lista fixa de blocos: “o
+detalhe por mês, o total por mês e o total do ano, nesta ordem”. Você escreve os três níveis na ordem em que
+quer ver e ordena por uma coluna de nível montada com <code>grouping()</code> — a mesma ideia da montagem manual
+com <code>UNION ALL</code>, sem repetir a consulta. Se um dia o relatório pedir um nível a mais, é uma linha a
+mais na lista; no <code>UNION ALL</code>, seria uma consulta inteira.</p>
+
+<h2>7. Cuidados que o relatório cobra</h2>
+
+<p>O primeiro cuidado é o <code>NULL</code> do subtotal. Ele não é um valor da tabela; é a marca de que a coluna
+não participa daquele grupo. Se você usar <code>coalesce(categoria, 'total')</code> para “resolver” isso, o
+relatório fica bonito e o dado fica escondido: uma categoria realmente nula também vira “total”. Use
+<code>grouping()</code> — para isso ele existe.</p>
+
+<p>O segundo é a ordenação. Os subtotais não têm posição natural: sem um <code>order by</code> que os trate, eles
+caem onde o banco quiser. A receita é ordenar primeiro por <code>grouping()</code> e depois pela coluna de
+verdade, como na caixa 2. Quem ordena só pela coluna vê o total no topo (ou no fim, se usar
+<code>nulls last</code>) e os níveis misturados.</p>
+
+<p>O terceiro é o custo. Cada nível é mais uma passagem pelos dados; um <code>cube</code> com quatro colunas
+calcula dezesseis grupos, e num relatório grande isso aparece. Quando a consulta demorar, comece reduzindo os
+níveis ao que o relatório usa, não ao que “parece completo”.</p>
+
+<p>O quarto cuidado é de leitura, não de banco: subtotal dentro da mesma tabela é fácil de conferir errado. Uma
+boa prática é deixar a coluna de nível explícita (<code>'par'</code>, <code>'categoria'</code>,
+<code>'total'</code>) e nunca somar as linhas de subtotal junto com as de detalhe — quem faz
+<code>sum</code> da coluna de receita na saída inteira conta cada valor duas ou três vezes. Se a planilha precisa
+do total, use a linha marcada como total, não a soma das linhas visíveis.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O fechamento que era três consultas</p>
+<p>O relatório de fechamento empilhava três consultas com <code>UNION ALL</code> e uma coluna de ordem para
+manter os níveis no lugar. Toda vez que a Ana queria incluir mais uma categoria de análise, ela mexia em três
+lugares — e uma vez esqueceu o <code>null</code> em uma das colunas do subtotal, o que fez a segunda consulta
+devolver um tipo diferente e a união inteira falhar. O <code>group by rollup (categoria, status)</code>
+substituiu as três por uma, com o <code>case</code> e o <code>grouping()</code> fazendo o rótulo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O “total” que escondia uma categoria sem nome</p>
+<p>Uma importação antiga tinha deixado uma linha de produto sem categoria. O relatório usava
+<code>coalesce</code> para trocar o <code>NULL</code> por “total”, e a soma dos produtos sem categoria passou a
+aparecer no meio das categorias como se fosse o total da loja — duas linhas chamadas “total”, com números
+diferentes. A correção foi trocar o <code>coalesce</code> por <code>grouping()</code>: o subtotal virou
+“total”, e o produto sem categoria virou “(sem categoria)”.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O CUBE que trazia sete níveis vazios</p>
+<p>Um relatório de vendas por mês, loja e forma de pagamento usava <code>cube</code> porque “assim tem tudo”. A
+saída tinha oito níveis e a maioria vinha vazia, o que deixava a planilha enorme e a leitura difícil. A troca
+para <code>grouping sets ((mes, loja), (mes), ())</code> manteve só o que era usado e a consulta ficou três
+vezes mais rápida.</p>
+</div>
+
+<h2>9. As duas tabelas para consultar com pressa</h2>
+
+<p>A primeira diz o que cada forma produz. A segunda é dos erros e armadilhas, com o conserto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três formas de pedir subtotais</caption>
+<thead><tr><th>Forma</th><th>O que devolve</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>rollup (a, b)</code></td><td>(a,b), (a), ()</td><td>relatório hierárquico, do detalhe ao total</td></tr>
+<tr><td><code>cube (a, b)</code></td><td>(a,b), (a), (b), ()</td><td>matriz, em que cada coluna aparece sozinha</td></tr>
+<tr><td><code>grouping sets (…)</code></td><td>exatamente os níveis listados</td><td>quando só alguns níveis interessam</td></tr>
+<tr><td><code>grouping(a)</code></td><td>0 no grupo, 1 no subtotal</td><td>rotular a linha e ordenar os níveis</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros e armadilhas com subtotais</caption>
+<thead><tr><th>Sintoma</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>arguments to GROUPING must be grouping expressions of the associated query level</code></td><td>a coluna passada ao <code>grouping()</code> não está no agrupamento</td><td>usar uma coluna que esteja no <code>rollup</code>/<code>cube</code></td></tr>
+<tr><td>o total aparece no topo da lista</td><td>o <code>NULL</code> ordena primeiro em ordem crescente</td><td><code>order by grouping(col), col</code></td></tr>
+<tr><td>duas linhas chamadas “total”</td><td><code>coalesce</code> trocando <code>NULL</code> de dado real</td><td><code>case when grouping(col) = 1 …</code></td></tr>
+<tr><td>o subtotal por status não aparece</td><td><code>rollup</code> só faz prefixos da lista</td><td><code>cube</code> ou <code>grouping sets</code></td></tr>
+<tr><td>a consulta ficou lenta</td><td>níveis demais para o que o relatório usa</td><td>reduzir a lista de níveis</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. Um erro de digitação que ensina</h2>
+
+<p>A mensagem do <code>grouping()</code> é uma das que mais aparecem quando se copia uma consulta e se troca o
+agrupamento pela metade. Ela é curta e diz exatamente onde olhar:</p>
+
+<pre class="term">loja=# select categoria, grouping(nome), sum(preco)
+loja-# from produtos group by rollup (categoria);
+ERROR:  arguments to GROUPING must be grouping expressions of the associated query level
+LINE 1: select categoria, grouping(nome), sum(preco)
+                                   ^</pre>
+
+<p>O erro não é de sintaxe: <code>grouping(nome)</code> existe, mas <code>nome</code> não é uma coluna de
+agrupamento nesta consulta — ela nem aparece no <code>select</code> como grupo. O conserto é passar a coluna que
+está no <code>rollup</code>, ou incluir <code>nome</code> na lista de agrupamento.</p>
+
+<p>Vale guardar a lição mais geral: <code>grouping()</code> só faz sentido para colunas que participam de algum
+nível. Usá-lo em uma coluna solta não é “pedir o subtotal dela” — é pedir uma informação que a consulta não
+calculou.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select pr.categoria,
+       count(*) as itens
+from itens_pedido i
+  join produtos pr on pr.id = i.produto_id
+group by <input data-answer="rollup"> (pr.categoria)
+order by grouping(pr.categoria),
+         pr.categoria;</div>
+<p class="ex-dica">Dica: é a palavra que pede, além do grupo por categoria, o nível do total geral — a forma
+hierárquica, que segue a ordem da lista.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>group by rollup (a, b)</code> produz?</p>
+<label><input type="radio" name="q1"> os grupos (a,b) e (b,a)</label>
+<label><input type="radio" name="q1"> os grupos (a,b), (a) e o total geral</label>
+<label><input type="radio" name="q1"> só o grupo (a,b), com uma coluna de total</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Para que serve a função <code>grouping()</code>?</p>
+<label><input type="radio" name="q2"> para somar os subtotais</label>
+<label><input type="radio" name="q2"> para trocar o <code>NULL</code> por zero</label>
+<label><input type="radio" name="q2"> para distinguir a linha de subtotal de um dado que já era
+<code>NULL</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Quando o <code>cube</code> é melhor que o
+<code>rollup</code>?</p>
+<label><input type="radio" name="q3"> quando cada coluna precisa aparecer sozinha em algum nível</label>
+<label><input type="radio" name="q3"> quando a tabela é pequena</label>
+<label><input type="radio" name="q3"> quando não há <code>NULL</code> nos dados</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>rollup</code> pede os níveis em cascata — o grupo mais detalhado, os subtotais por prefixo e o total
+geral. <code>cube</code> pede todas as combinações. <code>grouping sets</code> pede exatamente a lista que você
+escrever, com <code>()</code> representando o total. Todos devolvem uma tabela só, no lugar do empilhamento com
+<code>UNION ALL</code>.</p>
+
+<p>A linha de subtotal vem com <code>NULL</code> nas colunas que não participam do grupo. Para não confundir com
+dado nulo de verdade, use <code>grouping(coluna)</code>, que devolve <code>1</code> no subtotal, e um
+<code>case</code> para rotular. Para ordenar, use <code>grouping()</code> como primeira chave e a coluna de
+verdade depois.</p>
+
+<p>O custo cresce com o número de níveis: <code>rollup</code> com três colunas são quatro níveis,
+<code>cube</code> com três são oito. Peça o que o relatório usa. Na próxima aula, o assunto é <code>FILTER</code>:
+a forma de contar um recorte sem inventar <code>case</code> dentro da agregação.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

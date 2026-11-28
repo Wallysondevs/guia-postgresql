@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vários agrupamentos | Guia PostgreSQL</title>
+<meta name="description" content="Agrupar por duas colunas com GROUP BY, entender a granularidade do resultado, agrupar por expressão e montar subtotal e total à mão com UNION ALL.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Vários <span class="hl">agrupamentos</span></h1>
+<p class="intro">A Ana já sabe agrupar: na aula de <code>GROUP BY</code> ela juntou os pedidos por status e
+contou quantos havia em cada monte. Só que o caderno da padaria não tem uma etiqueta só. Cada pedido leva
+dois carimbos — a cidade do cliente e o status — e a pergunta que ela faz agora é “quantos pedidos por
+cidade e por status?”. Nesta aula ela agrupa por duas colunas, entende o que é <em>granularidade</em>,
+descobre por que o agrupamento errado não dá erro nenhum (e é pior justamente por isso) e monta o subtotal
+e o total geral à mão, com <code>UNION ALL</code>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Agrupar por duas colunas com <code>GROUP BY a, b</code> e ler o resultado como pares.</li>
+  <li>O que é granularidade e por que ela decide o número de linhas da resposta.</li>
+  <li>Por que esquecer uma coluna no <code>GROUP BY</code> dá erro — e por que agrupar demais não dá.</li>
+  <li>Agrupar por expressão (<code>CASE</code>) e pela posição das colunas (<code>group by 1, 2</code>).</li>
+  <li>Montar subtotal e total com <code>UNION ALL</code> e uma coluna de nível.</li>
+  <li>Ler o resultado “em pé” com <code>\x</code> e guardar valores em variáveis do psql.</li>
+</ul>
+</div>
+
+<h2>1. Duas etiquetas na mesma ficha</h2>
+
+<p>Imagine o caderno de pedidos da Ana. Cada página é um pedido e, no alto de cada página, ela carimba
+duas coisas: a cidade do cliente e o status do pedido. Quando quer saber “quantos pedidos por cidade”, ela
+separa as páginas em dois montes — um por cidade. Quando quer “quantos por cidade e por status”, ela faz
+dois níveis de separação: primeiro por cidade e, dentro de cada monte, por status. Aparecem quatro montes:
+Campinas com entregue, São Paulo com aberto, São Paulo com entregue e São Paulo com pago.</p>
+
+<p>O <code>GROUP BY</code> com duas colunas faz esses dois níveis numa passada só. Ele olha cada linha,
+monta a combinação dos dois carimbos e joga a linha no monte correspondente. No fim devolve <em>um monte
+por combinação que existe nos dados</em>. Repare na palavra “existe”: se a padaria nunca entregou nada em
+Campinas, esse monte não aparece — nem como zero. A resposta tem quatro linhas, e não seis
+(duas cidades vezes três status), porque duas dessas seis combinações simplesmente não aconteceram.</p>
+
+<p>Essa diferença entre “tudo que é possível” e “tudo que aconteceu” é a primeira coisa que separa quem
+usa agrupamento de quem só usa agrupamento. Uma planilha de contabilidade costuma mostrar as seis células,
+com zero nas vazias; o SQL mostra só as quatro com conteúdo. Se você precisa das linhas zeradas, o assunto
+é outro: é <code>LEFT JOIN</code>, e ele volta mais adiante no guia. Por enquanto, guarde a regra: o
+agrupamento só produz o que existe.</p>
+
+<h2>2. O par é a unidade: granularidade</h2>
+
+<p>Granularidade é o tamanho do grão de cada linha — o que exatamente uma linha representa. Agrupando só
+por cidade, cada linha é uma cidade; são duas linhas. Agrupando por cidade e status, cada linha é um par;
+são quatro. Quanto mais colunas no <code>GROUP BY</code>, mais fina a granularidade, mais linhas na
+resposta e menores os números de cada linha. Não existe “melhor”: existe o grão que responde à pergunta.
+“Quantos pedidos por cidade” e “quantos pedidos por cidade e status” são perguntas diferentes, mesmo que
+as duas usem a mesma tabela.</p>
+
+<p>Um jeito de conferir a granularidade de uma consulta é perguntar: <em>se eu somar a coluna de contagem
+de todas as linhas, eu volto ao total?</em> Agrupando por cidade, 1 + 3 = 4 pedidos, que é o total da
+tabela. Agrupando por cidade e status, 1 + 1 + 1 + 1 = 4 também. Nos dois casos fecha, porque nenhuma
+linha foi dividida nem repetida. Quando essa soma passa do total, é sinal de que o <code>join</code>
+multiplicou linhas ou de que o relatório misturou níveis — as duas coisas aparecem nas próximas
+aulas.</p>
+
+<p>Uma curiosidade que confunde quem vem de planilha: quando uma coluna aceita <code>NULL</code>, o nulo
+vira um grupo próprio. Todas as linhas com nulo caem no mesmo monte, e o relatório mostra uma linha com o
+espaço em branco no lugar do valor. No banco da padaria, <code>clientes.cidade</code> está preenchida nas
+três linhas, então isso não aparece aqui — mas aparece no dia em que alguém cadastrar um cliente sem
+cidade. A saída é <code>coalesce(cidade, 'sem cidade')</code> no <code>SELECT</code> e no
+<code>GROUP BY</code>.</p>
+
+<p>Quando a tabela fica larga na tela, o <code>psql</code> tem um modo que mostra uma coluna por linha, e
+que ajuda muito a ler agrupamentos de três ou quatro colunas. É o <code>\x</code>, ligado e desligado
+dentro da sessão. O painel das caixas deste guia não tem esse botão; o que está abaixo é a transcrição de
+uma sessão real, para você reconhecer o desenho quando ele aparecer no seu terminal.</p>
+
+<pre class="term">loja=# \x on
+Expanded display is on.
+loja=# select c.cidade, p.status, count(*) as pedidos
+loja-# from pedidos p
+loja-# join clientes c on c.id = p.cliente_id
+loja-# group by c.cidade, p.status
+loja-# order by c.cidade, p.status;
+-[ RECORD 1 ]------------------
+cidade  | Campinas
+status  | entregue
+pedidos | 1
+-[ RECORD 2 ]------------------
+cidade  | São Paulo
+status  | aberto
+pedidos | 1
+-[ RECORD 3 ]------------------
+cidade  | São Paulo
+status  | entregue
+pedidos | 1
+-[ RECORD 4 ]------------------
+cidade  | São Paulo
+status  | pago
+pedidos | 1
+loja=# \x off
+Expanded display is off.</pre>
+
+<h2>3. Consertando o agrupamento de dois níveis</h2>
+
+<p>A primeira tentativa é quase sempre a mesma: listar as duas colunas no <code>SELECT</code> e esquecer
+uma delas no <code>GROUP BY</code>. O banco não deixa passar, e a mensagem é bem específica. Leia com
+calma: ela diz que a coluna <code>p.status</code> precisa aparecer na cláusula <code>GROUP BY</code> ou
+estar dentro de uma função de agregação. É a regra central do agrupamento, e vale a pena entender o
+motivo em vez de decorar.</p>
+
+<p>O motivo é lógico. Quando o banco agrupa, ele reduz várias linhas a uma só. Se o grupo “São Paulo” tem
+três pedidos e dois status diferentes, qual status ele mostraria na coluna? Não há resposta certa: escolher
+um seria mentir sobre os outros dois. Por isso o SQL exige que toda coluna do <code>SELECT</code> seja
+constante dentro do grupo — ou uma coluna agrupada, ou o resultado de uma agregação como
+<code>count(*)</code>, <code>sum()</code>, <code>min()</code>.</p>
+
+<div class="trypg" data-goal="texto:São Paulo | pago;;texto:(4 rows)">
+  <p class="try-task">Conte os pedidos por cidade e por status. O código roda e o banco reclama: conserte
+  o <code>group by</code> até a tabela de quatro linhas aparecer.</p>
+<pre class="sql syntax">select c.cidade, p.status, count(*) as pedidos
+from pedidos p
+join clientes c on c.id = p.cliente_id
+group by c.cidade
+order by c.cidade, p.status;</pre>
+<pre class="out">
+ERROR:  column "p.status" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select c.cidade, p.status, count(*) as pedidos
+                         ^
+</pre>
+<pre class="solucao">select c.cidade, p.status, count(*) as pedidos
+from pedidos p
+join clientes c on c.id = p.cliente_id
+group by c.cidade, p.status
+order by c.cidade, p.status;</pre>
+</div>
+
+<p>O conserto é acrescentar <code>p.status</code> à lista do <code>GROUP BY</code>. Nada mais muda: o
+<code>SELECT</code> já pedia as duas colunas, o <code>join</code> já estava certo e o
+<code>ORDER BY</code> continua o mesmo. O resultado passa a ter quatro linhas, uma por par, e o
+<code>count(*)</code> de cada linha conta quantos pedidos caíram naquele monte.</p>
+
+<p>Aproveite para reparar no <code>join</code>. Aqui ele não atrapalha: cada pedido aponta para um cliente
+só, então a ligação não multiplica linhas. Nas aulas de agregação com <code>join</code> você vai ver o
+contrário — quando a tabela do lado tem várias linhas por pedido, o <code>join</code> infla a contagem e a
+soma, e o relatório mente sem dar erro. Guarde essa desconfiança desde já.</p>
+
+<dl class="anatomy">
+<dt>group by</dt>
+<dd>A cláusula que define o grão: cada combinação distinta das colunas listadas vira uma linha.</dd>
+<dt>c.cidade, p.status</dt>
+<dd>Duas colunas, dois níveis. A ordem entre elas não muda o resultado (muda só a ordem de leitura, e o
+<code>ORDER BY</code> cuida disso).</dd>
+<dt>count(*)</dt>
+<dd>A agregação: conta quantas linhas caíram no grupo. É o que sobra daquelas linhas todas depois que
+elas viram uma só.</dd>
+<dt>as pedidos</dt>
+<dd>O apelido da coluna calculada. Sem ele, o cabeçalho vira <code>count</code>, que é feio e ambíguo
+quando há duas contagens.</dd>
+<dt>join clientes</dt>
+<dd>A ligação que traz a cidade. Cada pedido guarda só o <code>cliente_id</code>; o nome da cidade mora
+na tabela de clientes.</dd>
+<dt>order by</dt>
+<dd>A ordenação da saída. Pode usar as colunas agrupadas e também a agregação, como
+<code>order by count(*) desc</code>.</dd>
+</dl>
+
+<p>Existe ainda um detalhe do <code>psql</code> que economiza digitação quando você repete o mesmo filtro
+em várias consultas de conferência: as variáveis de sessão. Você guarda o valor uma vez e usa em todas.
+É recurso do cliente, não do SQL — o painel das caixas não tem <code>\set</code>, mas o seu terminal
+tem.</p>
+
+<pre class="term">loja=# \set cidade 'São Paulo'
+loja=# select count(*) as pedidos
+loja-# from pedidos p
+loja-# join clientes c on c.id = p.cliente_id
+loja-# where c.cidade = :'cidade';
+ pedidos
+---------
+       3
+(1 row)</pre>
+
+<h2>4. Agrupar por expressão e pela posição</h2>
+
+<p>Nem todo agrupamento é uma coluna crua. Muitas vezes o que você quer é uma <em>faixa</em>: barato e
+caro, pequeno e grande, manhã e tarde. A faixa não existe na tabela; ela é uma expressão que você escreve
+com <code>CASE</code>. E aí aparece a mesma regra de antes, agora com uma consequência prática: a
+expressão do <code>SELECT</code> precisa ser a mesma do <code>GROUP BY</code>. O banco não adivinha que
+dois <code>CASE</code> escritos iguais são a mesma coisa — se mudar uma vírgula, ele trata como
+expressões diferentes e reclama.</p>
+
+<pre class="syntax">select categoria,
+       case when preco &lt; 10 then 'ate 10' else 'acima de 10' end as faixa,
+       count(*) as produtos
+from produtos
+group by categoria, 2
+order by categoria, faixa;</pre>
+
+<p>O <code>2</code> no <code>GROUP BY</code> é a posição da coluna na lista do <code>SELECT</code>:
+a segunda é o <code>CASE</code>. É o mesmo que escrever a expressão inteira de novo, só que mais curto e
+sem risco de divergir. O resultado são três linhas: duas bebidas na faixa “ate 10” (o café de 6,00 e o
+suco de 9,90), um pão na faixa “ate 10” e um bolo de fubá acima de 10 — os dois últimos na categoria
+padaria, o que dá duas linhas para a padaria e uma para bebidas.</p>
+
+<p>A posição é açúcar sintático e tem preço. Se alguém reordenar as colunas do <code>SELECT</code> — coisa
+que acontece em toda revisão de código —, o <code>group by 2</code> passa a apontar para outra coluna, e a
+consulta continua rodando, agora respondendo outra pergunta. Por isso o guia usa posição só quando a lista
+é curta e está logo acima. Com três ou mais colunas, escreva o nome.</p>
+
+<p>Há também a posição errada, que dá um erro curto e fácil de ler: <code>GROUP BY position 3 is not in
+select list</code>. Quer dizer que você pediu para agrupar pela terceira coluna do <code>SELECT</code>, mas
+o <code>SELECT</code> só tem duas. É um dos raros erros em que a mensagem basta: conte as colunas e
+conserte o número.</p>
+
+<h2>5. A granularidade errada não dá erro</h2>
+
+<p>Aqui está o perigo de verdade. Esquecer uma coluna no <code>GROUP BY</code> dá erro na hora; agrupar
+por uma coluna <em>a mais</em> não dá erro nenhum. A consulta roda, devolve uma tabela bonita, e a resposta
+está errada — ou melhor, está respondendo outra pergunta. Você pediu “unidades por produto” e recebeu
+“unidades por produto e por pedido”. As linhas se multiplicam, os números ficam menores e nada avisa.</p>
+
+<p>No exemplo abaixo, a Ana quer saber quantas unidades de cada produto saíram no total. O código agrupa
+por nome do produto e também por <code>pedido_id</code>. Como o bolo de fubá aparece em dois pedidos (um
+com uma unidade, outro com duas), ele ganha duas linhas em vez de uma, e o total de três unidades fica
+escondido em duas parcelas. Quem lê rápido vê “bolo: 2” e “bolo: 1” e não soma.</p>
+
+<div class="trypg" data-goal="texto:unidades;;texto:(4 rows)">
+  <p class="try-task">Liste as unidades vendidas de cada produto, uma linha por produto. O código agrupa
+  também pelo pedido e o mesmo produto aparece repetido: tire o pedido do agrupamento.</p>
+<pre class="sql syntax">select p.nome, i.pedido_id,
+       sum(i.quantidade) as unidades
+from itens_pedido i
+join produtos p on p.id = i.produto_id
+group by p.nome, i.pedido_id
+order by p.nome, i.pedido_id;</pre>
+<pre class="out">
+nome            | pedido_id | unidades
+----------------+-----------+---------
+Bolo de fubá    |         1 |        1
+Bolo de fubá    |         3 |        2
+Café coado      |         2 |        2
+Pão francês     |         1 |       10
+Suco de laranja |         1 |        1
+Suco de laranja |         4 |        1
+(6 rows)
+</pre>
+<pre class="solucao">select p.nome,
+       sum(i.quantidade) as unidades
+from itens_pedido i
+join produtos p on p.id = i.produto_id
+group by p.nome
+order by p.nome;</pre>
+</div>
+
+<p>Repare que tirar <code>i.pedido_id</code> do <code>GROUP BY</code> obriga a tirar também do
+<code>SELECT</code> — senão volta o erro da seção 3. As duas coisas andam juntas, e é por isso que a
+solução muda as duas linhas. O resultado passa a ter quatro linhas, uma por produto: pão francês 10, café
+coado 2, bolo de fubá 3 e suco de laranja 2.</p>
+
+<p>O antídoto é uma pergunta de conferência: <em>quantas linhas eu esperava?</em> Se a resposta for “uma
+por produto”, o <code>GROUP BY</code> só pode ter as colunas que identificam um produto. Se tiver mais,
+vai sair mais linha. Pare de olhar o SQL e olhe a contagem no rodapé: <code>(6 rows)</code> quando você
+esperava quatro é o aviso mais barato do mundo.</p>
+
+<h2>6. Subtotal e total montados à mão</h2>
+
+<p>O <code>GROUP BY</code> nunca dá subtotal. Cada linha é um grupo completo, e o total geral — que
+agruparia tudo — não é um grupo daquela lista, é outro nível. Planilha tem botão de subtotal; SQL não tem.
+O que existe é empilhar consultas: uma que agrupa pelo par, outra que agrupa só pela cidade, outra que não
+agrupa nada, todas com as mesmas colunas na mesma ordem, unidas por <code>UNION ALL</code>.</p>
+
+<p>Três cuidados fazem essa montagem funcionar. Primeiro, o número e o tipo das colunas têm de casar em
+todas as consultas do empilhamento: se a primeira devolve cinco colunas, a segunda devolve cinco. Segundo,
+as linhas do subtotal precisam de <code>null</code> nas colunas que não se aplicam — o status não existe
+para uma linha de subtotal de cidade, então ali vai <code>null</code>, e é por isso que a saída mostra um
+espaço em branco. Terceiro, o <code>ORDER BY</code> precisa de uma coluna que diga a ordem dos níveis;
+uma coluna <code>ordem</code> com 1, 2 e 3 resolve.</p>
+
+<p>Esse terceiro cuidado é onde todo mundo tropeça, e o erro é curioso: em uma consulta com
+<code>UNION</code>, o <code>ORDER BY</code> só aceita <em>nomes</em> de colunas do resultado, não
+expressões. Se você tentar ordenar por um <code>CASE</code> no fim, o banco responde
+<code>invalid UNION/INTERSECT/EXCEPT ORDER BY clause</code> e explica no
+<code>DETAIL</code>. A saída é a coluna numérica.</p>
+
+<div class="trypg" data-goal="texto:(7 rows);;texto:total">
+  <p class="try-task">Monte um relatório de três níveis: o par (cidade, status), o subtotal da cidade e o
+  total geral. O código já traz o par e o subtotal; acrescente a linha do total.</p>
+<pre class="sql syntax">select 1 as ordem, 'par' as nivel,
+       c.cidade, p.status, count(*) as pedidos
+from pedidos p
+join clientes c on c.id = p.cliente_id
+group by c.cidade, p.status
+
+union all
+
+select 2, 'cidade', c.cidade, null, count(*)
+from pedidos p
+join clientes c on c.id = p.cliente_id
+group by c.cidade
+
+order by ordem, cidade nulls last, status nulls last;</pre>
+<pre class="out">
+ordem | nivel  | cidade    | status   | pedidos
+------+--------+-----------+----------+--------
+    1 | par    | Campinas  | entregue |       1
+    1 | par    | São Paulo | aberto   |       1
+    1 | par    | São Paulo | entregue |       1
+    1 | par    | São Paulo | pago     |       1
+    2 | cidade | Campinas  |          |       1
+    2 | cidade | São Paulo |          |       3
+(6 rows)
+</pre>
+<pre class="solucao">select 1 as ordem, 'par' as nivel,
+       c.cidade, p.status, count(*) as pedidos
+from pedidos p
+join clientes c on c.id = p.cliente_id
+group by c.cidade, p.status
+
+union all
+
+select 2, 'cidade', c.cidade, null, count(*)
+from pedidos p
+join clientes c on c.id = p.cliente_id
+group by c.cidade
+
+union all
+
+select 3, 'total', null, null, count(*)
+from pedidos
+
+order by ordem, cidade nulls last, status nulls last;</pre>
+</div>
+
+<p>A linha do total tem <code>ordem</code> 3, o rótulo <code>'total'</code>, <code>null</code> nas duas
+colunas de agrupamento e o <code>count(*)</code> da tabela inteira: 4 pedidos. Repare que a última
+<code>SELECT</code> nem tem <code>FROM pedidos p join …</code>: ela só precisa da tabela de pedidos, porque
+não olha para cidade nem para status.</p>
+
+<p>O <code>UNION ALL</code> mantém as linhas como estão e não ordena nada — quem ordena é o
+<code>ORDER BY</code> do fim, que vale para o empilhamento inteiro. Já o <code>UNION</code> sem
+<code>ALL</code> tenta remover duplicadas, e no nosso caso isso seria um desastre silencioso: as quatro
+linhas de par com <code>pedidos = 1</code> são iguais entre si em quase todas as colunas, e o
+<code>UNION</code> descartaria parte delas. <strong>Empilhar níveis é trabalho para
+<code>UNION ALL</code></strong>; use o outro só quando quiser deduplicar de propósito.</p>
+
+<p>Vale dizer o que essa montagem custa: a mesma tabela é lida três vezes, e o texto repete o
+<code>join</code>. Para um relatório de quatro pedidos isso é irrelevante; para um de quatro milhões, não.
+Existe um atalho no próprio SQL — <code>GROUP BY ROLLUP (cidade, status)</code>, que faz os três níveis
+numa consulta só —, e ele é o assunto da aula de <code>ROLLUP</code> e <code>CUBE</code>. Aprender a
+versão manual primeiro não é perda de tempo: é o que faz você ler a saída do <code>ROLLUP</code> sem se
+perder nos nulos.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório tem 60 linhas e eu queria 4</p>
+<p>Granularidade fina demais. Quase sempre o culpado é uma coluna que é única por linha — o
+<code>id</code> do pedido, o carimbo de data e hora —, que entra no <code>GROUP BY</code> e transforma
+cada grupo em um grupo de um. Se a coluna é um instante e você quer o dia, agrupe por
+<code>date_trunc('day', feito_em)</code>. A pergunta “quantas linhas eu esperava?” resolve em trinta
+segundos o que o SQL não responde.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Somar as linhas deu o dobro do total</p>
+<p>Acontece quando o relatório mistura níveis: as linhas de par, as de subtotal e a de total, todas na
+mesma coluna. Somar a coluna <code>pedidos</code> desse empilhamento conta cada pedido duas ou três vezes.
+A defesa é a coluna <code>nivel</code> que você mesmo criou: filtre <code>where nivel = 'par'</code> antes
+de somar, ou tire o subtotal da conta e use a linha <code>'total'</code> como resposta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Agrupei por uma coluna que nem aparece na tela</p>
+<p>É permitido, e o resultado parece um bug: agrupando por cidade e status mas mostrando só cidade e
+contagem, a cidade aparece repetida uma vez por status. Não é defeito — é a granularidade que você pediu,
+com a coluna que a explicaria escondida. Ou mostre a coluna do agrupamento, ou tire-a do
+<code>GROUP BY</code>. Nunca deixe o leitor do relatório adivinhar o grão.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar com pressa</h2>
+
+<p>A primeira tabela resume as formas de agrupar; a segunda, as mensagens que aparecem quando algo sai do
+lugar. Vale colar as duas ao lado do monitor na primeira semana.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As formas de agrupar e o que cada uma faz</caption>
+<thead><tr><th>Forma</th><th>Resultado</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>group by categoria</code></td><td>Uma linha por categoria</td><td>Total por uma
+dimensão</td></tr>
+<tr><td><code>group by categoria, status</code></td><td>Uma linha por par existente</td><td>Cruzamento de
+duas dimensões</td></tr>
+<tr><td><code>group by 1, 2</code></td><td>O mesmo, pela posição no <code>SELECT</code></td><td>Lista
+curta, logo acima</td></tr>
+<tr><td><code>group by 1, case … end</code></td><td>Uma linha por categoria e faixa</td><td>Faixas que não
+existem como coluna</td></tr>
+<tr><td><code>group by rollup (a, b)</code></td><td>Pares, subtotais e total, com <code>NULL</code> nos
+níveis</td><td>Quando o relatório precisa de subtotal</td></tr>
+<tr><td><code>union all</code> de três consultas</td><td>Os mesmos três níveis, com rótulo em cada
+linha</td><td>Quando você quer controle do texto de cada nível</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Mensagens do agrupamento traduzidas</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>column "p.status" must appear in the GROUP BY clause or be used in an aggregate
+function</code></td><td>A coluna está no <code>SELECT</code> e não está no <code>GROUP BY</code></td>
+<td>Acrescente a coluna ao <code>GROUP BY</code> ou envolva-a numa agregação</td></tr>
+<tr><td><code>GROUP BY position 3 is not in select list</code></td><td>Você pediu a posição 3 e o
+<code>SELECT</code> tem duas colunas</td><td>Conte as colunas e corrija o número</td></tr>
+<tr><td><code>aggregate functions are not allowed in WHERE</code></td><td>Você filtrou o grupo no lugar
+errado</td><td>Use <code>HAVING</code> para filtrar depois de agrupar</td></tr>
+<tr><td><code>invalid UNION/INTERSECT/EXCEPT ORDER BY clause</code></td><td>O <code>ORDER BY</code> de um
+<code>UNION</code> tem uma expressão, não um nome de coluna</td><td>Crie uma coluna de ordem em cada
+<code>SELECT</code> e ordene por ela</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>Antes de escrever, traduza a pergunta em pedaços. “Quantos pedidos” é <code>count(*)</code>. “Por cidade
+e por status” é o grão: as duas colunas no <code>GROUP BY</code> e as duas no <code>SELECT</code>. “Da
+padaria” aqui não entra, porque o recorte é por cidade do cliente, não por categoria de produto. “Em ordem
+de cidade e status” é o <code>ORDER BY</code> com as duas colunas. Cada pedaço da frase falada tem um
+pedaço de SQL; quando a consulta não sai, quase sempre é porque um desses pedaços ficou ambíguo na cabeça —
+e não porque o banco está difícil.</p>
+
+<p>A Ana confere o resultado contra a realidade antes de mostrar para ninguém. Ela sabe que tem dois
+clientes em São Paulo (ela e o Caio) e uma cliente em Campinas (a Bia), e que dos quatro pedidos um está
+aberto, um pago e dois entregues. Então espera: Campinas com uma linha entregue, São Paulo com três linhas
+— aberto, entregue e pago. Se o banco devolvesse cinco linhas ou uma cidade a menos, ela saberia que o
+grão está errado sem precisar olhar o SQL. Esse é o teste mais barato que existe e vale para qualquer
+tamanho de tabela.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o agrupamento</p>
+<div class="ex-code">select c.cidade, p.status, count(*) as pedidos
+from pedidos p
+join clientes c on c.id = p.cliente_id
+group by c.cidade, <input data-answer="p.status|status">
+order by c.cidade, p.status;</div>
+<p class="ex-dica">Dica: é a coluna que aparece no <code>SELECT</code> e ainda não está no
+<code>GROUP BY</code>. Escrever só <code>status</code> também funciona, mas o prefixo <code>p.</code>
+deixa claro de qual tabela vem a coluna.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Nesta aula o agrupamento ganhou uma segunda dimensão. A Ana viu que <code>group by a, b</code> produz
+uma linha por combinação que existe, que o número de linhas é a granularidade e que ela decide o
+significado de cada número. Viu que a coluna esquecida no <code>GROUP BY</code> dá erro na hora, enquanto a
+coluna a mais não dá erro nenhum — só uma resposta errada, com mais linhas e números menores. Aprendeu a
+agrupar por expressão, a usar a posição como atalho, e montou subtotal e total com <code>UNION ALL</code>,
+coluna de nível e <code>ORDER BY</code> por nome de coluna.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>group by c.cidade, p.status</code> devolve,
+se existem 2 cidades e 4 status possíveis?</p>
+<label><input type="radio" name="q1"> sempre 8 linhas, com zero nas combinações vazias</label>
+<label><input type="radio" name="q1"> uma linha por combinação que existe nos dados, e só</label>
+<label><input type="radio" name="q1"> uma linha por cidade, com os status concatenados</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. A consulta roda, devolve 60 linhas e você esperava 4.
+Qual é a explicação mais provável?</p>
+<label><input type="radio" name="q2"> o banco está com estatísticas velhas e precisa de
+<code>analyze</code></label>
+<label><input type="radio" name="q2"> o <code>count(*)</code> está contando linhas duplicadas do
+<code>join</code></label>
+<label><input type="radio" name="q2"> o <code>GROUP BY</code> tem uma coluna fina demais, que separa cada
+linha em um grupo</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que a linha de total de um relatório montado com
+<code>UNION ALL</code> mostra espaço em branco nas colunas de cidade e status?</p>
+<label><input type="radio" name="q3"> porque ali vai <code>null</code>: cidade e status não se aplicam ao
+total geral</label>
+<label><input type="radio" name="q3"> porque o <code>UNION ALL</code> perdeu os valores no
+caminho</label>
+<label><input type="radio" name="q3"> porque texto vazio e <code>null</code> são a mesma coisa no
+PostgreSQL</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Agrupar por duas colunas é pedir um monte para cada combinação que existe nos dados — quatro montes, no
+caso da padaria, e não seis. O número de linhas é a granularidade: cada linha representa exatamente o que
+está no <code>GROUP BY</code>, e é isso que dá sentido ao <code>count(*)</code> e ao <code>sum()</code> de
+cada linha. Toda coluna do <code>SELECT</code> que não está dentro de uma agregação precisa estar no
+<code>GROUP BY</code>; esquecer dá erro, mas acrescentar demais não dá nada — só uma resposta com mais
+linhas e números menores. Dá para agrupar por expressão (<code>CASE</code>) e por posição
+(<code>group by 1, 2</code>), lembrando que a posição quebra quando alguém reordena o
+<code>SELECT</code>. Subtotal e total não saem do <code>GROUP BY</code>: eles se montam empilhando
+consultas com <code>UNION ALL</code>, um <code>null</code> nas colunas que não se aplicam e uma coluna de
+ordem numérica. Na próxima aula, a Ana junta o agrupamento com o <code>join</code> e descobre por que o
+<code>join</code> que multiplica linhas é o erro de soma mais comum de todos.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

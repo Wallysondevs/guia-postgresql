@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Self join | Guia PostgreSQL</title>
+<meta name="description" content="Self join sem mistério: a mesma tabela duas vezes com apelidos, hierarquia de chefe e subordinado, pares de clientes da mesma cidade e os tropeços comuns.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O <span class="hl">self join</span></h1>
+<p class="intro">A Ana lançou um programa de indicação: quem traz um cliente novo ganha desconto na próxima
+compra. Duas semanas depois ela quis ver a lista de quem indicou quem — e descobriu que essa informação estava
+na própria tabela de clientes, numa coluna chamada <code>indicado_por</code> que apontava para outro cliente.
+Para ler isso, o banco precisa da mesma tabela duas vezes na mesma consulta, com dois apelidos diferentes.
+Esse é o <em>self join</em>, o join da tabela consigo mesma.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que o self join precisa de dois apelidos para a mesma tabela.</li>
+  <li>Ler uma hierarquia: cada pessoa com o nome do seu chefe.</li>
+  <li>Por que o <code>left join</code> é obrigatório quando alguém está no topo.</li>
+  <li>Comparar linhas entre si sem criar o par espelhado com <code>a.id &lt; b.id</code>.</li>
+  <li>O erro que aparece quando os apelidos são esquecidos.</li>
+  <li>Até onde o self join vai — e onde entra a CTE recursiva.</li>
+</ul>
+</div>
+
+<h2>1. A cena: quem indicou quem</h2>
+
+<p>A padaria sempre cresceu no boca a boca, e a Ana resolveu registrar isso no sistema. A tabela de clientes
+ganhou uma coluna nova: <code>indicado_por</code>, que guarda o id do cliente que trouxe aquela pessoa. A Bia
+veio pela Ana, o Caio veio pela Ana, e a Dora veio pelo Caio. Nenhuma tabela nova, nenhum cadastro duplicado:
+só uma coluna que aponta para a própria tabela.</p>
+
+<p>Quando chegou a hora de imprimir a lista de indicações, o problema apareceu. A consulta simples devolve
+números — <code>2 | 1</code>, <code>3 | 1</code>, <code>4 | 3</code> — e número de cliente não diz nada para
+quem vai dar o desconto. Para mostrar o nome de quem indicou e o nome de quem foi indicado, o banco precisa
+ler a mesma tabela duas vezes, uma vez no papel de “indicado” e outra no papel de “quem indicou”. Isso é
+possível, e é o que esta aula ensina.</p>
+
+<p>A ideia central é simples e vale para qualquer banco: uma tabela é uma lista de linhas, e uma consulta pode
+usar a mesma lista duas vezes, desde que dê nomes diferentes a cada uso. Esses nomes são os apelidos que você
+já conhece das aulas de join. O que muda aqui é que os dois apelidos apontam para a mesma tabela — e é
+justamente por isso que eles são obrigatórios, não opcionais.</p>
+
+<h2>2. A mesma tabela, dois apelidos</h2>
+
+<p>Escrever <code>from clientes a join clientes b</code> cria duas “cópias” lógicas da tabela na consulta. A
+cópia <code>a</code> e a cópia <code>b</code> têm as mesmas colunas e as mesmas linhas, mas são tratadas como
+origens diferentes, e a condição do <code>on</code> compara uma com a outra. É por isso que todo self join tem
+exatamente esta forma: dois apelidos, um no <code>from</code> e outro no <code>join</code>, e um
+<code>on</code> que liga uma coluna da primeira cópia a uma coluna da segunda.</p>
+
+<dl class="anatomy">
+<dt>self join</dt>
+<dd>Join de uma tabela com ela mesma. Não é um comando novo: é um <code>join</code> comum em que as duas
+entradas são a mesma tabela, com apelidos diferentes.</dd>
+<dt>apelido de tabela</dt>
+<dd>Nome curto dado a uma tabela dentro da consulta. No self join ele deixa de ser conveniência e passa a ser
+obrigatório: sem dois nomes, o banco não sabe de qual cópia você está falando.</dd>
+<dt>chave autorreferente</dt>
+<dd>Coluna que aponta para a chave primária da própria tabela — como <code>chefe_id</code> ou
+<code>indicado_por</code>. É a marca registrada de uma hierarquia.</dd>
+<dt>par espelhado</dt>
+<dd>Quando a comparação deixa a linha se comparar consigo mesma e também aparece duas vezes, uma em cada
+ordem. O filtro <code>a.id &lt; b.id</code> resolve os dois problemas de uma vez.</dd>
+<dt>CTE recursiva</dt>
+<dd><code>with recursive</code> percorre a hierarquia em profundidade, nível após nível. O self join resolve
+um nível; a recursão resolve a árvore inteira.</dd>
+</dl>
+
+<h2>3. A hierarquia: cada pessoa com o nome do chefe</h2>
+
+<p>A caixa abaixo cria uma tabela pequena de funcionários com a coluna <code>chefe_id</code>. A consulta
+inicial mostra o nome e o número do chefe — correto e inútil. O conserto é juntar a tabela com ela mesma: uma
+cópia no papel de funcionário, outra no papel de chefe, ligadas por <code>c.id = f.chefe_id</code>. A Ana não
+tem chefe, então o <code>left join</code> é obrigatório: com <code>join</code> simples, a dona da padaria
+desaparece da lista dos próprios funcionários.</p>
+
+<div class="trypg" data-goal="texto:nome_do_chefe;;texto:(4 rows)">
+  <p class="try-task">A lista mostra o número do chefe, não o nome. Junte a tabela com ela mesma e mostre a
+  coluna <code>nome_do_chefe</code>, sem perder a Ana, que não tem chefe.</p>
+<pre class="sql">create table funcionarios
+  (id int primary key,
+   nome text,
+   chefe_id int);
+
+insert into funcionarios
+values (1, 'Ana', null),
+  (2, 'Bia', 1),
+  (3, 'Caio', 1),
+  (4, 'Dora', 3);
+
+select f.nome, f.chefe_id
+from funcionarios f
+order by f.id;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 4
+nome | chefe_id
+-----+---------
+Ana  |
+Bia  |        1
+Caio |        1
+Dora |        3
+(4 rows)
+</pre>
+<pre class="solucao">create table funcionarios
+  (id int primary key,
+   nome text,
+   chefe_id int);
+
+insert into funcionarios
+values (1, 'Ana', null),
+  (2, 'Bia', 1),
+  (3, 'Caio', 1),
+  (4, 'Dora', 3);
+
+select f.nome,
+  c.nome as nome_do_chefe
+from funcionarios f
+left join funcionarios c
+  on c.id = f.chefe_id
+order by f.id;</pre>
+</div>
+
+<p>A saída tem quatro linhas, e a primeira é a Ana com a coluna do chefe em branco. As outras três mostram a
+cadeia inteira: a Bia e o Caio respondem para a Ana, e a Dora responde para o Caio. Nenhuma tabela nova foi
+criada, nenhum dado foi duplicado — a informação já estava lá, só precisava ser lida duas vezes.</p>
+
+<p>Repare no <code>left join</code>. Ele não é detalhe de estilo: é o que garante que a linha sem par apareça.
+Numa hierarquia sempre existe alguém no topo, e o topo é exatamente a linha em que a chave autorreferente é
+<code>NULL</code>. Troque por <code>join</code> e a Ana simplesmente some — e relatório de organograma sem o
+nome do topo é o tipo de erro que ninguém percebe até a folha de pagamento.</p>
+
+<h2>4. Comparar linhas da mesma tabela</h2>
+
+<p>O outro uso clássico do self join não tem hierarquia nenhuma: é comparar linhas entre si. “Quais clientes
+moram na mesma cidade?”, “quais produtos têm o mesmo preço?”, “quais pedidos foram feitos no mesmo dia?”. Em
+todos esses casos, a resposta é um par — duas linhas que se parecem — e para produzi-lo o banco precisa
+comparar a tabela com ela mesma.</p>
+
+<div class="trypg" data-goal="texto:(1 row)">
+  <p class="try-task">A consulta forma os pares de clientes da mesma cidade, mas está trazendo cada pessoa
+  com ela mesma e cada par duas vezes. Ajuste a comparação para que só o par <code>Ana</code> e
+  <code>Caio</code> apareça, uma vez só.</p>
+<pre class="sql">select a.nome as cliente_a,
+  b.nome as cliente_b,
+  a.cidade
+from clientes a
+join clientes b
+  on b.cidade = a.cidade
+order by 1, 2;</pre>
+<pre class="out">
+cliente_a | cliente_b | cidade
+----------+-----------+----------
+Ana       | Ana       | São Paulo
+Ana       | Caio      | São Paulo
+Bia       | Bia       | Campinas
+Caio      | Ana       | São Paulo
+Caio      | Caio      | São Paulo
+(5 rows)
+</pre>
+<pre class="solucao">select a.nome as cliente_a,
+  b.nome as cliente_b,
+  a.cidade
+from clientes a
+join clientes b
+  on b.cidade = a.cidade
+  and b.id &gt; a.id
+order by 1, 2;</pre>
+</div>
+
+<p>A consulta inicial devolve cinco linhas: a Ana com a Ana, a Ana com o Caio, o Caio com a Ana, o Caio com o
+Caio e a Bia com a Bia. Só uma dessas linhas interessa. O filtro <code>b.id &gt; a.id</code> resolve os dois
+problemas de uma vez: impede a linha de se comparar consigo mesma (porque um id nunca é maior que ele mesmo) e
+elimina o par espelhado, porque a ordem dos ids passa a ser sempre crescente.</p>
+
+<p>Existe uma variação que você vai encontrar em código alheio: <code>on b.cidade = a.cidade and b.id &lt;&gt;
+a.id</code>. Ela tira a linha consigo mesma, mas mantém os dois sentidos do par — a Ana com o Caio e o Caio com
+a Ana. Em relatório de “pares únicos”, isso dobra o resultado. Se a pergunta é “quais são os pares”, use
+<code>&lt;</code> ou <code>&gt;</code>; se a pergunta é “para cada pessoa, quem mais mora na mesma cidade”,
+então os dois sentidos fazem sentido e o <code>&lt;&gt;</code> é o certo.</p>
+
+<h2>5. Lendo a hierarquia no psql</h2>
+
+<p>Vale ver a mesma ideia numa sessão de verdade, com a tabela que já existe no banco da padaria. Aqui a
+consulta compara clientes por cidade e pede apenas o par em ordem crescente de id:</p>
+
+<pre class="term">loja=# select a.nome as cliente, b.nome as colega
+loja-# from clientes a
+loja-# join clientes b
+loja-#   on b.cidade = a.cidade
+loja-#   and b.id > a.id;
+ cliente | colega
+---------+--------
+ Ana     | Caio
+(1 row)</pre>
+
+<p>Uma linha, dois nomes, uma cidade em comum. Se a padaria tivesse vinte clientes em São Paulo, a mesma
+consulta devolveria cento e noventa pares — o número de combinações de vinte nomes dois a dois — e é aí que o
+self join de comparação começa a pedir cuidado: o custo cresce rápido, porque cada linha precisa ser comparada
+com as outras.</p>
+
+<p>Repare também nos apelidos das colunas. <code>a.nome</code> e <code>b.nome</code> têm o mesmo nome de
+origem, e sem apelido a saída mostraria duas colunas chamadas <code>nome</code> — tecnicamente válido,
+praticamente confuso. Dar nomes diferentes às duas pontas é o que transforma a consulta em algo que outra
+pessoa consegue ler.</p>
+
+<h2>6. Três níveis e o limite do self join</h2>
+
+<p>Com um self join você lê um nível: quem é chefe de quem. Para ler dois níveis — quem é chefe do chefe — é
+preciso uma terceira cópia da tabela, e a consulta começa a ficar difícil de acompanhar: três apelidos, dois
+<code>on</code>, e um <code>left join</code> duplo para não perder quem está no topo. Funciona, e é o que se
+faz quando a profundidade é conhecida e pequena.</p>
+
+<p>A caixa abaixo faz exatamente isso: começa com um nível (funcionário e chefe) e pede o segundo nível,
+o chefe do chefe. São três cópias da mesma tabela na consulta, e a regra continua a mesma — cada cópia com seu
+apelido e um <code>on</code> ligando uma à outra.</p>
+
+<div class="trypg" data-goal="texto:chefe_do_chefe;;texto:(4 rows)">
+  <p class="try-task">A lista mostra um nível de hierarquia. Acrescente a terceira cópia da tabela e a coluna
+  <code>chefe_do_chefe</code>, sem perder ninguém do resultado.</p>
+<pre class="sql">create table funcionarios
+  (id int primary key,
+   nome text,
+   chefe_id int);
+
+insert into funcionarios
+values (1, 'Ana', null),
+  (2, 'Bia', 1),
+  (3, 'Caio', 1),
+  (4, 'Dora', 3);
+
+select f.nome,
+  c.nome as chefe
+from funcionarios f
+left join funcionarios c
+  on c.id = f.chefe_id
+order by f.id;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 4
+nome | chefe
+-----+------
+Ana  |
+Bia  | Ana
+Caio | Ana
+Dora | Caio
+(4 rows)
+</pre>
+<pre class="solucao">create table funcionarios
+  (id int primary key,
+   nome text,
+   chefe_id int);
+
+insert into funcionarios
+values (1, 'Ana', null),
+  (2, 'Bia', 1),
+  (3, 'Caio', 1),
+  (4, 'Dora', 3);
+
+select f.nome,
+  c.nome as chefe,
+  g.nome as chefe_do_chefe
+from funcionarios f
+left join funcionarios c
+  on c.id = f.chefe_id
+left join funcionarios g
+  on g.id = c.chefe_id
+order by f.id;</pre>
+</div>
+
+<p>A saída tem quatro linhas, e a Dora é a única com os dois níveis preenchidos: o chefe dela é o Caio, e o
+chefe do Caio é a Ana. A Ana aparece com as duas colunas vazias, que é a verdade — ela está no topo. Repare
+que o segundo <code>left join</code> se apoia no resultado do primeiro: <code>g.id = c.chefe_id</code> só faz
+sentido porque <code>c</code> já é o chefe de alguém.</p>
+
+<p>O problema é quando a profundidade não é conhecida. Numa árvore de indicações, a Dora foi indicada pelo
+Caio, que foi indicado pela Ana, que não foi indicada por ninguém — mas amanhã pode entrar alguém indicado pela
+Dora, e depois outro, e a consulta de três níveis fica curta. Para percorrer a árvore inteira, sem saber
+quantos níveis existem, o SQL tem a CTE recursiva: <code>with recursive</code> começa pelo topo e vai juntando
+a tabela consigo mesma até não achar mais ninguém. É um assunto para depois, e vale saber que ele existe — o
+self join resolve o caso de um nível, e a recursão resolve o caso geral.</p>
+
+<p>Na prática, a maior parte das consultas do dia a dia é de um nível só: mostrar o nome do chefe, o nome de
+quem indicou, o nome da categoria pai. Quando você perceber que está escrevendo o quarto apelido da mesma
+tabela, é sinal de que a pergunta pede recursão — ou de que o modelo de dados está pedindo uma tabela de
+fechamento, com os caminhos já calculados.</p>
+
+<h2>7. Os tropeços do self join</h2>
+
+<p>O primeiro é esquecer os apelidos. Escrever <code>from clientes, clientes</code> não é um self join
+educado: é um erro, e o banco avisa na hora. A mensagem é curta e aponta direto para o problema — a mesma
+tabela foi citada duas vezes sem nomes diferentes:</p>
+
+<pre class="term">loja=# select nome
+loja-# from clientes, clientes;
+ERROR:  table name "clientes" specified more than once</pre>
+
+<p>O segundo é usar <code>select *</code>. Com duas cópias da mesma tabela, o asterisco devolve todas as
+colunas duas vezes, com nomes repetidos, e a saída fica ilegível — pior, quem consome o resultado pode pegar a
+coluna errada. Liste as colunas e dê apelidos: <code>a.nome as cliente, b.nome as indicado</code>.</p>
+
+<p>O terceiro é confundir self join com <code>union</code>. O self join compara linhas e devolve pares; o
+<code>union</code> empilha resultados de duas consultas e devolve uma lista. Se a pergunta é “quem indica
+quem”, self join; se é “lista de clientes e lista de fornecedores numa tabela só”, <code>union</code>. São
+ferramentas diferentes para perguntas diferentes, e trocá-las produz relatórios que parecem certos e não
+são.</p>
+
+<p>O quarto é o custo. Um self join compara a tabela com ela mesma, e o banco pode acabar fazendo um número de
+comparações da ordem do quadrado das linhas. Em tabelas pequenas não se nota; em tabelas de milhões de linhas,
+uma consulta de pares sem filtro pode travar o servidor. O hábito que salva é filtrar antes: reduza a tabela
+com <code>where</code> ou com uma subconsulta e só então faça o self join.</p>
+
+<h2>8. Quando vale e quando não vale</h2>
+
+<p>O self join é a ferramenta certa quando a resposta está na própria tabela e a pergunta envolve duas linhas
+dela. Hierarquia, comparação entre irmãos, par de valores parecidos, detecção de duplicata — todos esses casos
+têm a mesma forma e o mesmo remédio. Fora disso, ele costuma ser sinal de modelo de dados apertado demais:
+quando a mesma tabela começa a representar coisas diferentes, vale separar.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Perguntas que pedem a mesma tabela duas vezes</caption>
+<thead><tr><th>A pergunta</th><th>O <code>on</code></th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td>quem é o chefe de cada pessoa</td><td><code>c.id = f.chefe_id</code></td><td><code>left join</code> para não perder o topo</td></tr>
+<tr><td>quem indicou quem</td><td><code>i.id = c.indicado_por</code></td><td>quem não foi indicado tem a coluna nula</td></tr>
+<tr><td>quais clientes moram na mesma cidade</td><td><code>b.cidade = a.cidade and b.id &gt; a.id</code></td><td>sem o <code>&gt;</code>, sai o par espelhado</td></tr>
+<tr><td>quais produtos têm o mesmo preço</td><td><code>b.preco = a.preco and b.id &gt; a.id</code></td><td>preço nulo nunca casa com nada</td></tr>
+<tr><td>quais linhas estão duplicadas</td><td><code>b.email = a.email and b.id &gt; a.id</code></td><td>normalize maiúsculas antes de comparar</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Há também o caso em que o self join é o jeito errado de resolver. Se a pergunta é “quantos subordinados
+cada chefe tem”, o self join com <code>group by</code> funciona, mas uma função de janela costuma ser mais
+direta. E se a pergunta é “qual é a árvore inteira”, o caminho é a recursão. Reconhecer essas alternativas
+evita consultas gigantes que ninguém consegue manter depois.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Self join, janela e recursão: qual usar</caption>
+<thead><tr><th>Situação</th><th>Ferramenta</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td>um nível de hierarquia</td><td>self join</td><td>duas cópias bastam e a consulta fica legível</td></tr>
+<tr><td>contagem por grupo dentro da própria tabela</td><td>função de janela</td><td>não precisa de segunda cópia da tabela</td></tr>
+<tr><td>árvore de profundidade desconhecida</td><td><code>with recursive</code></td><td>o número de níveis não é conhecido na escrita</td></tr>
+<tr><td>empilhar duas listas</td><td><code>union</code></td><td>não é comparação, é soma de resultados</td></tr>
+<tr><td>comparar com uma tabela de apoio</td><td><code>join</code> comum</td><td>tabelas diferentes, apelidos diferentes, sem drama</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O organograma que perdeu a dona</p>
+<p>O relatório de equipe foi montado com <code>join</code> simples entre funcionários e chefes e saiu com
+todos menos a Ana. Alguém comentou que “o banco está com problema”, até outro colega apontar que a dona da
+padaria não tem chefe e o inner join a descartava. O conserto foi trocar por <code>left join</code> — uma
+palavra, e o topo voltou para a lista.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A lista de indicações que pagou desconto em dobro</p>
+<p>A promoção de indicação pagava desconto para quem trouxe cliente novo. A primeira versão da consulta usava
+<code>b.id &lt;&gt; a.id</code> e gerou cada dupla duas vezes: a Ana apareceu como indicadora do Caio e o Caio
+como indicador da Ana. O financeiro pagou desconto para quem não tinha indicado ninguém. Com
+<code>b.id &gt; a.id</code>, cada par passou a aparecer uma vez só.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Os cadastros repetidos que ninguém via</p>
+<p>Uma auditoria queria achar clientes com o mesmo e-mail cadastrado duas vezes. A consulta era um self join
+por e-mail com <code>b.id &gt; a.id</code>, e o resultado trouxe quinze pares. Antes de apagar qualquer coisa,
+a Ana conferiu os pares e descobriu que metade era gente que tinha se cadastrado no balcão e no aplicativo. O
+self join não só achou a duplicata como mostrou qual cadastro era o mais antigo.</p>
+</div>
+
+<h2>10. Três perguntas para fixar</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Por que o self join precisa de dois apelidos?</p>
+<label><input type="radio" name="q1"> porque o banco não aceita a mesma tabela sem apelido</label>
+<label><input type="radio" name="q1"> para que o banco saiba de qual cópia cada coluna vem</label>
+<label><input type="radio" name="q1"> porque apelido deixa a consulta mais rápida</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Numa lista de funcionários com <code>chefe_id</code>, por
+que usar <code>left join</code>?</p>
+<label><input type="radio" name="q2"> porque o left join é sempre mais rápido</label>
+<label><input type="radio" name="q2"> porque o inner join não aceita duas cópias da tabela</label>
+<label><input type="radio" name="q2"> porque quem não tem chefe sumiria do resultado</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que o filtro <code>b.id &gt; a.id</code> faz num par de
+clientes?</p>
+<label><input type="radio" name="q3"> tira a linha consigo mesma e o par espelhado</label>
+<label><input type="radio" name="q3"> ordena o resultado pelo id</label>
+<label><input type="radio" name="q3"> transforma o self join em cross join</label>
+</div>
+
+<div class="exercise">
+<h2>Exercício: o nome de quem indicou</h2>
+<p>Complete a consulta que mostra cada cliente ao lado do nome de quem o indicou:</p>
+<div class="ex-code">select c.nome as cliente,
+  i.nome as indicado_por
+from clientes c
+<input data-answer="left join"> clientes i
+  on i.id = c.indicado_por
+order by c.id;</div>
+<p class="ex-dica">Dica: quem chegou sozinho, sem indicação, tem a coluna <code>indicado_por</code> nula. Com
+<code>join</code> simples, essa pessoa desaparece da lista; com <code>left join</code>, ela aparece com o campo
+em branco — que é a informação verdadeira.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Self join é um join comum em que as duas entradas são a mesma tabela. Não existe comando novo: existem dois
+apelidos e um <code>on</code> que liga uma coluna de uma cópia a uma coluna da outra. Sem os dois apelidos, o
+banco recusa a consulta com <code>table name ... specified more than once</code>.</p>
+
+<p>Os dois usos que você vai encontrar são a hierarquia e a comparação. Na hierarquia, a coluna autorreferente
+guarda o id do pai — chefe, categoria, indicador — e o <code>left join</code> é obrigatório para não perder
+quem está no topo. Na comparação, o par de linhas parecidas é o produto, e o filtro <code>a.id &lt; b.id</code>
+elimina a linha consigo mesma e o par espelhado.</p>
+
+<p>O self join lê um nível. Para árvores de profundidade desconhecida, o caminho é <code>with recursive</code>;
+para contagens dentro da própria tabela, a função de janela costuma ser mais direta. E fique atento ao custo:
+comparar a tabela com ela mesma cresce rápido, então filtre antes de juntar.</p>
+
+<p>Com isso, a família de joins está completa: <code>inner</code>, <code>left</code>, <code>right</code>,
+<code>full</code>, <code>cross</code> e o self join, que é a mesma tabela duas vezes. Na próxima aula o assunto
+é o filtro no lugar certo — <code>on</code> ou <code>where</code> —, que é onde a maioria dos relatórios
+mentirosos nasce.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

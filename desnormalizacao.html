@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desnormalização | Guia PostgreSQL</title>
+<meta name="description" content="Desnormalização com critério: guardar o preço praticado, manter o total do pedido, recalcular em lote ou com gatilho, e como conferir se o dado repetido continua coerente.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Desnormalização</span>: repetir de propósito</h1>
+<p class="intro">A aula anterior ensinou a tirar o dado repetido. Esta ensina quando deixá-lo — porque
+existe dado que precisa ser repetido, e não por preguiça: o preço que o cliente pagou ontem não pode mudar
+quando o preço de hoje subir. Na padaria da Ana, o total do pedido 1 está gravado como 24.90 enquanto os
+itens somam 37.40. O número errado não é a prova de que guardar total é errado; é a prova de que guardar
+total sem regra de coerência é.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é desnormalizar e quais são os três motivos legítimos para fazer isso.</li>
+  <li>O preço praticado no item: o retrato que não pode mudar depois.</li>
+  <li>O total do pedido: valor derivado guardado, com o preço que se paga por ele.</li>
+  <li>Três formas de manter coerente: recálculo em lote, gatilho e conferência periódica.</li>
+  <li>Como achar as linhas em que o dado repetido já divergiu.</li>
+  <li>O risco do gatilho silencioso e por que ele precisa de teste.</li>
+  <li>Como decidir entre guardar e calcular, sem achismo.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o total que não fecha</h2>
+
+<p>O pedido 1 da padaria tem três itens: 10 pães franceses a 0.90, um bolo de fubá de 18.50 e um suco de
+9.90. A soma é 37.40. Na tabela <code>pedidos</code>, a coluna <code>total</code> diz 24.90. Quem comprou
+o pedido não reclamou; quem fechou o caixa, sim.</p>
+
+<p>Há duas explicações possíveis, e as duas ensinam alguma coisa. A primeira: alguém editou os itens e não
+atualizou o total — o dado guardado envelheceu. A segunda: o total foi calculado quando o pedido tinha
+outros itens, e o preço mudou depois. Nos dois casos, o problema não é ter guardado o total; é tê-lo
+guardado <strong>sem nenhum mecanismo que o mantenha igual à soma</strong>.</p>
+
+<p>O caminho mais seguro, e o que a aula anterior defende, é não guardar: calcular
+<code>sum(quantidade * preco_unitario)</code> na hora. Só que essa conta tem dois custos que aparecem em
+escala: cada leitura precisa juntar as duas tabelas, e o relatório de mil pedidos vira mil agregações. Em
+sistemas de verdade, o total costuma ficar guardado — com uma regra que garanta a coerência. Esta aula é
+sobre essa regra.</p>
+
+<h2>2. Desnormalizar é decisão, não descuido</h2>
+
+<p>Desnormalizar é guardar de propósito um dado que poderia ser derivado de outro lugar. A palavra-chave é
+“de propósito”: quem desnormaliza sabe qual é a fonte da verdade, sabe como o valor repetido é atualizado e
+sabe o que acontece se a atualização falhar. Sem essas três respostas, é só bagunça com nome bonito.</p>
+
+<p>Existem três motivos legítimos. O primeiro é a <strong>história</strong>: o preço praticado numa venda é
+um fato que aconteceu, e fatos não se reescrevem. O segundo é o <strong>desempenho de leitura</strong>: em
+relatório, guardar o total evita agregação a cada consulta. O terceiro é a <strong>estabilidade</strong>:
+o nome do produto na nota fiscal precisa ser o nome do dia da venda, mesmo que o cadastro mude depois.</p>
+
+<p>Repare que os três motivos têm a mesma forma: o valor repetido representa um momento, e não o estado
+atual. Preço praticado é o preço daquele dia. Total é o total daquele fechamento. Nome na nota é o nome
+daquele dia. Quando o dado repetido é “o que valia quando aconteceu”, ele não é redundância — é
+documento.</p>
+
+<p>O que não é motivo: “para não precisar de <code>join</code>”, “porque a consulta ficou mais rápida no
+meu computador”, “porque o framework faz assim”. Se a razão não for história, leitura em escala ou
+estabilidade, provavelmente o certo é normalizar e deixar o banco juntar.</p>
+
+<h2>3. O retrato do preço: o item guarda o preço do dia</h2>
+
+<p>Na tabela <code>itens_pedido</code> da padaria existe uma coluna <code>preco_unitario</code>. Ela é
+redundante: o preço está em <code>produtos.preco</code>, e dá para juntar e ler de lá. A Ana guarda mesmo
+assim, e faz bem — porque o preço de hoje não é o preço de ontem. Se o pão subir para 1.20 amanhã, o
+pedido de ontem não pode virar 1.20: o cliente pagou 0.90.</p>
+
+<p>A regra que faz isso funcionar é simples e precisa ser seguida em todo lugar: <strong>ao inserir o
+item, copie o preço atual</strong>. Nunca digite o número, nunca deixe a aplicação calcular de novo na
+leitura, nunca atualize os itens antigos quando o preço mudar. Copiar na inserção é o que congela o
+retrato.</p>
+
+<div class="trypg" data-goal="valor:select preco_unitario from itens_pedido where pedido_id = 5=1.20">
+  <p class="try-task">O pão passou a custar 1.20. Crie o pedido 5 e grave o item com o preço digitado à
+  mão. Depois faça o <code>insert</code> copiando o preço da tabela de produtos, com
+  <code>insert ... select</code>.</p>
+<pre class="sql">update produtos
+  set preco = 1.20
+  where id = 1;
+insert into pedidos
+  (cliente_id, status, total)
+values (1, 'aberto', 0);
+insert into itens_pedido
+  (pedido_id, produto_id,
+   quantidade, preco_unitario)
+values (5, 1, 3, 0.90);</pre>
+<pre class="out">
+UPDATE 1
+INSERT 0 1
+INSERT 0 1
+</pre>
+<pre class="solucao">update produtos
+  set preco = 1.20
+  where id = 1;
+insert into pedidos
+  (cliente_id, status, total)
+values (1, 'aberto', 0);
+insert into itens_pedido
+  (pedido_id, produto_id,
+   quantidade, preco_unitario)
+select 5, 1, 3, preco
+from produtos where id = 1;</pre>
+</div>
+
+<p>A meta desta caixa é o preço do item novo: <code>1.20</code>. Com o número digitado à mão, o item nasce
+com o preço velho e a divergência silenciosa começa no primeiro dia de reajuste. Com
+<code>insert ... select</code>, o preço copiado é o que valia no instante da venda — e o
+<code>select</code> é o mesmo que a aplicação faz.</p>
+
+<p>Vale saber o que <em>não</em> fazer: <code>update itens_pedido set preco_unitario = 1.20</code> quando o
+pão subir. Isso reescreve a história e faz o relatório de ontem fechar diferente do caixa de ontem. Se o
+motivo do reajuste for um erro de cadastro (o preço sempre foi 1.20), aí sim corrige-se em todos os
+lugares — mas isso é consertar dado, não acompanhar o mercado.</p>
+
+<h2>4. O total do pedido: derivado, guardado e conferido</h2>
+
+<p>O total é outro caso. Ele não é história de um valor que existia: é a soma dos itens, e a soma pode ser
+recalculada a qualquer momento. Guardar é uma escolha de desempenho. E a escolha vem com uma obrigação:
+manter a soma igual aos itens, sempre.</p>
+
+<pre class="term">loja=# select p.id, p.total,
+loja-#   sum(i.quantidade *
+loja-#     i.preco_unitario) as soma
+loja-# from pedidos p
+loja-#   join itens_pedido i
+loja-#     on i.pedido_id = p.id
+loja-# group by p.id, p.total
+loja-# order by p.id;
+ id | total |  soma
+----+-------+------
+  1 | 24.90 | 37.40
+  2 | 12.00 | 12.00
+  3 | 37.00 | 37.00
+  4 |  9.90 |  9.90
+(4 rows)</pre>
+
+<p>Essa é a consulta de conferência, e vale decorá-la: ela mostra lado a lado o valor guardado e o valor
+calculado. Enquanto as duas colunas forem iguais, a desnormalização está saudável. Quando divergem, você
+descobriu o problema antes do contador — e é essa consulta que vai para o monitoramento.</p>
+
+<div class="trypg" data-goal="valor:select total from pedidos where id = 1=37.40;;valor:select total from pedidos where id = 2=12.00">
+  <p class="try-task">Compare o total guardado com a soma dos itens e veja a divergência do pedido 1.
+  Depois conserte recalculando o total de todos os pedidos com um <code>update</code> correlacionado.</p>
+<pre class="sql">select p.id, p.total,
+  sum(i.quantidade *
+    i.preco_unitario) as soma
+from pedidos p
+  join itens_pedido i
+    on i.pedido_id = p.id
+group by p.id, p.total
+order by p.id;</pre>
+<pre class="out">
+id | total |  soma
+---+-------+------
+ 1 | 24.90 | 37.40
+ 2 | 12.00 | 12.00
+ 3 | 37.00 | 37.00
+ 4 |  9.90 |  9.90
+(4 rows)
+</pre>
+<pre class="solucao">update pedidos p
+set total = (
+  select sum(i.quantidade *
+    i.preco_unitario)
+  from itens_pedido i
+  where i.pedido_id = p.id
+);
+select total from pedidos
+  where id = 1;
+select total from pedidos
+  where id = 2;</pre>
+</div>
+
+<p>O <code>update</code> acerta o pedido 1 (37.40) e deixa o pedido 2 como estava (12.00) — a segunda
+consulta existe justamente para provar que o recálculo não estraga o que já estava certo. Repare que ele
+passa por todos os pedidos, mesmo os corretos: recalcular tudo é mais simples e mais seguro do que tentar
+adivinhar quais linhas estão erradas.</p>
+
+<h2>5. Como manter coerente: três caminhos</h2>
+
+<p>O primeiro caminho é o <strong>recálculo em lote</strong>: um <code>update</code> como o acima, rodado
+depois de qualquer carga grande, no fechamento do dia ou de hora em hora. É simples, é fácil de entender e
+não tem mágica. O custo é o atraso: entre a venda e o recálculo, o total pode estar errado — aceitável em
+relatório, inaceitável em tela de caixa.</p>
+
+<p>O segundo é o <strong>gatilho</strong>: uma função que o banco executa sozinho depois de cada
+<code>insert</code>, <code>update</code> ou <code>delete</code> na tabela de itens. Ela recalcula o total
+do pedido afetado e o valor nunca fica velho. É o caminho mais usado quando o total aparece na tela no
+mesmo instante da venda.</p>
+
+<div class="trypg" data-goal="valor:select total from pedidos where id = 2=31.80">
+  <p class="try-task">Insira um item no pedido 2 e veja que o total guardado não muda. Depois crie a
+  função e o gatilho que recalculam o total do pedido a cada item inserido, e repita a inserção.</p>
+<pre class="sql">insert into itens_pedido
+  (pedido_id, produto_id,
+   quantidade, preco_unitario)
+values (2, 4, 2, 9.90);
+select total from pedidos
+  where id = 2;</pre>
+<pre class="out">
+INSERT 0 1
+total
+-----
+12.00
+(1 row)
+</pre>
+<pre class="solucao">create function soma_item()
+returns trigger
+language plpgsql as $$
+begin
+  update pedidos
+    set total = (
+      select coalesce(sum(
+        quantidade *
+        preco_unitario), 0)
+      from itens_pedido
+      where pedido_id =
+        new.pedido_id)
+  where id = new.pedido_id;
+  return new;
+end $$;
+create trigger itens_soma
+after insert on itens_pedido
+for each row
+execute function soma_item();
+insert into itens_pedido
+  (pedido_id, produto_id,
+   quantidade, preco_unitario)
+values (2, 4, 2, 9.90);
+select total from pedidos
+  where id = 2;</pre>
+</div>
+
+<p>Sem gatilho, o pedido 2 continua com 12.00 depois da inserção. Com o gatilho, o mesmo
+<code>insert</code> termina com o total em 31.80 — 12.00 dos dois cafés mais 19.80 dos dois sucos. O
+<code>coalesce(..., 0)</code> existe para o caso de o pedido ficar sem item nenhum: <code>sum()</code> de
+nada é nulo, e o total de um pedido vazio deve ser zero.</p>
+
+<p>Um detalhe do painel deste guia, para você não se assustar: criar função e criar gatilho aparecem com o
+rótulo genérico <code>CREATE TABLE</code>. Num <code>psql</code> de verdade, o retorno seria
+<code>CREATE FUNCTION</code> e <code>CREATE TRIGGER</code>. O efeito é o mesmo — o gatilho passa a existir e
+a rodar.</p>
+
+<dl class="anatomy">
+<dt>create function soma_item()</dt>
+<dd>o nome da função. O <code>()</code> vazio é a lista de parâmetros; gatilho não recebe parâmetro.</dd>
+<dt>returns trigger</dt>
+<dd>o tipo de retorno de uma função de gatilho: ela devolve a linha que disparou o evento.</dd>
+<dt>language plpgsql</dt>
+<dd>a linguagem do corpo. <code>plpgsql</code> é procedural: tem <code>begin</code>,
+<code>if</code> e variáveis.</dd>
+<dt>new</dt>
+<dd>a linha nova, disponível no <code>insert</code> e no <code>update</code>. No
+<code>delete</code> seria <code>old</code>.</dd>
+<dt>after insert</dt>
+<dd>o momento: depois de a linha entrar. <code>before</code> serviria para alterar a linha antes de
+gravar.</dd>
+<dt>for each row</dt>
+<dd>o gatilho roda uma vez por linha afetada, e não uma vez por comando.</dd>
+</dl>
+
+<p>O terceiro caminho é o mais barato de todos e o mais esquecido: <strong>não guardar</strong>. Se o total
+só aparece em relatório, calcule na consulta e pronto. Guardar exige gatilho ou rotina de recálculo, exige
+teste, exige monitoramento da consulta de conferência. Quando o ganho de leitura é pequeno, o custo de
+manter não se paga.</p>
+
+<h2>6. O preço de guardar: risco e conferência</h2>
+
+<p>O gatilho tem um defeito clássico: ele é invisível para quem escreve a aplicação. Um programador novo
+insere um item, vê o total mudar sozinho e não entende de onde veio. Pior: um gatilho que falha no meio
+derruba a transação inteira, e a mensagem de erro fala da função, não da venda que o usuário tentou fazer.
+Documentar o gatilho (nome claro, um comentário com <code>comment on trigger</code>) economiza horas.</p>
+
+<p>O outro risco é o <strong>gatilho que não cobre todos os casos</strong>. O exemplo acima trata
+<code>insert</code>. Se alguém apagar um item, o total precisa cair; se alguém mudar a quantidade, precisa
+recalcular. Faltar um evento é a receita para o total voltar a divergir. A mesma função serve para os três,
+bastando declarar o gatilho para <code>insert or update or delete</code> e usar <code>old</code> no delete —
+mas isso é assunto de uma aula inteira sobre gatilhos.</p>
+
+<p>Com ou sem gatilho, a consulta de conferência do item 4 é o que mantém a desnormalização honesta. Três
+usos práticos: rodar à noite e guardar quantas linhas divergiram (se o número cresce, algo quebrou);
+rodar antes de fechar o mês, para o relatório sair certo; e rodar depois de qualquer carga de dados, porque
+importação costuma ser o lugar onde a regra é esquecida.</p>
+
+<p>Para ver a diferença de forma (não de tamanho — a tabela tem três itens), os dois planos abaixo
+mostram o mesmo número lido dos dois jeitos. O que muda é a máquina que o banco precisa ligar.</p>
+
+<pre class="term">loja=# explain (analyze, costs off)
+loja-# select total from pedidos where id = 1;
+ Index Scan using pedidos_pkey on pedidos (actual time=0.050..0.076 rows=1.00 loops=1)
+   Index Cond: (id = 1)
+ Execution Time: 0.144 ms
+
+loja=# explain (analyze, costs off)
+loja-# select sum(i.quantidade * i.preco_unitario)
+loja-# from itens_pedido i where i.pedido_id = 1;
+ Aggregate (actual time=0.454..0.458 rows=1.00 loops=1)
+   -&gt;  Bitmap Heap Scan on itens_pedido i (actual time=0.017..0.025 rows=3.00 loops=1)
+         Recheck Cond: (pedido_id = 1)
+         -&gt;  Bitmap Index Scan on itens_pedido_pkey (actual time=0.003..0.004 rows=3.00 loops=1)
+               Index Cond: (pedido_id = 1)
+ Execution Time: 0.483 ms</pre>
+
+<p>Recortei as linhas de <em>Buffers</em> e de planejamento dos dois planos. A leitura do total guardado
+é uma busca por índice e pronto: 0,144 ms. A soma precisa achar os itens do pedido e agregar: 0,483 ms, com
+o nó <code>Aggregate</code> no topo. Com três itens, a diferença é de décimos de milissegundo e não vale
+nada. Com trinta mil itens num relatório de fechamento, ela é a diferença entre um segundo e um minuto — e
+é aí que a coluna guardada se paga.</p>
+
+<p>Vale registrar a lição com o pedido 1 na mão. O total 24.90 não apareceu porque a coluna existe; apareceu
+porque a regra de manutenção não existia. Desnormalizar sem regra é o pior dos dois mundos: você paga o
+custo de guardar (espaço, gatilho, risco) e não recebe a garantia de nada. Com regra, o total guardado é
+tão confiável quanto a soma — e muito mais rápido de ler.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que lia o preço de hoje</p>
+<p>Um relatório de vendas por produto juntava <code>itens_pedido</code> com <code>produtos</code> e
+multiplicava pelo preço atual. No mês do reajuste, o faturamento do mês anterior “aumentou” sozinho. A
+correção foi usar <code>itens_pedido.preco_unitario</code>, que é o retrato do dia. É o exemplo mais comum
+de desnormalização que já existia sem ninguém perceber: quem guarda só a chave do produto e lê o preço na
+hora está misturando história com cadastro.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O total que o gatilho esqueceu de corrigir no delete</p>
+<p>A Ana criou o gatilho só para <code>insert</code>. Canceling um item do pedido, o total ficou alto, e o
+caixa cobrou a mais. O cliente reclamou, o estorno foi manual. Depois disso, o gatilho passou a cobrir
+<code>insert or update or delete</code>, e a consulta de conferência virou rotina diária. Gatilho é código:
+precisa cobrir todos os caminhos, não só o caminho feliz.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A coluna “quantidade de pedidos” da cliente</p>
+<p>A Ana criou <code>clientes.qtd_pedidos</code> para não contar toda vez. Funcionou por dois meses, até
+uma importação inserir pedidos direto na tabela. A coluna virou ficção. A saída foi trocar a coluna por um
+<code>count(*)</code> na consulta — 200 clientes não justificam o risco. Desnormalização com número pequeno
+raramente compensa: o ganho é invisível e o custo de manter é o mesmo.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar</h2>
+
+<p>A primeira compara guardar e calcular nas dimensões que decidem a escolha; a segunda mostra onde os
+mecanismos de coerência ficam guardados no banco.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Guardar o valor ou calcular na consulta</caption>
+<thead><tr><th></th><th>Guardar (desnormalizado)</th><th>Calcular <code>join</code> e <code>sum</code></th></tr></thead>
+<tbody>
+<tr><td>Leitura</td><td>uma linha, um índice</td><td>agrega os itens a cada consulta</td></tr>
+<tr><td>Escrita</td><td>precisa de gatilho ou recálculo</td><td>nada além do item</td></tr>
+<tr><td>Risco</td><td>valor velho, se a regra falhar</td><td>nenhum: sempre o valor atual</td></tr>
+<tr><td>História</td><td>preserva o valor do dia</td><td>perde: mostra o preço de hoje</td></tr>
+<tr><td>Quando usar</td><td>história, caixa, relatório pesado</td><td>tela simples, tabela pequena, conferência</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde a coerência mora no banco</caption>
+<thead><tr><th>Objeto</th><th>O que faz</th><th>Como ver</th></tr></thead>
+<tbody>
+<tr><td>função de gatilho</td><td>recalcula o total a cada item alterado</td><td><code>select proname from pg_proc where proname = 'soma_item'</code></td></tr>
+<tr><td>gatilho</td><td>liga a função aos eventos da tabela</td><td><code>select tgname from pg_trigger where not tgisinternal</code></td></tr>
+<tr><td>coluna gerada</td><td>deriva valor dentro da mesma linha</td><td>não serve para total: depende de outras linhas</td></tr>
+<tr><td>consulta de conferência</td><td>mostra guardado e calculado lado a lado</td><td><code>group by</code> com <code>sum</code>, como no item 4</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare na terceira linha da segunda tabela: a coluna gerada resolve o total do <em>item</em>
+(<code>quantidade * preco</code>), não o total do <em>pedido</em>. O total do pedido depende de outras
+linhas, e a expressão de uma coluna gerada não pode consultar outra tabela. Por isso a solução para ele é
+gatilho ou recálculo — não existe atalho de esquema.</p>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer guardar o valor total do pedido no momento do fechamento, para o relatório do mês não depender
+de recalcular. É uma decisão de história: o total fechado é o que o caixa registrou. O desenho tem duas
+colunas — <code>total</code> e <code>fechado_em</code> — e a regra é que, a partir do fechamento, os itens
+daquele pedido não mudam mais.</p>
+
+<p>Essa regra não é <code>check</code> nem <code>unique</code>: é uma condição que envolve o estado
+anterior da linha e a tabela de itens. No dia a dia, ela é implementada com um gatilho que recusa
+<code>insert</code> em item de pedido fechado. Perceba a simetria: o mesmo mecanismo que mantém o total
+coerente (o gatilho) também protege a história de ser reescrita. Ferramenta boa serve para as duas
+coisas.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta que acha as divergências</p>
+<div class="ex-code">select p.id, p.total,
+  sum(i.quantidade * i.preco_unitario)
+    as soma
+from pedidos p
+  join itens_pedido i
+    on i.pedido_id = p.id
+group by p.id, p.total
+<input data-answer="having"> sum(i.quantidade *
+    i.preco_unitario) &lt;&gt; p.total;</div>
+<p class="ex-dica">Dica: é a cláusula que filtra <em>depois</em> de agrupar, e é a única que pode comparar o
+resultado de um <code>sum()</code> com outra coluna.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Por que o item do pedido guarda
+<code>preco_unitario</code> se o preço já está em <code>produtos</code>?</p>
+<label><input type="radio" name="q1"> porque o banco não consegue juntar duas tabelas numa consulta</label>
+<label><input type="radio" name="q1"> para preservar o preço praticado naquele dia, que não deve mudar com o
+reajuste</label>
+<label><input type="radio" name="q1"> porque <code>produtos.preco</code> não tem índice</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Qual é o risco de guardar o total do pedido sem gatilho
+nem recálculo?</p>
+<label><input type="radio" name="q2"> o banco fica mais lento em toda leitura</label>
+<label><input type="radio" name="q2"> a coluna deixa de aceitar <code>update</code></label>
+<label><input type="radio" name="q2"> o valor guardado envelhece e passa a divergir da soma dos itens</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual consulta mostra se a desnormalização está
+saudável?</p>
+<label><input type="radio" name="q3"> agrupar os pedidos e comparar <code>total</code> com
+<code>sum(quantidade * preco_unitario)</code></label>
+<label><input type="radio" name="q3"> <code>select count(*) from pedidos</code>, que confere se há
+pedidos</label>
+<label><input type="radio" name="q3"> <code>\d pedidos</code>, que mostra as constraints do total</label>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Desnormalizar é repetir um dado de propósito, e os motivos legítimos são três: preservar história,
+acelerar leitura em escala e manter estável um valor que precisa ser o do dia do fato. Preço praticado e
+nome na nota são história; total do pedido é desempenho com obrigação de coerência.</p>
+
+<p>Guardar exige manutenção. As opções são recálculo em lote (simples, com atraso), gatilho (imediato, com
+risco de esquecer um evento e de assustar quem não sabe que ele existe) e não guardar (barato, e a melhor
+escolha quando a leitura é pequena). Em qualquer caso, a consulta que compara guardado e calculado é o
+termômetro — e ela deve rodar sempre, não só no dia do problema.</p>
+
+<h2>Resumo</h2>
+
+<p>Normalização e desnormalização não são inimigas: são ferramentas com custos diferentes. Normalizar
+elimina contradição e cobra <code>join</code>. Desnormalizar entrega leitura rápida e história preservada,
+e cobra um mecanismo de manutenção. A decisão passa por uma pergunta só: <em>este valor representa um
+momento ou um estado atual?</em> Momento se guarda; estado atual se calcula.</p>
+
+<p>Na padaria, o preço do item é momento (o cliente pagou 0.90 e isso não muda), e o total do pedido é
+estado atual que a Ana escolheu guardar para o caixa. O pedido 1 mostrou o preço da escolha malfeita:
+24.90 guardado contra 37.40 somado. Com o recálculo ou o gatilho, o total volta a ser confiável — e o
+trabalho passa a ser manter a regra viva, não consertar o número.</p>
+
+<p>Na próxima aula a Ana encara o problema que vem depois de desenhar: mudar um esquema que já está em
+produção, com dado dentro e gente usando. É o assunto de migrações — e a pergunta “como eu desfaço isso?”
+entra junto.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

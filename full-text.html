@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Busca textual | Guia PostgreSQL</title>
+<meta name="description" content="Busca textual no PostgreSQL: tsvector, tsquery e o dicionário português, o índice GIN, ranking com ts_rank e o que a busca por palavras não resolve.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Busca <span class="hl">textual</span></h1>
+<p class="intro">A Ana colocou uma caixa de busca no site da padaria depois do terceiro cliente perguntar
+se ela tinha receita de pão de queijo. A receita estava publicada, com o título “Pães de queijo mineiro”.
+A cliente digitou <em>pão de queijo</em>, apertou Enter e o site respondeu que não encontrou nada. A Ana
+tentou <code>like '%pão%'</code> no banco e viu a mesma coisa: uma linha só, e não era a do pão de queijo.
+Nesta aula ela descobre que procurar <em>palavras</em> não é a mesma coisa que procurar <em>letras</em> —
+e que o PostgreSQL tem um mecanismo inteiro para isso, com dicionário, índice e nota de relevância.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que o <code>LIKE</code> não acha “pães” quando você procura “pão”.</li>
+  <li>O que são <code>tsvector</code>, <code>tsquery</code> e o operador de casamento entre os dois.</li>
+  <li>O que o dicionário português faz: corta a palavra na raiz e joga fora as palavras vazias.</li>
+  <li>As três funções que transformam texto em pergunta: <code>to_tsquery</code>,
+  <code>plainto_tsquery</code> e <code>websearch_to_tsquery</code>.</li>
+  <li>Por que o índice de busca textual é GIN e não B-tree.</li>
+  <li>Como ordenar o resultado por relevância com <code>ts_rank</code>.</li>
+  <li>O que a busca textual <em>não</em> resolve: acento digitado errado, erro de digitação e sinônimo.</li>
+</ul>
+</div>
+
+<h2>1. A cena: “pão” não acha “pães”</h2>
+
+<p>O <code>LIKE</code> compara letra por letra, na ordem. Quando a Ana escreve
+<code>where titulo ilike '%pão%'</code>, ela está pedindo: “me dê as linhas em que aparecem, nesta ordem,
+as letras p, ã, o”. O título <em>Pães de queijo mineiro</em> tem p, ã, e, s — não tem o. Então não casa. E
+não é só o plural: <em>queijo</em> e <em>queijos</em>, <em>assar</em> e <em>assado</em>, <em>doce</em> e
+<em>docinho</em> têm o mesmo problema.</p>
+
+<p>A pessoa que digita na caixa de busca não pensa em letras. Ela pensa em coisas: pão, queijo, bolo. Se
+ela digita “pão”, quer a receita que fala de pão, esteja escrita no singular, no plural, no aumentativo ou
+no meio de uma frase. O que a busca precisa comparar, então, não é o texto como ele está escrito, e sim a
+lista de <strong>palavras</strong> que ele contém — e, melhor ainda, a raiz de cada palavra, porque é a
+raiz que carrega o sentido.</p>
+
+<p>É isso que a busca textual do PostgreSQL faz, e ela é bem mais velha do que parece: está no banco desde
+a versão 8.3, em 2008. O caminho tem três etapas, sempre as mesmas: transformar o texto em uma lista de
+raízes, transformar a pergunta em uma lista de raízes, e comparar as duas listas. As próximas seções
+mostram cada etapa com o banco respondendo de verdade.</p>
+
+<h2>2. As peças: documento, lexema, dicionário</h2>
+
+<p>Cinco nomes novos, e nenhum deles é difícil se você pensar na analogia do fichário. A padaria tem um
+fichário de receitas; cada ficha tem um título. Em vez de procurar a palavra escrita na ficha, você
+mantém um índice remissivo: “pão → fichas 1, 3; queijo → fichas 3, 7”. A busca textual é esse índice,
+mantido pelo banco.</p>
+
+<dl class="anatomy">
+<dt>documento</dt>
+<dd>O texto que você quer procurar: o título de uma receita, a descrição de um produto, o corpo de um
+artigo. No banco, é uma coluna de texto (ou duas colunas concatenadas).</dd>
+<dt>dicionário</dt>
+<dd>O conjunto de regras que sabe o que é uma palavra em português: quais palavras ignorar
+(<code>de</code>, <code>da</code>, <code>o</code>) e como reduzir cada uma à raiz.</dd>
+<dt>lexema</dt>
+<dd>A raiz que sobra depois do corte. <code>pão</code> e <code>pães</code> viram o mesmo lexema
+<code>pã</code>. É por isso que a busca acha o plural.</dd>
+<dt>tsvector</dt>
+<dd>O documento já processado: uma lista ordenada de lexemas, cada um com as posições em que aparece no
+texto.</dd>
+<dt>tsquery</dt>
+<dd>A pergunta processada, no mesmo formato. É a lista de lexemas que você quer encontrar, com os
+operadores de <em>e</em>, <em>ou</em> e <em>não</em>.</dd>
+<dt>ranking</dt>
+<dd>Uma nota para cada linha que casou, dizendo o quão bem ela responde à pergunta. Serve para ordenar:
+o resultado mais parecido primeiro.</dd>
+</dl>
+
+<p>Repare no que isso muda em relação ao <code>LIKE</code>. O <code>LIKE</code> não tem opinião nenhuma:
+ele compara símbolos. A busca textual tem opinião — ela sabe que “pães” e “pão” são a mesma ideia, e que
+“de” não é ideia nenhuma. Essa opinião vem do dicionário, e é o assunto da seção 4.</p>
+
+<h2>3. O tsvector: o texto visto por dentro</h2>
+
+<p>Vamos ver a transformação acontecer. A caixa abaixo cria três receitas da padaria e mostra, ao lado de
+cada título, o <code>tsvector</code> que o banco monta a partir dele. A consulta inicial usa
+<code>ilike</code>, como a Ana fez; o resultado é uma linha.</p>
+
+<div class="trypg" data-goal="texto:'queij':3;;texto:(2 rows)">
+  <p class="try-task">Troque o filtro por <code>ilike</code> por uma comparação de busca textual, de modo
+  que a consulta também encontre <strong>Pães de queijo mineiro</strong>. O painel tem de mostrar as duas
+  receitas de pão.</p>
+<pre class="sql">create table receitas (
+  id serial primary key,
+  titulo text not null);
+
+insert into receitas (titulo) values
+  ('Pão de fermentação natural'),
+  ('Pães de queijo mineiro'),
+  ('Bolo de fubá da vó');
+
+select titulo,
+       to_tsvector('portuguese',
+                   titulo) as vetor
+from receitas
+where titulo ilike '%pão%'
+order by id;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3
+titulo                     | vetor
+---------------------------+-------------------------------
+Pão de fermentação natural | 'ferment':3 'natural':4 'pã':1
+(1 row)
+</pre>
+<pre class="solucao">create table receitas (
+  id serial primary key,
+  titulo text not null);
+
+insert into receitas (titulo) values
+  ('Pão de fermentação natural'),
+  ('Pães de queijo mineiro'),
+  ('Bolo de fubá da vó');
+
+select titulo,
+       to_tsvector('portuguese',
+                   titulo) as vetor
+from receitas
+where to_tsvector('portuguese',
+                  titulo) &#64;&#64;
+      to_tsquery('portuguese', 'pão')
+order by id;</pre>
+</div>
+
+<p>Leia a coluna <code>vetor</code> da primeira linha: <code>'ferment':3 'natural':4 'pã':1</code>. Isso
+quer dizer: o lexema <code>ferment</code> está na posição 3, <code>natural</code> na 4 e <code>pã</code>
+na 1. O <code>to_tsvector</code> cortou <em>fermentação</em> na raiz, deixou <em>natural</em> inteira
+porque a raiz dela é ela mesma, e jogou fora o <em>de</em>, que é palavra vazia.</p>
+
+<p>As posições parecem enfeite e não são. Elas existem para que o banco consiga responder “estas palavras,
+nesta ordem” — a busca por frase, que a seção 5 mostra com o operador certo. Também é por causa delas que
+um lexema pode aparecer mais de uma vez na lista: numa receita em que “queijo” aparece duas vezes, o vetor
+mostra <code>'queij':3,9</code>, com as duas posições separadas por vírgula.</p>
+
+<p>Duas coisas importantes sobre esse vetor. A primeira: ele é <strong>derivado</strong> do texto. Se você
+mudar o título, o vetor antigo não se atualiza sozinho — você precisa recalculá-lo (a seção 6 mostra como
+o banco mantém isso em dia). A segunda: ele é <strong>menor</strong> que o texto, porque guarda raízes em
+vez de palavras e não guarda as palavras vazias. Um tsvector de um texto grande pode ocupar menos espaço
+que o próprio texto, o que é uma vantagem discreta de quem trabalha com busca.</p>
+
+<h2>4. O dicionário decide o que sobra</h2>
+
+<p>O primeiro argumento de <code>to_tsvector</code> é o nome do dicionário: a <em>text search
+configuration</em>. Escrever <code>'portuguese'</code> ali não é enfeite, é a diferença entre uma busca que
+entende português e uma que não entende nada. A sessão abaixo é do próprio painel, com uma configuração
+portuguesa, e mostra as duas palavras da padaria lado a lado:</p>
+
+<pre class="term">pao    | paes   | frase
+-------+--------+-----------------
+'pã':1 | 'pã':1 | 'pã':1 'queij':3
+(1 row)</pre>
+
+<p>Três informações em uma linha. A primeira: <code>pão</code> e <code>pães</code> produzem o mesmo
+lexema, <code>pã</code> — é isso que faz a busca achar o plural sem você escrever regra nenhuma. A
+segunda: o <em>de</em> da frase desapareceu, porque é uma palavra vazia (o nome técnico é
+<em>stopword</em>), e manter palavras vazias no índice só ocuparia espaço. A terceira: as posições ficaram
+1 e 3, e não 1 e 2, porque o <em>de</em> ocupou a posição 2 antes de ser descartado — o banco preserva a
+posição original de cada palavra.</p>
+
+<p>Se você trocar <code>'portuguese'</code> por <code>'simple'</code>, o banco para de cortar raiz e para
+de ignorar palavras vazias: ele só separa o texto em pedaços. <code>'simple'</code> serve para guardar
+código, nome próprio, número de nota fiscal — texto em que cortar a palavra faria estrago. Já o
+<code>'english'</code> aplica as regras do inglês ao seu texto em português: ele vai comer o final de
+algumas palavras de um jeito que não é o nosso, e a busca fica esquisita. A regra prática é simples: o
+dicionário tem de ser o idioma do texto.</p>
+
+<p>Um detalhe que surpreende: o dicionário <code>'portuguese'</code> não está nos arquivos do banco, está
+compilado no PostgreSQL. Não há nada para instalar, e ele não aparece em <code>pg_available_extensions</code>
+— é por isso que a busca textual funciona no painel do guia, onde nenhuma extensão está disponível. As
+extensões entram na conversa na aula de Extensões, quando você quiser procurar ignorando acento.</p>
+
+<h2>5. A pergunta também vira tsvector</h2>
+
+<p>Do lado da pergunta existe uma função para cada jeito de perguntar, e a escolha errada produz um erro
+que parece maior do que é. A caixa abaixo reproduz o erro mais comum de quem começa: passar uma frase
+inteira para o <code>to_tsquery</code>, que espera uma expressão com operadores.</p>
+
+<div class="trypg" data-goal="texto:Pão de queijo mineiro;;texto:(1 row)">
+  <p class="try-task">Conserte a busca para que a frase <em>pão de queijo</em>, digitada como uma pessoa
+  digitaria, encontre a receita. A saída tem de trazer o pão de queijo mineiro.</p>
+<pre class="sql">create table receitas (
+  id serial primary key,
+  titulo text not null);
+
+insert into receitas (titulo) values
+  ('Pão de queijo mineiro'),
+  ('Bolo de fubá da vó');
+
+select titulo
+from receitas
+where to_tsvector('portuguese',
+                  titulo)
+      &#64;&#64; to_tsquery('portuguese',
+                 'pão de queijo');</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+ERROR:  syntax error in tsquery: "pão de queijo"
+</pre>
+<pre class="solucao">create table receitas (
+  id serial primary key,
+  titulo text not null);
+
+insert into receitas (titulo) values
+  ('Pão de queijo mineiro'),
+  ('Bolo de fubá da vó');
+
+select titulo
+from receitas
+where to_tsvector('portuguese',
+                  titulo)
+      &#64;&#64; plainto_tsquery(
+                    'portuguese',
+                    'pão de queijo');</pre>
+</div>
+
+<p>A mensagem <code>syntax error in tsquery: "pão de queijo"</code> não quer dizer que a busca está
+quebrada: quer dizer que o <code>to_tsquery</code> recebeu uma frase onde esperava uma expressão. Ele é o
+jeito <em>programático</em> de montar a pergunta, com os operadores escritos por você. Para texto que veio
+de uma pessoa, existem duas funções mais gentis, e a diferença entre elas é o que cada uma faz com o que
+não entende:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As funções que transformam texto em pergunta</caption>
+<thead><tr><th>Função</th><th>O que faz com a entrada</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>to_tsquery</code></td><td>Só aceita a sintaxe de operadores: <code>pão &amp; queijo</code>, <code>pão | bolo</code>, <code>!doce</code></td><td>Pergunta montada pelo seu código</td></tr>
+<tr><td><code>plainto_tsquery</code></td><td>Junta todas as palavras com “e”: <code>pão de queijo</code> vira <code>'pã' &amp; 'queij'</code></td><td>Caixa de busca simples</td></tr>
+<tr><td><code>websearch_to_tsquery</code></td><td>Entende aspas para frase e menos para excluir, como um site de busca</td><td>Caixa de busca que aceita <code>"pão de queijo"</code> e <code>-doce</code></td></tr>
+<tr><td><code>phraseto_tsquery</code></td><td>Exige as palavras na ordem, usando as posições do vetor</td><td>Busca por trecho exato de frase</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Existe um atalho perigoso que vale conhecer: o PostgreSQL aceita um texto solto do lado esquerdo do
+<code>&#64;&#64;</code>, como em <code>'Pão de queijo' &#64;&#64; plainto_tsquery('portuguese', 'pão de
+queijo')</code>. A resposta é <code>f</code>, mesmo sendo a mesma frase, porque nesse atalho o banco usa o
+dicionário padrão do servidor — e aqui ele é o inglês, como mostra o
+<code>show default_text_search_config</code>. O jeito previsível é sempre escrever
+<code>to_tsvector('portuguese', coluna)</code> do lado esquerdo. Quem cai nesse atalho passa meia hora
+achando que a busca está quebrada.</p>
+
+<p>Os operadores do <code>to_tsquery</code> são quatro, e valem também dentro dos outros jeitos de
+perguntar. <code>&amp;</code> é “e”: as duas palavras têm de estar no documento. <code>|</code> é “ou”:
+basta uma. <code>!</code> é “não”: a palavra não pode estar lá. E o <code>:*</code> no fim de uma palavra
+pede prefixo — <code>quei:*</code> casa com <code>queij</code>, o que é ótimo para busca enquanto a pessoa
+digita. Repare que <code>&amp;</code> no SQL não é o <code>and</code> do SQL: um é operador de texto, o
+outro é operador lógico de condições.</p>
+
+<h2>6. O índice que faz a busca valer a pena</h2>
+
+<p>A consulta da seção 3 funciona, mas faz o banco recalcular o <code>to_tsvector</code> de cada linha a
+cada execução. Com três receitas ninguém nota; com trezentas mil, é a diferença entre instantâneo e
+inutilizável. O conserto é o índice — e aqui aparece uma novidade: o índice de busca textual não é
+B-tree. Ele é <strong>GIN</strong>, de <em>generalized inverted index</em>, o índice invertido que guarda
+cada lexema apontando para as linhas em que ele aparece. Um B-tree guarda um valor por linha; um vetor de
+texto tem dezenas de valores, e é o GIN que sabe lidar com isso.</p>
+
+<div class="trypg" data-goal="texto:Bitmap Index Scan;;texto:receitas_busca_idx">
+  <p class="try-task">Crie o índice de busca textual sobre a expressão <code>to_tsvector('portuguese',
+  texto)</code>, atualize as estatísticas com <code>analyze</code> e rode o plano de novo: o banco tem de
+  parar de varrer a tabela inteira.</p>
+<pre class="sql">create table receitas (
+  id serial primary key,
+  texto text not null);
+
+insert into receitas (texto)
+select 'pão francês quentinho'
+from generate_series(1, 300);
+
+update receitas set texto =
+  'bolo de chocolate'
+where id &lt;= 5;
+
+explain select id from receitas
+where to_tsvector('portuguese',
+                  texto) &#64;&#64;
+      to_tsquery('portuguese',
+                 'chocolate');</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 300
+UPDATE 5
+QUERY PLAN
+----------------------------------------------------------------------------------
+Seq Scan on receitas  (cost=0.00..343.38 rows=6 width=4)
+  Filter: (to_tsvector('portuguese'::regconfig, texto) &#64;&#64; '''chocolat'''::tsquery)
+(2 rows)
+</pre>
+<pre class="solucao">create table receitas (
+  id serial primary key,
+  texto text not null);
+
+insert into receitas (texto)
+select 'pão francês quentinho'
+from generate_series(1, 300);
+
+update receitas set texto =
+  'bolo de chocolate'
+where id &lt;= 5;
+
+create index receitas_busca_idx
+  on receitas using gin
+     (to_tsvector('portuguese',
+                  texto));
+analyze receitas;
+
+explain select id from receitas
+where to_tsvector('portuguese',
+                  texto) &#64;&#64;
+      to_tsquery('portuguese',
+                 'chocolate');</pre>
+</div>
+
+<p>O plano antes do índice é <code>Seq Scan on receitas</code>: o banco leu as trezentas linhas e testou a
+condição em cada uma. Depois do índice, aparece <code>Bitmap Index Scan on receitas_busca_idx</code>,
+seguido de um <code>Bitmap Heap Scan</code> que busca só as linhas apontadas. Repare na linha
+<code>Recheck Cond</code>: o GIN pode devolver candidatos a mais, e o banco reconfere a condição na linha
+— é assim que um índice invertido trabalha, e é por isso que ele é chamado de “bitmap”.</p>
+
+<p>Um cuidado que economiza horas: o índice é sobre uma <em>expressão</em>, então a consulta tem de usar a
+mesma expressão, com o mesmo dicionário. Se o índice foi criado com <code>'portuguese'</code> e a consulta
+usa <code>'simple'</code>, o planejador não reconhece e não usa o índice — e você jura que ele está
+quebrado. O jeito que evita esse tipo de erro é guardar o vetor numa coluna gerada:</p>
+
+<pre class="file" data-file="esquema.sql">alter table receitas
+  add column busca tsvector
+  generated always as (to_tsvector(
+    'portuguese',
+    coalesce(titulo, '') || ' ' ||
+    coalesce(texto, ''))) stored;
+
+create index receitas_busca_idx
+  on receitas using gin (busca);</pre>
+
+<p>Com a coluna gerada, o banco mantém o vetor sozinho a cada <code>insert</code> ou
+<code>update</code>: você escreve o título e ele atualiza a lista de lexemas. A consulta passa a ser
+<code>where busca &#64;&#64; plainto_tsquery('portuguese', 'pão')</code>, curta e legível, e o índice é
+sobre a coluna — sem expressão para repetir e sem chance de divergir. O custo é espaço em disco: o vetor é
+gravado. Na maioria dos casos vale a pena.</p>
+
+<h2>7. Ordenar por relevância</h2>
+
+<p>Quando a busca devolve três linhas, a ordem importa: quem procurou “pão” quer o pão na frente. O
+PostgreSQL calcula uma nota de relevância com <code>ts_rank</code>, que leva em conta quantas vezes o
+lexema aparece e a que distância as palavras estão umas das outras. A sessão abaixo mostra a nota de cada
+receita que casou com a palavra “pão”:</p>
+
+<pre class="term">id | titulo                               |        nota
+---+--------------------------------------+------------
+ 4 | Pão francês, pão de leite e pão doce | 0.082745634
+ 1 | Pão de fermentação natural           |  0.06079271
+ 3 | Pão de queijo mineiro                |  0.06079271
+(3 rows)</pre>
+
+<p>A linha que fala de pão três vezes ganhou nota maior. As duas que falam uma vez empataram, e é por isso
+que a consulta termina com <code>order by nota desc, id</code>: a segunda coluna da ordenação garante que o
+resultado não mude de ordem entre uma execução e outra quando as notas empatam — sem ela, o banco pode
+devolver os empatados em qualquer ordem.</p>
+
+<p>Os números do <code>ts_rank</code> não têm unidade e não valem para comparar buscas diferentes; valem
+para ordenar as linhas de uma mesma busca. Se você quiser dar mais peso ao título do que ao corpo do texto,
+existe <code>setweight</code>: ele marca cada vetor com uma letra (A é o mais importante, D o menos) e a
+nota respeita isso. E se a sua pergunta for uma frase, <code>ts_rank_cd</code> usa a proximidade entre as
+palavras, o que costuma ser melhor para busca por trecho. O conselho honesto: comece com
+<code>ts_rank</code> e só complique quando alguém reclamar do resultado.</p>
+
+<h2>8. O que a busca textual não resolve</h2>
+
+<p>Vale saber onde a ferramenta termina, porque metade das reclamações de busca são de coisas que ela não
+se propõe a fazer. A tabela abaixo é o mapa dos limites, com o que resolve cada um:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O problema, o que a busca textual faz e o que fica faltando</caption>
+<thead><tr><th>A pessoa digita</th><th>O que acontece</th><th>O que resolve</th></tr></thead>
+<tbody>
+<tr><td><code>pao</code> (sem acento)</td><td>Não acha nada: <code>pao</code> e <code>pã</code> são lexemas diferentes</td><td>Extensão <code>unaccent</code>, ou uma coluna extra sem acento</td></tr>
+<tr><td><code>páo</code> (letra trocada)</td><td>Não acha nada: busca textual não adivinha erro de digitação</td><td>Índice de trigramas (extensão <code>pg_trgm</code>)</td></tr>
+<tr><td><code>quei</code> (incompleto)</td><td>Só acha com <code>quei:*</code>, porque o lexema é <code>queij</code></td><td>O prefixo <code>:*</code> na pergunta</td></tr>
+<tr><td><code>broa</code> para achar “pão de milho”</td><td>Não acha: são palavras diferentes</td><td>Dicionário de sinônimos, montado por você</td></tr>
+<tr><td><code>ão de qu</code> (pedaço no meio)</td><td>Não acha: o índice guarda palavras, não pedaços</td><td><code>LIKE '%…%'</code> ou trigramas</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Duas dessas linhas voltam em outras aulas. As extensões <code>unaccent</code> e <code>pg_trgm</code> são
+o caminho normal para acento e erro de digitação, e a aula de Extensões explica por que elas não estão
+disponíveis no painel do guia — o motor daqui é um PostgreSQL de verdade, mas sem os pacotes extras
+instalados. Já o dicionário de sinônimos é trabalho de conteúdo: alguém precisa decidir que “broa” e “pão
+de milho” são a mesma coisa, e nenhum banco adivinha isso.</p>
+
+<p>Uma alternativa caseira, que funciona em qualquer lugar e vale conhecer: guardar uma segunda coluna com
+o texto “normalizado” — sem acento, em minúsculas — e indexar a busca sobre ela. Custa uma coluna e uma
+função de limpeza na aplicação, e resolve o caso do acento sem extensão nenhuma. É feio, é honesto e é o
+que muita padaria digital faz.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A busca acha no título e não no texto da receita</p>
+<p>A Ana indexou só o título e passou a receber reclamação de que a busca não encontra “fermentação”, que
+está no corpo da receita. O índice tem de ser sobre tudo o que a busca deve cobrir. A forma organizada é a
+coluna gerada da seção 6, concatenando título e texto com um espaço no meio — e cuidado com o
+<code>NULL</code>: <code>titulo || ' ' || texto</code> devolve <code>NULL</code> se qualquer um dos dois
+for nulo, e a linha inteira sai do índice sem avisar. O <code>coalesce</code> em volta de cada coluna
+resolve.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Criei o índice e o plano continua Seq Scan</p>
+<p>Três causas, quase sempre uma delas. A tabela é pequena e o planejador prefere varrer — com trezentas
+linhas, varrer é mais barato que consultar índice, e isso está certo. A expressão não bate: o índice usa
+<code>'portuguese'</code> e a consulta usa <code>'simple'</code>, ou o índice é sobre <code>to_tsvector(texto)</code>
+e a consulta é sobre <code>busca</code>. Ou faltou <code>analyze</code>: sem estatísticas, o planejador
+estima mal as linhas que vão casar e escolhe o caminho errado. Antes de acusar o índice, rode os três
+testes na ordem.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A busca do site demora e o banco está calmo</p>
+<p>O tempo está no lugar errado: a aplicação monta a consulta com o texto do usuário concatenado direto,
+e o banco recalcula o vetor de cada linha a cada tecla digitada. A correção é de arquitetura: a busca deve
+usar o índice, e não a expressão solta. Se o plano mostra <code>Seq Scan</code> com
+<code>to_tsvector(...)</code> no filtro, é sinal de que a expressão do índice e a da consulta não são
+idênticas — ou de que o índice não existe naquela tabela em produção, o que acontece mais do que se
+admite.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>'pã':1 'queij':3</code> quer dizer?</p>
+<label><input type="radio" name="q1"> que a linha 1 tem 3 queijos</label>
+<label><input type="radio" name="q1"> que o lexema <code>pã</code> está na posição 1 e <code>queij</code> na 3</label>
+<label><input type="radio" name="q1"> que a busca achou 1 linha em 3</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Qual índice serve para uma coluna <code>tsvector</code>?</p>
+<label><input type="radio" name="q2"> B-tree, como em qualquer coluna de texto</label>
+<label><input type="radio" name="q2"> hash</label>
+<label><input type="radio" name="q2"> GIN, o índice invertido</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual é a diferença entre <code>to_tsquery</code> e
+<code>plainto_tsquery</code>?</p>
+<label><input type="radio" name="q3"> o primeiro só aceita a sintaxe de operadores; o segundo trata a entrada como texto solto e liga as palavras com “e”</label>
+<label><input type="radio" name="q3"> o primeiro é mais rápido e o segundo é mais preciso</label>
+<label><input type="radio" name="q3"> o segundo só funciona com o dicionário <code>simple</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<p>A busca do site precisa achar as receitas que falam de “pão de queijo”, com a pergunta vinda de uma
+pessoa. Falta o operador que compara o vetor do documento com a pergunta.</p>
+<div class="ex-code">select titulo from receitas
+where to_tsvector('portuguese', titulo) <input data-answer="&#64;&#64;"> plainto_tsquery('portuguese', 'pão de queijo');</div>
+<p class="ex-dica">Dica: são dois caracteres iguais, sem espaço entre eles. É o operador de casamento da
+busca textual — não confunda com o <code>=</code> da comparação comum.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Busca textual compara <em>palavras</em>, não letras. O <code>to_tsvector</code> transforma um texto numa
+lista de lexemas com posições — <code>'ferment':3 'natural':4 'pã':1</code> — e o dicionário
+<code>'portuguese'</code> é quem decide que <em>pão</em> e <em>pães</em> viram o mesmo <code>pã</code> e que
+<em>de</em> é palavra vazia. A pergunta segue o mesmo caminho: <code>plainto_tsquery</code> para texto
+digitado por gente, <code>to_tsquery</code> quando você monta a expressão com <code>&amp;</code>,
+<code>|</code>, <code>!</code> e <code>:*</code>.</p>
+
+<p>O casamento é feito pelo operador <code>&#64;&#64;</code>, e é ele que vai no <code>WHERE</code>. Para
+não recalcular o vetor a cada consulta, crie um índice <strong>GIN</strong> sobre
+<code>to_tsvector('portuguese', texto)</code> — ou, melhor, guarde o vetor numa coluna gerada e indexe a
+coluna, para a expressão do índice e a da consulta nunca divergirem. O plano deixa de ser
+<code>Seq Scan</code> e passa a mostrar <code>Bitmap Index Scan</code>.</p>
+
+<p>Para ordenar por relevância, <code>ts_rank</code> dá uma nota sem unidade, que vale para comparar linhas
+de uma mesma busca e nunca buscas diferentes; ordene por ela e por mais alguma coluna, para o empate não
+dançar. E lembre dos limites: acento errado, letra trocada e sinônimo ficam de fora — acento e erro de
+digitação pedem extensão (<code>unaccent</code>, <code>pg_trgm</code>), e sinônimo pede decisão humana. Na
+próxima aula, a Ana divide a tabela de pedidos em pedaços para o relatório do fim do ano parar de demorar.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

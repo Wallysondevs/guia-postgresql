@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FK violada | Guia PostgreSQL</title>
+<meta name="description" content="FK violada no PostgreSQL: ler a mensagem com DETAIL, a ordem das inserções, o delete bloqueado e o ON DELETE CASCADE, com o SQL rodando de verdade.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>FK <span class="hl">violada</span></h1>
+<p class="intro">A Ana tentou lançar um pedido para o cliente 99 e o banco recusou: <em>insert or update on
+table "pedidos" violates foreign key constraint</em>, com um <code>DETAIL</code> dizendo que a chave 99 não
+existe em <code>clientes</code>. A chave estrangeira é a regra que amarra as tabelas: um pedido só pode
+apontar para um cliente que existe. É ela que faz o banco recusar dado órfão — e é ela que explica por que a
+ordem das inserções importa, por que às vezes não dá para apagar um cliente e por que apagar um pedido leva os
+itens junto.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Ler <code>violates foreign key constraint</code> e o <code>DETAIL</code> com a chave que não existe.</li>
+  <li>Por que a ordem das inserções importa e como descobrir a ordem certa.</li>
+  <li>Por que o <code>DELETE</code> do pai falha e o que é <code>ON DELETE CASCADE</code>.</li>
+  <li>O que a FK <em>não</em> cria sozinha (o índice da coluna filha).</li>
+  <li>Como consertar: dado, ordem ou regra.</li>
+  <li>Como ler a mesma violação quando ela aparece no <code>UPDATE</code>.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o pedido do cliente 99</h2>
+
+<p>O caixa da padaria registra o pedido em duas etapas: primeiro identifica o cliente, depois lança os itens.
+Num sábado movimentado, o operador digitou <code>99</code> no campo do cliente — um código de teste que ficou
+no lugar do verdadeiro. O <code>INSERT</code> foi recusado e o pedido não entrou. Se tivesse entrado, o
+relatório de vendas teria um pedido sem dono, e ninguém saberia para quem entregar.</p>
+
+<p>Isso é integridade referencial: a garantia de que toda referência aponta para algo que existe. Ela é
+declarada no filho (<code>pedidos.cliente_id</code>) e aponta para a chave do pai
+(<code>clientes.id</code>). O banco verifica a cada escrita, e a verificação é barata porque o pai tem índice
+— no caso, a chave primária.</p>
+
+<p>Repare que a regra não impede o erro de digitação; ela impede que o erro vire dado. O operador continua
+podendo digitar 99, e é bom que possa: quem valida a existência do cliente é o banco, com a verdade do
+momento. Um formulário que só confere no navegador estaria sempre um pouco atrasado em relação à tabela.</p>
+
+<h2>2. O que a chave estrangeira protege</h2>
+
+<p>Cinco peças aparecem juntas quando o assunto é FK, e vale separá-las antes de olhar a mensagem. A regra tem
+nome, tem colunas dos dois lados e tem um comportamento na hora de apagar ou atualizar o pai.</p>
+
+<dl class="anatomy">
+<dt><code>REFERENCES</code></dt>
+<dd>A declaração de para onde a coluna aponta: <code>cliente_id int references clientes (id)</code>. Sem ela,
+a coluna é só um número; com ela, é uma ligação.</dd>
+<dt>coluna filha</dt>
+<dd>A que guarda a referência (<code>pedidos.cliente_id</code>). É nela que o valor precisa existir do outro
+lado.</dd>
+<dt>chave do pai</dt>
+<dd>A coluna referenciada (<code>clientes.id</code>). Precisa ser única ou chave primária — sem isso, o banco
+não saberia qual linha é “a certa”.</dd>
+<dt><code>ON DELETE</code></dt>
+<dd>O que fazer quando o pai é apagado: recusar (padrão), apagar os filhos em cascata
+(<code>CASCADE</code>) ou deixá-los sem pai (<code>SET NULL</code>).</dd>
+<dt>órfão</dt>
+<dd>Uma linha filha apontando para um pai que não existe. A FK existe para tornar o órfão impossível — e é
+por isso que ela também aparece na hora de apagar.</dd>
+</dl>
+
+<p>No banco da padaria há duas FKs em <code>itens_pedido</code> e uma em <code>pedidos</code>. As três apontam
+para chaves primárias, e só a de <code>pedido_id</code> tem <code>ON DELETE CASCADE</code>: apagar um pedido
+apaga os itens dele, porque um item sem pedido não faz sentido. Já <code>produto_id</code> não tem cascata —
+apagar um produto que já foi vendido precisa ser uma decisão de gente, não um efeito colateral.</p>
+
+<h2>3. A mensagem: chave que não existe</h2>
+
+<p>A mensagem tem duas linhas, e cada uma responde a uma pergunta diferente. A primeira diz em qual tabela e
+qual constraint falhou; a segunda, qual valor foi procurado e em qual tabela ele deveria estar. Não há caret,
+porque o problema não é a escrita do comando.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select count(*) from pedidos=5">
+  <p class="try-task">O pedido aponta para o cliente 99, que não existe. Rode, leia o <code>DETAIL</code> e
+  lance o pedido para um cliente de verdade: a tabela tem de ficar com cinco pedidos.</p>
+<pre class="sql">insert into pedidos
+  (cliente_id, total)
+values (99, 10.00);</pre>
+<pre class="out">
+ERROR:  insert or update on table "pedidos" violates foreign key constraint "pedidos_cliente_id_fkey"
+DETAIL:  Key (cliente_id)=(99) is not present in table "clientes".
+</pre>
+<pre class="solucao">insert into pedidos
+  (cliente_id, total)
+values (1, 10.00);</pre>
+</div>
+
+<p>O <code>DETAIL</code> é preciso: <code>Key (cliente_id)=(99) is not present in table "clientes"</code>. Ele
+diz a coluna, o valor e a tabela onde o valor deveria existir. Com isso, a conferência é uma consulta só:
+<code>select * from clientes where id = 99</code>, que devolve zero linhas. O problema está no número que você
+mandou, não na tabela <code>pedidos</code>.</p>
+
+<p>Um detalhe de nomenclatura que confunde: a mesma mensagem serve para <code>INSERT</code> e para
+<code>UPDATE</code>, e por isso o texto começa com “insert or update on table”. Se você fez um
+<code>UPDATE</code> mudando o <code>cliente_id</code> para 99, a mensagem é idêntica — e o conserto também: o
+valor novo precisa existir no pai.</p>
+
+<h2>4. A ordem das inserções</h2>
+
+<p>Como o banco confere na hora da escrita, a ordem importa: o pai precisa existir antes do filho. Criar um
+pedido para um cliente que ainda não foi cadastrado falha, mesmo que o cliente seja cadastrado na linha
+seguinte do mesmo script. Não é limitação: é a garantia de que, a qualquer instante, ninguém encontra um
+pedido órfão.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select count(*) from pedidos=5;;valor:select count(*) from clientes=4">
+  <p class="try-task">O script cria o pedido antes do cliente. Rode, veja o erro e troque a ordem: cadastre a
+  Dora primeiro e só então o pedido dela.</p>
+<pre class="sql">insert into pedidos
+  (cliente_id, total)
+values (4, 10.00);
+
+insert into clientes (nome, email)
+values ('Dora', 'dora@loja.test');</pre>
+<pre class="out">
+ERROR:  insert or update on table "pedidos" violates foreign key constraint "pedidos_cliente_id_fkey"
+DETAIL:  Key (cliente_id)=(4) is not present in table "clientes".
+INSERT 0 1
+</pre>
+<pre class="solucao">insert into clientes (nome, email)
+values ('Dora', 'dora@loja.test');
+
+insert into pedidos
+  (cliente_id, total)
+values (4, 10.00);</pre>
+</div>
+
+<p>Na primeira versão, o <code>INSERT</code> do pedido falha e o do cliente funciona — dois comandos, dois
+resultados. Repare que o erro não cancelou o script: cada comando é uma transação própria quando você não abre
+uma. Isso é o que faz uma carga “pela metade” parecer sucesso no fim.</p>
+
+<p>Um <code>INSERT</code> com várias linhas tem o mesmo comportamento, linha por linha: se a terceira violar
+a FK, o comando inteiro é cancelado e nenhuma das anteriores fica. É a diferença entre “a linha falhou” e “o
+comando falhou” — e é por isso que a mensagem de FK nunca diz quantas linhas entraram: quando há erro, a
+resposta é só o erro, e o comando inteiro é descartado.</p>
+
+<p>A ordem natural é a das dependências: primeiro <code>clientes</code> e <code>produtos</code>, depois
+<code>pedidos</code>, depois <code>itens_pedido</code>. Quem carrega backup aprende isso na marra, porque um
+arquivo de restauração fora de ordem falha exatamente aqui. E quem apaga, faz o caminho inverso.</p>
+
+<h2>5. Apagar: quem segura e quem cai junto</h2>
+
+<p>A FK também age no <code>DELETE</code>, e aí a mensagem muda de forma. Em vez de “não existe”, ela diz que
+a linha “é referenciada”: alguém, em outra tabela, aponta para ela. É a proteção contra deixar órfãos para
+trás — e é o motivo pelo qual apagar um cliente com pedidos falha.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from clientes=2;;valor:select count(*) from itens_pedido=2;;texto:DELETE 1">
+  <p class="try-task">O <code>DELETE</code> do cliente 1 falha porque ele tem pedidos. Apague primeiro os
+  pedidos dele e depois o cliente — e veja os itens irem junto por causa da cascata.</p>
+<pre class="sql">delete from clientes where id = 1;</pre>
+<pre class="out">
+ERROR:  update or delete on table "clientes" violates foreign key constraint "pedidos_cliente_id_fkey" on table "pedidos"
+DETAIL:  Key (id)=(1) is still referenced from table "pedidos".
+</pre>
+<pre class="solucao">delete from pedidos
+where cliente_id = 1;
+
+delete from clientes where id = 1;</pre>
+</div>
+
+<p>A saída conta a história em duas linhas. <code>DELETE 2</code> é o primeiro comando apagando os dois pedidos
+do cliente 1 — e, junto com eles, quatro itens, porque <code>itens_pedido.pedido_id</code> tem
+<code>ON DELETE CASCADE</code>. <code>DELETE 1</code> é o cliente. Se você consultar
+<code>itens_pedido</code> depois, sobram 2 itens: os dos pedidos que continuaram existindo.</p>
+
+<p>Se a cascata não existisse, o <code>DELETE</code> do pedido falharia com
+<code>update or delete on table "pedidos" violates foreign key constraint … on table "itens_pedido"</code> —
+o mesmo formato, agora apontando o filho. É o que acontece ao tentar apagar um produto já vendido: a FK de
+<code>produto_id</code> não tem cascata, e o banco segura.</p>
+
+<p>Repare que <code>DELETE 2</code> conta apenas os pedidos: os itens apagados pela cascata não aparecem na
+contagem. É uma pegadinha de conferência — quem apaga dez pedidos esperando “DELETE 10” e recebe “DELETE 10”
+com quarenta itens a menos no banco não vê a diferença no retorno; vê na consulta seguinte. Quando a cascata
+importa, confira a contagem dos filhos antes e depois, na mesma transação.</p>
+
+<p>Vale dizer o que a cascata é: uma decisão de esquema, tomada uma vez e obedecida sempre. Ela não é
+“apagar tudo que parece relacionado”; é “apagar exatamente as linhas cuja coluna aponta para esta”. E ela
+não é reversível: um <code>DELETE</code> no pai leva os filhos sem perguntar.</p>
+
+<h2>6. Cascata, <code>SET NULL</code> e o índice que falta</h2>
+
+<p>Três comportamentos cobrem quase todos os casos. O padrão (<code>NO ACTION</code>) recusa apagar o pai
+enquanto houver filho. O <code>CASCADE</code> apaga os filhos junto. E o <code>SET NULL</code> deixa o filho
+sem referência — útil quando a relação é opcional, como “o pedido foi feito por um cliente que pode ser
+apagado”; nesse caso a coluna filha precisa aceitar <code>NULL</code>.</p>
+
+<pre class="term">ana@notebook:~$ psql -d loja -f restauracao.sql
+psql:restauracao.sql:3: ERROR:  insert or update on table "pedidos" violates foreign key constraint "pedidos_cliente_id_fkey"
+DETAIL:  Key (cliente_id)=(4) is not present in table "clientes".</pre>
+
+<p>Essa transcrição é de um servidor real e mostra o tropeço clássico de restauração: o arquivo carrega os
+pedidos antes dos clientes. O <code>psql:restauracao.sql:3:</code> diz o arquivo e a linha; o
+<code>DETAIL</code> diz qual chave faltou. O conserto é reordenar o arquivo — e é o que o
+<code>pg_dump</code> faz sozinho, ordenando as tabelas por dependência.</p>
+
+<p>Um detalhe que quase ninguém sabe e que dói em produção: o PostgreSQL <strong>não</strong> cria índice
+automático na coluna filha. O pai tem índice (a chave primária), então verificar no <code>INSERT</code> é
+barato. Mas apagar ou atualizar o pai precisa varrer a tabela filha inteira para ver quem aponta para ele — e
+sem índice isso é uma varredura completa. Em <code>pedidos</code>, com quatro linhas, ninguém nota; com
+quatro milhões, o <code>DELETE</code> do cliente vira uma consulta de minutos.</p>
+
+<p>O mesmo vale para a segunda transcrição desta seção: quando outra sessão está com a transação aberta e
+inseriu um pedido daquele cliente, o seu <code>DELETE</code> espera. Depois do <code>COMMIT</code> dela, a FK
+é reavaliada e o erro aparece:</p>
+
+<pre class="term">(na segunda janela)
+loja=# begin;
+BEGIN
+loja=*# insert into pedidos (cliente_id, total) values (1, 10.00);
+INSERT 0 1
+
+(na primeira janela, o delete fica esperando)
+loja=# delete from clientes where id = 1;
+
+(na segunda janela)
+loja=*# commit;
+COMMIT
+
+(na primeira janela)
+ERROR:  update or delete on table "clientes" violates foreign key constraint "pedidos_cliente_id_fkey" on table "pedidos"
+DETAIL:  Key (id)=(1) is still referenced from table "pedidos".</pre>
+
+<p>É o mesmo texto da violação comum, com uma diferença: ele chegou depois de uma espera. Quem só lê o log vê
+um erro; quem olha o relógio vê que o comando ficou bloqueado antes. Bloqueio não é lentidão do banco — é o
+banco esperando alguém terminar para poder responder com segurança.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O cliente que não podia ser apagado</p>
+<p>A Ana quis apagar um cliente que pediu para sair da lista de e-mails. O <code>DELETE</code> falhou porque
+ele tinha pedidos. A saída certa não foi cascata: foi apagar os dados pessoais (nome, e-mail) e manter o
+pedido, que é registro fiscal. FK bem desenhada obriga a pensar nisso antes, não no meio do atendimento.</p>
+</div>
+<div class="cenario">
+<p class="cen-titulo">A carga de itens antes dos pedidos</p>
+<p>Um script de importação carregou <code>itens_pedido</code> antes de <code>pedidos</code> e falhou na
+primeira linha. Reordenar resolveu — e a lição foi escrever a ordem no começo do arquivo, como comentário,
+para o próximo a mexer não repetir o erro.</p>
+</div>
+<div class="cenario">
+<p class="cen-titulo">O produto que sumiu da vitrine</p>
+<p>Alguém apagou um produto antigo e o banco recusou, porque havia itens de pedido apontando para ele. Em vez
+de forçar, o time criou a coluna <code>ativo</code> e passou a desativar em vez de apagar. Histórico de venda
+não se apaga; esconde-se.</p>
+</div>
+
+<h2>8. Como consertar</h2>
+
+<p>O primeiro passo é sempre conferir o valor no pai: <code>select * from clientes where id = 99</code>. Se
+não voltar linha, o valor está errado e o conserto é no dado. Se voltar, o problema é outro — talvez você
+esteja apontando para o pai errado, ou o <code>INSERT</code> do pai ainda não foi confirmado na sua
+transação.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os consertos possíveis para uma FK violada</caption>
+<thead><tr><th>Situação</th><th>Conserto</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td>o valor do pai não existe</td><td>corrigir o valor ou criar o pai antes</td><td>conferir a ordem do
+script</td></tr>
+<tr><td>o pai foi apagado e o filho ficou</td><td>apagar ou reapontar os filhos, depois o pai</td><td>sem
+cascata, é sempre manual</td></tr>
+<tr><td>a relação é opcional</td><td><code>ON DELETE SET NULL</code></td><td>a coluna filha precisa aceitar
+<code>NULL</code></td></tr>
+<tr><td>o filho não faz sentido sem o pai</td><td><code>ON DELETE CASCADE</code></td><td>é irreversível: quem
+apaga o pai leva os filhos</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma quarta opção aparece quando o problema é de desempenho, não de dado: criar índice na coluna filha. Isso
+não muda a regra, mas muda o custo de apagar o pai e de verificar a FK em tabela grande. Em
+<code>pedidos</code>, seria <code>create index pedidos_cliente_id_idx on pedidos (cliente_id)</code>. O banco
+não faz isso por você porque nem toda FK é consultada nos dois sentidos — e índice custa espaço e escrita.</p>
+
+<h2>9. O mapa rápido e o exercício</h2>
+
+<p>Duas frases resumem a família. <code>is not present in table</code> é a FK reclamando de um valor que você
+mandou e não existe no pai. <code>is still referenced from table</code> é a FK reclamando de um
+<code>DELETE</code> ou <code>UPDATE</code> no pai que deixaria filhos órfãos. A primeira é problema de dado
+novo; a segunda, de dado antigo.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde olhar na mensagem de FK</caption>
+<thead><tr><th>O que você procura</th><th>Onde está</th><th>Como usar</th></tr></thead>
+<tbody>
+<tr><td>a tabela filha</td><td>o trecho <code>on table …</code> do erro</td><td>conferir a coluna citada no
+<code>DETAIL</code></td></tr>
+<tr><td>o nome da constraint</td><td>entre aspas, na primeira linha</td><td>achar no <code>\d</code> da
+tabela, em <em>Constraints</em></td></tr>
+<tr><td>a chave que falhou</td><td>o <code>DETAIL</code>, em <code>Key</code></td><td>consultar o pai por esse
+valor</td></tr>
+<tr><td>o sentido do erro</td><td><code>is not present</code> ou <code>is still referenced</code></td><td>
+valor novo inexistente ou pai ainda usado</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício é a parte que a mensagem cobra: o <code>INSERT</code> de um pedido precisa de um cliente que
+exista. Complete o valor que satisfaz a regra.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o INSERT</p>
+<div class="ex-code">insert into pedidos (cliente_id, total)
+values (<input data-answer="1">, 10.00);</div>
+<p class="ex-dica">Dica: é o menor id de <code>clientes</code> — o da Ana. Qualquer valor entre 1 e 3 funciona;
+99 não existe.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>A chave estrangeira amarra o filho ao pai: <code>pedidos.cliente_id</code> precisa existir em
+<code>clientes.id</code>. A violação aparece como <code>insert or update on table … violates foreign key
+constraint …</code>, com <code>DETAIL: Key (coluna)=(valor) is not present in table "pai"</code>. Sem caret:
+o problema é o dado.</p>
+
+<p>No <code>DELETE</code>, a mensagem muda para <code>update or delete on table … violates foreign key
+constraint … on table "filho"</code>, com <code>is still referenced from table</code>. O caminho é apagar ou
+reapontar os filhos primeiro — ou declarar <code>ON DELETE CASCADE</code>, que apaga junto, ou
+<code>SET NULL</code>, que deixa o filho sem pai.</p>
+
+<p>A ordem importa: pais antes dos filhos na inserção, filhos antes dos pais na remoção. E a FK não cria
+índice na coluna filha: verificar no <code>INSERT</code> é barato, mas apagar o pai em tabela grande sem
+índice é varredura completa.</p>
+
+<p>Na próxima aula a regra está toda satisfeita — tipo certo, valor presente, referência existente — e a
+consulta continua lenta. Aí a suspeita muda de lugar: falta de índice, plano ruim, ou algo fora do banco.</p>
+
+<h2>Resumo</h2>
+
+<p>FK garante que a referência aponta para algo que existe. A violação na escrita vem como
+<code>insert or update on table "filho" violates foreign key constraint "nome"</code> com
+<code>DETAIL: Key (coluna)=(valor) is not present in table "pai"</code>. A violação no apagar vem como
+<code>update or delete on table "pai" … on table "filho"</code> com <code>is still referenced from table</code>.</p>
+
+<p>A ordem é pai antes de filho para inserir, filho antes de pai para apagar. <code>ON DELETE CASCADE</code>
+apaga os filhos junto e é irreversível; <code>SET NULL</code> deixa a referência vazia e exige coluna que
+aceite <code>NULL</code>; o padrão recusa e obriga você a decidir.</p>
+
+<p>O PostgreSQL não cria índice na coluna filha automaticamente: quem apaga o pai paga a varredura. E, em
+duas sessões, o <code>DELETE</code> do pai pode esperar a transação do filho terminar para só então falhar —
+o que parece lentidão e é bloqueio.</p>
+
+<p>O conserto começa sempre pela mesma consulta: o valor existe no pai? Se não existe, corrija o dado; se
+existe, o problema é ordem, transação ou regra. E, antes de apagar em produção, decida o que deve acontecer
+com os filhos — a FK só faz cumprir a decisão que você escreveu.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>DETAIL: Key (cliente_id)=(99) is not present in
+table "clientes"</code> quer dizer?</p>
+<label><input type="radio" name="q1"> a coluna <code>cliente_id</code> aceita apenas números
+pares</label>
+<label><input type="radio" name="q1"> não existe cliente com id 99 na tabela
+<code>clientes</code></label>
+<label><input type="radio" name="q1"> o cliente 99 foi apagado e recriado</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Qual é a ordem certa para inserir um pedido e o cliente
+dele?</p>
+<label><input type="radio" name="q2"> pedido primeiro, cliente depois</label>
+<label><input type="radio" name="q2"> tanto faz, o banco reordena sozinho</label>
+<label><input type="radio" name="q2"> cliente primeiro, pedido depois</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que <code>ON DELETE CASCADE</code> faz?</p>
+<label><input type="radio" name="q3"> apaga as linhas filhas quando o pai é apagado</label>
+<label><input type="radio" name="q3"> apaga o pai quando o filho é apagado</label>
+<label><input type="radio" name="q3"> impede qualquer <code>DELETE</code> na tabela</label>
+</div>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

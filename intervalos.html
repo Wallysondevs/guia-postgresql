@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intervalos | Guia PostgreSQL</title>
+<meta name="description" content="Contas com tempo no PostgreSQL: somar dias a uma data, subtrair datas, intervalos, age(), date_trunc e o fuso que muda o resultado da conta.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Intervalos</span></h1>
+<p class="intro">A Ana precisa responder três perguntas que parecem simples e não são: quando vence a
+garantia de sete dias de cada pedido, quantos dias separam o primeiro pedido do último, e que horas eram
+aqui quando o pedido foi feito em São Paulo. Cada uma delas envolve um tipo diferente de conta com tempo, e
+o PostgreSQL trata data, instante e duração como três coisas distintas — misturar as três é a origem da
+maioria dos relatórios de data errados. Nesta aula a Ana soma, subtrai e converte, e vê o fuso horário
+mudar o número que aparece na tela sem que o instante tenha mudado.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A diferença entre <code>date</code>, <code>timestamp</code>, <code>timestamptz</code> e
+  <code>interval</code>.</li>
+  <li>Somar dias a uma data e somar horas a um instante, com o tipo certo em cada caso.</li>
+  <li>Por que <code>feito_em + 7</code> dá erro e como consertar com <code>interval</code>.</li>
+  <li>Subtrair datas (dá dias) e subtrair instantes (dá duração), e o que <code>age()</code> acrescenta.</li>
+  <li>Normalizar intervalos com <code>justify_hours</code> e cortar o tempo com <code>date_trunc</code>.</li>
+  <li>Como o fuso horário muda a exibição — e quando muda a conta.</li>
+</ul>
+</div>
+
+<h2>1. Três tipos que contam tempo</h2>
+
+<p>O PostgreSQL separa o tempo em três famílias, e a diferença entre elas é a mesma que existe entre uma
+data no calendário, um instante no relógio e uma duração. <code>date</code> é o dia: 27 de novembro de 2026,
+sem hora. <code>timestamp</code> é data com hora, mas sem fuso — “27/11 às 10:00” em algum lugar, e o banco
+não sabe qual. <code>timestamptz</code> é o instante de verdade: ele guarda o momento absoluto e mostra no
+fuso da sessão. E <code>interval</code> é a duração: “7 dias”, “90 minutos”, “1 mês”.</p>
+
+<p>Na padaria, a coluna <code>pedidos.feito_em</code> é <code>timestamptz</code>, porque o pedido aconteceu
+num instante que existe independentemente de onde você está lendo. Já uma data de validade seria
+<code>date</code>, porque “vence em 27/11” é o dia inteiro, não um instante dentro dele. Confundir os dois é
+o começo do problema: somar um dia a uma data é fácil; somar um dia a um instante exige dizer em que unidade
+e em que fuso.</p>
+
+<pre class="term">loja=# \d pedidos
+                            Table "public.pedidos"
+  Column   |           Type           | Nullable |        Default
+-----------+--------------------------+----------+------------------------
+ id        | integer                  | not null | nextval('pedidos_id_seq')
+ cliente_id| integer                  | not null |
+ feito_em  | timestamp with time zone | not null | now()
+ status    | text                     | not null | 'aberto'
+ total     | numeric(10,2)            | not null | 0
+Indexes:
+    "pedidos_pkey" PRIMARY KEY, btree (id)
+Foreign-key constraints:
+    "pedidos_cliente_id_fkey" FOREIGN KEY (cliente_id) REFERENCES clientes(id)
+</pre>
+
+<p>Essa é a estrutura real da tabela, vista por um <code>\d</code> num servidor. Repare na linha do
+<code>feito_em</code>: <code>timestamp with time zone</code> é o nome comprido do <code>timestamptz</code>, e
+o padrão <code>now()</code> grava o instante da inserção. Quando você lê esse valor no terminal, o
+<code>psql</code> mostra no fuso da sessão — no painel do guia, <code>America/Sao_Paulo</code>, o mesmo da
+padaria. O valor guardado é o instante; a terminação <code>-03</code> é a roupa que ele veste para aparecer.</p>
+
+<p>O <code>interval</code> não aparece no <code>\d</code> porque não é coluna desta tabela, mas é o
+personagem principal das contas. Ele aceita unidades escritas por extenso — <code>'7 days'</code>,
+<code>'90 minutes'</code>, <code>'1 month'</code>, <code>'2 hours 30 minutes'</code> — e o banco converte
+para um formato interno de meses, dias e segundos. Guarde essa composição, porque ela explica os
+comportamentos estranhos da seção 7: mês não tem tamanho fixo, e o banco não finge que tem.</p>
+
+<h2>2. Somando dias a uma data</h2>
+
+<p>A conta mais comum é também a mais simples: <code>date</code> mais <code>integer</code> soma dias e
+devolve <code>date</code>. <code>select date '2026-11-27' + 30</code> devolve 27 de dezembro de 2026. Não há
+pegadinha de horário de verão, não há hora zero aparecendo no resultado, não há fuso: é aritmética de
+calendário. Se você precisa da data de vencimento de uma fatura, de um prazo em dias úteis (contando à mão) ou
+do dia seguinte, é essa a conta.</p>
+
+<p>A subtração também funciona e devolve um número inteiro: <code>date '2026-11-27' - date '2026-11-20'</code>
+devolve 7. Repare que o resultado é um <code>integer</code>, não um intervalo — a diferença entre dois dias do
+calendário é uma quantidade de dias, e o banco escolhe o tipo mais simples. Isso é ótimo para filtro e
+ordenação: dá para comparar com número, somar com outro número, usar em <code>where</code> sem conversão.</p>
+
+<p>Para somar horas, minutos ou meses, você sai do mundo do <code>date</code> e entra no do
+<code>interval</code>. <code>date '2026-11-27' + interval '1 day'</code> devolve um <code>timestamp</code> —
+e aí aparece o <code>00:00:00</code> no fim, que é a hora zero do dia. Se você quiser de volta uma data,
+converta com <code>::date</code>. Esse detalhe de tipo é o que faz um relatório mostrar “2026-11-28
+00:00:00” onde deveria mostrar “2026-11-28”: a conta estava certa, a apresentação é que carregou a hora
+junto.</p>
+
+<h2>3. A caixa 1: quando o + 7 não funciona</h2>
+
+<p>Aqui está o erro que separa quem entendeu os tipos de quem está tentando adivinhar. A Ana quer a data de
+vencimento da garantia e escreve <code>feito_em + 7</code>, na esperança de que o banco entenda “sete dias”.
+O banco responde com uma mensagem que assusta e explica tudo:
+<code>ERROR: operator does not exist: timestamp with time zone + integer</code>, com o
+<code>DETAIL: No operator of that name accepts the given argument types.</code> e um
+<code>HINT: You might need to add explicit type casts.</code></p>
+
+<div class="trypg" data-goal="texto:2026-11-27 09:15:00-03;;texto:(4 rows)">
+  <p class="try-task">A garantia é de sete dias. Mostre, para cada pedido, o instante em que ela vence — sem
+  perder a hora.</p>
+<pre class="sql">select id,
+       feito_em + 7 as garantia
+from pedidos
+order by id;</pre>
+<pre class="out">
+ERROR:  operator does not exist: timestamp with time zone + integer
+DETAIL:  No operator of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 2:        feito_em + 7 as garantia
+                        ^
+</pre>
+<pre class="solucao">select id,
+       feito_em
+         + interval '7 days'
+         as garantia
+from pedidos
+order by id;</pre>
+</div>
+
+<p>A mensagem quer dizer que não existe a operação “instante mais número”. Faz sentido: sete o quê? Dias?
+Horas? Segundos? O banco se recusa a escolher por você, porque a escolha muda o resultado. Já
+<code>date + integer</code> existe, porque em data a única unidade razoável é o dia. Com
+<code>interval</code>, você diz a unidade e o banco obedece: <code>+ interval '7 days'</code> soma sete dias,
+<code>+ interval '7 hours'</code> soma sete horas.</p>
+
+<p>O resultado da solução mostra o pedido 1, feito em 20 de novembro às 09:15, vencendo em 27 de novembro às
+09:15 — mesma hora, sete dias depois. E o rodapé confirma quatro linhas, uma por pedido. Repare que o
+intervalo preservou a hora e o fuso: somar dias a um instante não é a mesma coisa que somar dias a uma
+data.</p>
+
+<dl class="anatomy">
+<dt>feito_em</dt>
+<dd>O instante de origem, do tipo <code>timestamptz</code>: guarda o momento absoluto, não a hora do
+relógio.</dd>
+<dt>+</dt>
+<dd>A soma. Com instante de um lado, o outro lado tem de ser duração — número não existe para esse
+operador.</dd>
+<dt>interval</dt>
+<dd>A palavra que introduz uma duração literal. Sem ela, <code>'7 days'</code> seria só texto.</dd>
+<dt>'7 days'</dt>
+<dd>A duração escrita por extenso: <code>days</code>, <code>hours</code>, <code>minutes</code>,
+<code>months</code>. Dá para juntar unidades: <code>'7 days 12 hours'</code>.</dd>
+<dt>as garantia</dt>
+<dd>O nome da coluna de saída. Sem ele, o cabeçalho seria <code>?column?</code>.</dd>
+<dt>resultado</dt>
+<dd>Continua <code>timestamptz</code>: instante mais duração é instante, e o fuso é preservado.</dd>
+</dl>
+
+<h2>4. Intervalos: somar, multiplicar e normalizar</h2>
+
+<p>Intervalos se somam e se subtraem como números. <code>interval '90 minutes' + interval '45 minutes'</code>
+devolve <code>02:15:00</code> — duas horas e quinze minutos. Multiplicar por um número também funciona:
+<code>interval '1 day' * 3</code> dá três dias; <code>preco * 1.1</code> não tem nada a ver com isso, mas o
+espírito é o mesmo: é aritmética. O que muda é a apresentação: o PostgreSQL guarda o intervalo em três
+campos separados — meses, dias e segundos — e mostra no formato <code>HH:MM:SS</code> enquanto as horas
+couberem no dia.</p>
+
+<div class="trypg" data-goal="texto:1 day 03:00:00">
+  <p class="try-task">Some vinte e sete horas de horas extras da semana e mostre o total em dias e horas, no
+  formato que o banco entende.</p>
+<pre class="sql">select interval '27 hours'
+       as total;</pre>
+<pre class="out">
+total
+--------
+27:00:00
+(1 row)
+</pre>
+<pre class="solucao">select justify_hours(
+         interval '27 hours')
+       as total;</pre>
+</div>
+
+<p>Sem a função, a saída é <code>27:00:00</code>: vinte e sete horas, o que é verdade e é péssimo de ler.
+<code>justify_hours</code> transforma cada 24 horas em um dia, e a saída vira <code>1 day 03:00:00</code>. É
+“justificar” o intervalo, no sentido de arrumar a casa. Existe também <code>justify_days</code>, que
+transforma 30 dias em um mês — com a ressalva de que mês não tem 30 dias sempre, então essa conversão é uma
+convenção, não uma verdade do calendário.</p>
+
+<p>Por que o banco não normaliza sozinho? Porque normalizar perde informação. Um intervalo de “30 dias” e um
+de “1 mês” não são a mesma coisa: em fevereiro, um mês tem 28 dias. O PostgreSQL mantém os três campos
+separados justamente para não decidir por você quando a diferença importa. Se você soma
+<code>interval '1 month'</code> a 31 de janeiro, o resultado é 28 de fevereiro — o mês seguinte, ajustado ao
+último dia — e não 3 de março. É o comportamento que a maioria das pessoas espera de um calendário, e ele
+só existe porque o banco não converteu tudo para dias antes de somar.</p>
+
+<h2>5. Subtrair: dias entre datas e age()</h2>
+
+<p>Há três subtrações diferentes, e escolher a errada é fácil. <code>date - date</code> devolve
+<code>integer</code>: sete dias, um número. <code>timestamp - timestamp</code> devolve
+<code>interval</code>: “5 days 02:15:00”, com a fração de hora junto. E <code>age(a, b)</code> devolve um
+intervalo “de calendário”, quebrado em anos, meses, dias, horas — a forma como a gente fala “faz dois anos e
+três meses”.</p>
+
+<p>Na padaria, a diferença entre o primeiro e o último pedido dá
+<code>5 days 02:15:00</code> com a subtração de instantes, e <code>age(max(feito_em), min(feito_em))</code>
+dá o mesmo valor quebrado em dias e horas. Para relatório humano, <code>age</code> é melhor; para conta,
+subtração é melhor, porque o resultado é um intervalo que você pode somar, comparar e converter. E se você
+quer só a parte de dias inteiros, <code>extract(day from ...)</code> devolve o número — mas cuidado: ele
+devolve o campo “dias” do intervalo, não o total de dias.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três contas de tempo e o que cada uma devolve</caption>
+<thead><tr><th>Conta</th><th>Resultado</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>date - date</code></td><td><code>integer</code> (7)</td><td>Dias corridos entre dois dias do calendário</td></tr>
+<tr><td><code>timestamp - timestamp</code></td><td><code>interval</code> (5 days 02:15:00)</td><td>Duração exata entre dois instantes</td></tr>
+<tr><td><code>age(a, b)</code></td><td><code>interval</code> em anos, meses, dias</td><td>Tempo “de calendário”, para relatório</td></tr>
+<tr><td><code>date + integer</code></td><td><code>date</code></td><td>Prazo em dias, validade, dia seguinte</td></tr>
+<tr><td><code>date + interval</code></td><td><code>timestamp</code></td><td>Prazo em horas ou meses; converta com <code>::date</code></td></tr>
+<tr><td><code>timestamp + interval</code></td><td><code>timestamptz</code></td><td>Prazo em horas, garantia, vencimento com hora</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma armadilha de leitura: <code>extract(day from interval '35 days')</code> devolve 5, não 35, porque o
+intervalo foi normalizado para “1 mês 5 dias” em alguns caminhos e o campo <code>day</code> é só o resto. Se
+o que você quer é o total de dias, divida os segundos: <code>extract(epoch from intervalo) / 86400</code>. É
+menos bonito e mais correto — e é o tipo de detalhe que separa um relatório de um quase-relatório.</p>
+
+<h2>6. O fuso que muda a conta</h2>
+
+<p>Um <code>timestamptz</code> guarda um instante absoluto. Quando você o lê, o banco converte para o fuso da
+sessão; quando você compara com outro instante, compara os instantes, não as roupas. Isso significa que
+mudar o fuso da sessão não muda os dados, muda a exibição — e, em alguns casos, muda o resultado de uma
+conta que dependa de “que dia é esse instante”.</p>
+
+<div class="trypg" data-goal="texto:12:15:00">
+  <p class="try-task">Mostre o instante do pedido 1 no fuso UTC, sem o deslocamento no fim.</p>
+<pre class="sql">select feito_em
+from pedidos
+where id = 1;</pre>
+<pre class="out">
+feito_em
+----------------------
+2026-11-20 09:15:00-03
+(1 row)
+</pre>
+<pre class="solucao">select feito_em
+         at time zone 'UTC'
+         as em_utc
+from pedidos
+where id = 1;</pre>
+</div>
+
+<p>A saída passa de <code>2026-11-20 09:15:00-03</code> para <code>2026-11-20 12:15:00</code>. É o mesmo
+instante: três horas a mais no relógio de UTC, nenhum deslocamento no fim, porque agora o valor é um
+<code>timestamp</code> sem fuso — a “roupa” virou parte do valor. <code>at time zone</code> é a ferramenta
+para gerar relatório em um fuso específico, e a leitura correta é “mostre este instante no fuso tal”.</p>
+
+<pre class="term">loja=# show timezone;
+      TimeZone
+---------------------
+ America/Sao_Paulo
+(1 row)
+loja=# set time zone 'UTC';
+SET
+loja=# select id, feito_em from pedidos where id = 1;
+ id |        feito_em
+----+------------------------
+  1 | 2026-11-20 12:15:00+00
+(1 row)
+</pre>
+
+<p>Essa transcrição é de um servidor real e mostra o pulo do gato: <code>set time zone</code> muda a
+exibição, não o dado. O instante continua o mesmo; o relógio da sessão é que mudou. O perigo aparece quando a
+conta depende do dia: <code>feito_em::date</code> de um pedido às 22:00 em São Paulo dá um dia, e o mesmo
+instante em UTC dá o dia seguinte. Se o seu relatório agrupa por dia e o fuso da sessão não é o do negócio,
+os totais escorregam de um dia para o outro sem nenhum erro na tela.</p>
+
+<p>A regra prática: guarde sempre <code>timestamptz</code>, configure a sessão com o fuso do negócio
+(<code>America/Sao_Paulo</code>, na padaria) e converta explicitamente quando precisar de outro fuso. Nunca
+confie no fuso do servidor nem no do navegador de quem abre o relatório — os dois mudam sem avisar.</p>
+
+<h2>7. Fim de mês, date_trunc e extract</h2>
+
+<p>Somando <code>interval '1 month'</code> a 31 de janeiro, o PostgreSQL devolve 28 de fevereiro — o último
+dia do mês seguinte, e não 3 de março. Essa escolha é documentada e estável: quando o dia não existe no mês
+de destino, o banco usa o último dia disponível. Para cobrança mensal, é o comportamento que você quer; para
+“30 dias corridos”, é o comportamento errado, e aí a conta é <code>+ 30</code> ou <code>+ interval '30
+days'</code>, que não olham para o calendário.</p>
+
+<p>Para agrupar por mês, o caminho é <code>date_trunc</code>, que corta o tempo na unidade pedida:
+<code>date_trunc('month', feito_em)</code> devolve o primeiro instante do mês daquele pedido. Na padaria,
+todos os pedidos de novembro caem em <code>2026-11-01 00:00:00-03</code>, e aí um <code>group by</code>
+nessa expressão soma o mês inteiro. Já <code>extract</code> puxa um campo: o ano, o mês, o dia, a hora,
+o dia da semana — e é o que você usa para filtrar “só as sextas” ou “só o mês de novembro”.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Funções de tempo que você vai usar toda semana</caption>
+<thead><tr><th>Função</th><th>O que faz</th><th>Exemplo de resultado</th></tr></thead>
+<tbody>
+<tr><td><code>now()</code></td><td>O instante atual, com fuso</td><td><code>2026-11-20 12:15:00-03</code></td></tr>
+<tr><td><code>date_trunc('month', x)</code></td><td>Corta o tempo no começo da unidade</td><td><code>2026-11-01 00:00:00-03</code></td></tr>
+<tr><td><code>extract(day from x)</code></td><td>Puxa um campo do tempo</td><td><code>5</code></td></tr>
+<tr><td><code>justify_hours(x)</code></td><td>Troca 24 horas por um dia</td><td><code>1 day 03:00:00</code></td></tr>
+<tr><td><code>age(a, b)</code></td><td>Diferença em anos, meses e dias</td><td><code>7 days 02:00:00</code></td></tr>
+<tr><td><code>at time zone 'UTC'</code></td><td>Mostra o instante em outro fuso</td><td><code>2026-11-20 12:15:00</code></td></tr>
+<tr><td><code>x::date</code></td><td>Descarta a hora</td><td><code>2026-11-20</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O prazo saiu com 00:00:00 no fim</p>
+<p>Você somou <code>interval</code> a uma data e o resultado virou <code>timestamp</code> — o tipo mudou por
+causa da conta. Se o relatório precisa de dia, converta com <code>::date</code>; se precisa de hora, tudo
+bem que apareça. O importante é saber que a mudança de tipo veio da operação, não de um bug.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">operator does not exist: timestamp with time zone + integer</p>
+<p>Você tentou somar um número a um instante. Diga a unidade: <code>+ interval '7 days'</code>. E se o
+número vem de um formulário, monte o intervalo com <code>make_interval(days =&gt; 7)</code>, que aceita
+parâmetro sem concatenar texto — mais seguro que montar a string na mão.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Os pedidos do dia aparecem no dia errado</p>
+<p>Agrupamento por <code>::date</code> depende do fuso da sessão. Confira com <code>show timezone</code> e
+fixe o fuso do negócio: <code>set time zone 'America/Sao_Paulo'</code>. Em relatório que precisa de outro
+fuso, converta explicitamente com <code>at time zone</code> em vez de mexer na sessão inteira.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer a data de vencimento de uma promoção que começa em 27 de novembro e vale 30 dias. A consulta
+está quase pronta; falta o número que, somado a uma data, dá dias. Como o lado esquerdo é
+<code>date</code>, o banco aceita um inteiro e devolve outra data.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select date '2026-11-27' + <input data-answer="30"> as validade;</div>
+<p class="ex-dica">Dica: é o número de dias, sem aspas. Se você escrever <code>'30 days'</code> entre
+aspas, o resultado vira timestamp e ganha <code>00:00:00</code> no fim.</p>
+</div>
+
+<p>Depois de completar, teste as duas formas no painel: <code>date '2026-11-27' + 30</code> e
+<code>date '2026-11-27' + interval '30 days'</code>. Compare o tipo do resultado na saída e você vai ver a
+diferença na hora — uma devolve <code>2026-12-27</code>, a outra devolve <code>2026-12-27 00:00:00</code>.
+É o mesmo dia com roupas diferentes, e saber qual roupa o relatório precisa é metade do trabalho.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p><code>date</code> é dia, <code>timestamp</code> é dia e hora sem fuso, <code>timestamptz</code> é instante
+e <code>interval</code> é duração. <code>date + integer</code> soma dias e devolve data;
+<code>date - date</code> devolve dias; <code>timestamp - timestamp</code> devolve intervalo; e
+<code>age()</code> devolve a diferença em anos, meses e dias. Instante mais número não existe — use
+<code>interval</code> e diga a unidade. Intervalos se somam e se multiplicam, e <code>justify_hours</code>
+arruma a casa trocando 24 horas por um dia. <code>date_trunc</code> corta no começo da unidade e
+<code>extract</code> puxa um campo; mês não tem tamanho fixo, e o banco ajusta o dia 31 para o último dia do
+mês seguinte. O fuso muda a exibição sempre e a conta às vezes — fixe o fuso do negócio e converta com
+<code>at time zone</code> quando precisar de outro. Na próxima aula a Ana aprende a converter tipos com
+<code>CAST</code> e a formatar número e data com <code>to_char</code>.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Quanto devolve <code>date '2026-11-27' - date
+'2026-11-20'</code>?</p>
+<label><input type="radio" name="q1"> o intervalo <code>7 days</code></label>
+<label><input type="radio" name="q1"> o número inteiro <code>7</code></label>
+<label><input type="radio" name="q1"> o timestamp <code>2026-11-20 00:00:00</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que <code>feito_em + 7</code> dá erro, se
+<code>feito_em</code> é uma data?</p>
+<label><input type="radio" name="q2"> porque o sete precisa de aspas</label>
+<label><input type="radio" name="q2"> porque o banco não aceita somar nada a datas</label>
+<label><input type="radio" name="q2"> porque <code>feito_em</code> é <code>timestamptz</code>, e não existe a operação instante mais número</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que <code>date '2026-01-31' + interval '1 month'</code>
+devolve?</p>
+<label><input type="radio" name="q3"> <code>2026-02-28 00:00:00</code>, o último dia do mês seguinte</label>
+<label><input type="radio" name="q3"> <code>2026-03-03 00:00:00</code>, trinta e um dias depois</label>
+<label><input type="radio" name="q3"> um erro, porque fevereiro não tem dia 31</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O PostgreSQL trata dia, instante e duração como tipos distintos: <code>date</code>,
+<code>timestamp</code>, <code>timestamptz</code> e <code>interval</code>. <code>date + integer</code> soma
+dias e devolve data; <code>timestamp + interval</code> soma horas e devolve instante; instante mais número
+não existe, e a mensagem <code>operator does not exist</code> está certa. <code>date - date</code> devolve
+dias inteiros, <code>timestamp - timestamp</code> devolve intervalo e <code>age()</code> devolve anos, meses
+e dias. Intervalos se somam, se subtraem e se multiplicam, e <code>justify_hours</code> troca 24 horas por um
+dia. <code>date_trunc</code> agrupa por mês, <code>extract</code> puxa um campo, e o dia 31 ajusta-se ao
+último dia do mês seguinte. O fuso muda a exibição e pode mudar a conta que depende de dia: fixe o fuso do
+negócio e use <code>at time zone</code> para converter. A próxima aula é sobre <code>CAST</code> e
+formatos.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

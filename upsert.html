@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>INSERT ON CONFLICT | Guia PostgreSQL</title>
+<meta name="description" content="O upsert do PostgreSQL: on conflict do nothing, do update com excluded, o alvo que precisa ser único e quando inserir ou atualizar é a resposta certa.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>INSERT <span class="hl">ON CONFLICT</span></h1>
+<p class="intro">Toda semana a Ana recebe a lista de preços do fornecedor e joga no banco. Na primeira vez é
+fácil: tudo é novidade. Na segunda, metade dos produtos já existe — e o <code>INSERT</code> que funcionou
+ontem passa a responder com erro de chave duplicada. O jeito antigo era tentar, ver o erro e rodar um
+<code>UPDATE</code>; o jeito do PostgreSQL é um comando só: <code>insert … on conflict</code>. Nesta aula a
+Ana usa as duas formas do recurso — ignorar o que já existe e atualizar o que já existe — e descobre por que o
+conflito precisa de uma coluna única para funcionar.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que o <code>INSERT</code> comum falha quando o dado já existe.</li>
+  <li>O que <code>on conflict do nothing</code> faz e quando ele é a escolha certa.</li>
+  <li>Como <code>do update set</code> atualiza a linha existente usando <code>excluded</code>.</li>
+  <li>Por que o alvo do conflito precisa de uma constraint de unicidade.</li>
+  <li>Upsert em chave composta, como a de <code>itens_pedido</code>.</li>
+  <li>Os riscos: gatilhos, sequências que avançam e dois upserts ao mesmo tempo.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a lista de preços que chega toda semana</h2>
+
+<p>O fornecedor manda uma planilha com nome, categoria, preço e estoque de cada produto. Na primeira semana,
+o banco da padaria tinha quatro produtos e a planilha trouxe cinco: quatro conhecidos e um novo, o pão de
+queijo. O <code>INSERT</code> rodou bem. Na semana seguinte, a planilha veio com os mesmos quatro de novo — e
+é aí que começa o problema.</p>
+
+<p>Se a tabela tem uma regra de unicidade na coluna do e-mail (como <code>clientes</code> tem) ou o
+<code>id</code> é chave primária, inserir de novo o que já existe é recusado. O banco não tem como adivinhar
+que você queria “atualizar se já existir”: para ele, você pediu duas linhas com a mesma chave, e isso é
+erro.</p>
+
+<p>Existem três saídas, e vale conhecer as três. A primeira é tentar e tratar o erro no programa: funciona,
+mas é feio e deixa o banco no meio de uma transação abortada. A segunda é perguntar antes
+(<code>select</code> e depois <code>insert</code> ou <code>update</code>): funciona, mas são duas idas e uma
+janela para outra sessão fazer o mesmo. A terceira é o <code>insert … on conflict</code>, que resolve as duas
+coisas numa instrução só — e é o assunto desta aula.</p>
+
+<h2>2. O conflito: quando o INSERT encontra o que já existe</h2>
+
+<p>Toda tabela tem regras de unicidade: a chave primária, que é única por definição, e as constraints
+<code>unique</code>, como o e-mail de <code>clientes</code>. Essas regras são checadas a cada inserção. Se o
+valor novo colidir com um valor existente, a inserção é recusada — e a mensagem diz exatamente qual regra foi
+violada.</p>
+
+<pre class="term">loja=# insert into clientes (nome, email)
+loja-# values ('Ana', 'ana@loja.test');
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(ana@loja.test) already exists.</pre>
+
+<p>Repare no <code>DETAIL</code>: ele mostra o valor que colidiu. Repare também no nome da constraint,
+<code>clientes_email_key</code> — é esse nome que você vai usar se quiser apontar o conflito pelo nome em vez
+de pela coluna. E repare que o comando não gravou nada: ou a linha entra, ou nada acontece.</p>
+
+<p>O <code>on conflict</code> muda essa conversa: em vez de o comando abortar, ele ganha uma instrução de
+“e se já existir, faça isto”. Existem duas coisas a fazer: nada (<code>do nothing</code>) ou atualizar a linha
+que já está lá (<code>do update</code>). A escolha depende do que o dado novo significa.</p>
+
+<dl class="anatomy">
+<dt>on conflict</dt>
+<dd>A cláusula que captura o conflito de unicidade em vez de deixar o comando falhar.</dd>
+<dt>(email)</dt>
+<dd>O alvo do conflito: a coluna (ou colunas) cuja regra de unicidade você espera violar. É opcional no
+<code>do nothing</code>.</dd>
+<dt>do nothing</dt>
+<dd>Se já existe, ignora a linha nova e segue em frente. O comando termina sem erro.</dd>
+<dt>do update set</dt>
+<dd>Se já existe, atualiza a linha existente com os valores que você escolher.</dd>
+<dt>excluded</dt>
+<dd>O apelido da linha que <em>seria</em> inserida. Serve para dizer “use o valor que veio na planilha”.</dd>
+<dt>on constraint nome</dt>
+<dd>Aponta o conflito pelo nome da constraint, em vez de pelas colunas. Útil quando ela é composta.</dd>
+</dl>
+
+<h2>3. DO NOTHING: ignorar o que já existe</h2>
+
+<p>O <code>do nothing</code> é o mais simples dos dois. Ele diz: “tente inserir; se colidir com uma regra de
+unicidade, não faça nada e não reclame”. A linha nova é descartada, a antiga continua como estava, e o comando
+termina em silêncio — com uma etiqueta que vale a pena conhecer.</p>
+
+<p>É a escolha certa quando o dado novo não traz nada de melhor: um cadastro que chegou por engano, o mesmo
+e-mail de uma importação repetida, o registro de log que já foi processado. Nesses casos, atualizar seria
+pior do que ignorar: você não quer que uma planilha velha sobrescreva o cadastro que a pessoa acabou de
+corrigir.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 0;;valor:select count(*) from clientes=4">
+  <p class="try-task">A importação traz o Davi (novo) e a Ana (que já existe). Faça o comando terminar sem
+  erro: a contagem tem de ficar em 4 clientes e o painel tem de mostrar <code>INSERT 0 0</code> na segunda
+  inserção.</p>
+<pre class="sql">insert into clientes (nome, email)
+values ('Davi', 'davi@loja.test');
+
+insert into clientes (nome, email)
+values ('Ana', 'ana@loja.test');</pre>
+<pre class="out">
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(ana@loja.test) already exists.
+</pre>
+<pre class="solucao">insert into clientes (nome, email)
+values ('Davi', 'davi@loja.test');
+
+insert into clientes (nome, email)
+values ('Ana', 'ana@loja.test')
+on conflict (email) do nothing;</pre>
+</div>
+
+<p>A primeira inserção responde <code>INSERT 0 1</code> e a segunda, com a cláusula, responde
+<code>INSERT 0 0</code>. Essa etiqueta é a informação mais útil do comando: “zero linhas inseridas”. Não é
+erro, é a resposta honesta de quem tentou e não precisou fazer nada. Sem a cláusula, a segunda inserção
+abortaria com <code>duplicate key value</code>.</p>
+
+<p>Note que o <code>do nothing</code> não exige o alvo: <code>on conflict do nothing</code> funciona e captura
+qualquer conflito de unicidade da tabela. Com o alvo <code>(email)</code>, você é mais específico: só aquele
+conflito é capturado, e um conflito em outra coluna continua sendo erro. Em código de aplicação, prefira o
+alvo — ele documenta o que você espera e evita mascarar problemas que você não previu.</p>
+
+<h2>4. DO UPDATE: atualizar o que já existe</h2>
+
+<p>O <code>do update</code> é o verdadeiro “inserir ou atualizar”. Se a linha não existe, ela entra. Se existe,
+os campos que você listar no <code>set</code> são atualizados. É o comando da planilha semanal: o preço novo
+substitui o velho, e você não precisa saber, antes de rodar, quais produtos já estavam no banco.</p>
+
+<p>A peça nova aqui é o <code>excluded</code>. Ele é o apelido da linha que o <code>INSERT</code> tentou
+gravar — a linha “excluída” do processo por causa do conflito. Escrever <code>set preco =
+excluded.preco</code> quer dizer “pegue o preço que veio na instrução e ponha na linha que já existe”. Sem
+esse apelido, você não teria como referenciar o valor novo: o nome da coluna sozinho aponta para o valor
+<em>antigo</em>, o que quase nunca é o que você quer.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select nome from clientes where email = 'ana@loja.test'=Ana Maria;;valor:select count(*) from clientes=3">
+  <p class="try-task">A Ana se cadastrou de novo com o nome completo e a cidade: “Ana Maria”, Santos, mesmo
+  e-mail. Faça a inserção atualizar o cadastro existente em vez de falhar. O painel tem de responder
+  <code>INSERT 0 1</code> e a contagem tem de continuar em 3.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Ana Maria',
+  'ana@loja.test', 'Santos');</pre>
+<pre class="out">
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(ana@loja.test) already exists.
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Ana Maria',
+  'ana@loja.test', 'Santos')
+on conflict (email) do update
+set nome = excluded.nome,
+    cidade = excluded.cidade;</pre>
+</div>
+
+<p>Sem a cláusula, o comando aborta com o erro de chave duplicada. Com ela, o painel mostra
+<code>INSERT 0 1</code> — a etiqueta conta a linha como inserida mesmo quando o caminho foi a atualização, o
+que confunde na primeira leitura — e o cadastro da Ana passa a ser “Ana Maria”, em Santos, com o mesmo
+<code>id</code> 1. A contagem continua em 3: nada foi duplicado.</p>
+
+<p>Um detalhe que vale internalizar: o <code>do update</code> só mexe nas colunas que você listar. Se você
+escrever só <code>set nome = excluded.nome</code>, a cidade antiga permanece. Isso é bom (atualização
+cirúrgica) e perigoso (é fácil esquecer uma coluna e deixar o dado meio velho, meio novo). Em importação de
+planilha, liste todas as colunas que a planilha traz.</p>
+
+<p>Numa sessão do <code>psql</code>, as duas formas se distinguem pela etiqueta. O
+<code>do nothing</code> responde <code>INSERT 0 0</code> quando não inseriu nada; o <code>do update</code>
+responde <code>INSERT 0 1</code>, mesmo quando o caminho foi a atualização:</p>
+
+<pre class="term">loja=# insert into clientes (nome, email) values ('Ana', 'ana@loja.test') on conflict (email) do nothing;
+INSERT 0 0
+loja=# insert into clientes (nome, email, cidade) values ('Ana Maria', 'ana@loja.test', 'Santos') on conflict (email) do update set nome = excluded.nome;
+INSERT 0 1</pre>
+
+<p>É por isso que a etiqueta, sozinha, não conta a história toda. Para saber se houve inserção ou
+atualização, o caminho é o <code>returning</code>: se a linha voltar com o <code>id</code> que já existia, foi
+atualização; se voltar com um <code>id</code> novo, foi inserção. A aplicação que precisa dessa distinção usa
+o resultado, não a etiqueta.</p>
+
+<h2>5. O alvo precisa de unicidade</h2>
+
+<p>O <code>on conflict</code> não adivinha o que é “já existe”. Ele precisa de uma regra de unicidade para
+comparar: chave primária, constraint <code>unique</code> ou índice único. Se você apontar uma coluna que não
+tem nada disso, o banco recusa o comando inteiro — antes mesmo de tentar inserir.</p>
+
+<p>A caixa abaixo tem esse erro de propósito. A tabela <code>produtos</code> não tem unicidade no nome (dois
+produtos podem se chamar igual, em categorias diferentes), então <code>on conflict (nome)</code> não tem como
+funcionar. O conserto é apontar para a chave primária, que é única por definição.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 1;;valor:select preco from produtos where id = 1=1.00">
+  <p class="try-task">A promoção repõe o pão francês a 1,00. Faça o comando atualizar o produto de
+  <code>id</code> 1 quando ele já existir. O painel tem de responder <code>INSERT 0 1</code> e o preço do
+  pão tem de ficar em 1,00.</p>
+<pre class="sql">insert into produtos
+  (id, nome, categoria,
+   preco, estoque)
+values
+  (1, 'Pão francês', 'padaria',
+   1.00, 200)
+on conflict (nome) do nothing;</pre>
+<pre class="out">
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+</pre>
+<pre class="solucao">insert into produtos
+  (id, nome, categoria,
+   preco, estoque)
+values
+  (1, 'Pão francês', 'padaria',
+   1.00, 200)
+on conflict (id) do update
+set preco = excluded.preco;</pre>
+</div>
+
+<p>Com <code>on conflict (nome)</code>, o erro é este: <code>there is no unique or exclusion constraint
+matching the ON CONFLICT specification</code> — “não existe constraint de unicidade que case com a especificação
+do <code>ON CONFLICT</code>”. Traduzindo para o dia a dia: você pediu para tratar conflito numa coluna onde
+conflito não é possível. O banco não tem como saber o que é “já existe” ali.</p>
+
+<p>Com <code>on conflict (id) do update</code>, o comando funciona: como o <code>id</code> 1 já existe, a linha
+é atualizada e o preço vira 1,00. A etiqueta é <code>INSERT 0 1</code> de novo, e a tabela continua com
+quatro produtos. É o mesmo raciocínio da seção anterior, com a diferença de que agora o alvo existe.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As formas do ON CONFLICT</caption>
+<thead><tr><th>Forma</th><th>O que faz</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>do nothing</code></td><td>ignora a linha nova se houver conflito</td><td>importação repetida, registro que não deve sobrescrever</td></tr>
+<tr><td><code>(coluna) do nothing</code></td><td>ignora só aquele conflito específico</td><td>quando outra coluna única deve continuar dando erro</td></tr>
+<tr><td><code>(coluna) do update</code></td><td>atualiza a linha existente</td><td>planilha de preços, sincronização de cadastro</td></tr>
+<tr><td><code>on constraint nome</code></td><td>aponta pelo nome da constraint</td><td>chave composta ou nome mais legível</td></tr>
+<tr><td><code>where</code> no update</td><td>só atualiza se a condição valer</td><td>evitar reescrever linha idêntica ou respeitar data</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>6. Chave composta: o item que já está no pedido</h2>
+
+<p>Na tabela <code>itens_pedido</code>, a chave primária é <em>composta</em>: <code>pedido_id</code> mais
+<code>produto_id</code>. Isso quer dizer que o mesmo produto não pode aparecer duas vezes no mesmo pedido — e
+que o conflito, ali, envolve as duas colunas juntas. O alvo do <code>on conflict</code> então é
+<code>(pedido_id, produto_id)</code>.</p>
+
+<p>O caso de uso é o balcão: o cliente pede dez pães, depois pede mais dez. Em vez de criar duas linhas (o que
+o banco não permite), o sistema soma na linha que já existe. O <code>excluded.quantidade</code> traz o que
+veio na segunda inserção, e o <code>itens_pedido.quantidade</code> traz o que já estava gravado — a soma é
+escrita com os dois nomes, um de cada lado.</p>
+
+<p>Aqui também aparece o <code>returning</code> da aula passada: com ele, o comando devolve a linha final, e a
+aplicação sabe quanto ficou no pedido sem uma consulta extra. Upsert e <code>returning</code> são
+companheiros naturais, porque os dois existem para fechar o ciclo em uma ida ao banco.</p>
+
+<h2>7. Os cuidados: gatilho, sequência e concorrência</h2>
+
+<p>O primeiro cuidado é o gatilho. Um <code>insert … on conflict do update</code> dispara os gatilhos de
+<code>insert</code> quando insere e os de <code>update</code> quando atualiza — o que é o comportamento
+esperado, mas pega quem imaginava “um caminho só”. Se a sua tabela tem gatilho que grava histórico, ele vai
+gravar duas naturezas de evento na mesma instrução.</p>
+
+<p>O segundo é a sequência. Quando o <code>do nothing</code> descarta a linha, o valor da sequência já foi
+consumido: o próximo <code>id</code> pula um número. Isso não é problema (id não precisa ser contínuo), mas
+explica os buracos na numeração e evita a conclusão errada de que “apagaram linhas”.</p>
+
+<p>O terceiro é a concorrência, e é o motivo pelo qual o <code>on conflict</code> existe. Dois processos
+inserindo o mesmo e-mail ao mesmo tempo: sem a cláusula, um deles falha; com <code>do nothing</code>, um
+insere e o outro não faz nada; com <code>do update</code>, um insere e o outro atualiza. O banco resolve a
+corrida com um lock na linha do índice único, e o resultado é sempre coerente. Duas instruções separadas
+(<code>select</code> e depois <code>insert</code>) não têm essa garantia — e é aí que nascem os duplicados
+que ninguém consegue explicar.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Quando o upsert resolve e quando ele atrapalha</caption>
+<thead><tr><th>Situação</th><th>Upsert é a resposta?</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td>planilha semanal de preços</td><td>sim, <code>do update</code></td><td>o dado novo é mais recente que o antigo</td></tr>
+<tr><td>importação repetida por engano</td><td>sim, <code>do nothing</code></td><td>o dado novo não traz nada de melhor</td></tr>
+<tr><td>somar quantidade no pedido</td><td>sim, com <code>excluded</code> na conta</td><td>a chave composta impede duplicar o item</td></tr>
+<tr><td>duas colunas únicas na mesma tabela</td><td>só com um alvo escolhido</td><td>cada <code>on conflict</code> trata um alvo; o outro continua dando erro</td></tr>
+<tr><td>histórico que precisa de todas as versões</td><td>não</td><td>atualizar apaga a versão anterior; aqui é tabela de histórico</td></tr>
+<tr><td>tabela com gatilho caro em cada linha</td><td>com cuidado</td><td>o custo aparece nas duas naturezas de evento</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. O upsert no dia a dia da aplicação</h2>
+
+<p>Quem programa costuma encontrar o upsert em três lugares. No cadastro “crie ou atualize” de uma tela
+administrativa, onde a pessoa digita o e-mail de alguém que talvez já exista. Na sincronização com um sistema
+externo, que manda o registro inteiro toda noite sem saber o que mudou. E na carga de dados, quando o mesmo
+arquivo é reprocessado depois de uma falha no meio.</p>
+
+<p>Nos três, o ganho é o mesmo: uma instrução em vez de duas, e nenhuma janela para outra sessão se meter no
+meio. O padrão fica ainda melhor com <code>returning</code>: o programa descobre se a linha foi inserida ou
+atualizada observando o que voltou, e segue o fluxo sem perguntar de novo.</p>
+
+<p>O que o upsert não resolve é regra de negócio. Se a política é “não sobrescrever cadastro de cliente que
+atualizou os próprios dados”, o comando sozinho não sabe disso — você precisa de uma condição no
+<code>where</code> do <code>do update</code> (por exemplo, só atualizar se a data de origem for mais nova).
+Upsert é ferramenta de sincronização, não de decisão.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A planilha rodada duas vezes</p>
+<p>O script de importação falhou na linha 3.000 e alguém rodou de novo desde o começo. Sem upsert, as
+primeiras 2.999 linhas dariam erro de duplicidade e a carga inteira travaria. Com <code>do update</code>, o
+reprocessamento é seguro: cada linha é reaplicada e o resultado final é o mesmo. Script de carga precisa ser
+idempotente — rodar duas vezes tem de dar o mesmo resultado que rodar uma.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O e-mail trocado por engano</p>
+<p>Uma importação usou <code>do update</code> com todas as colunas e sobrescreveu o nome que o cliente tinha
+corrigido no site. O dado da planilha era de três dias antes. A correção foi restringir o <code>set</code> às
+colunas que a planilha realmente manda e adicionar um <code>where</code> comparando datas. Upsert sem critério
+é sobrescrita com nome bonito.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O conflito que não era conflito</p>
+<p>O desenvolvedor escreveu <code>on conflict (nome)</code> numa tabela sem unicidade no nome e passou a
+receber <code>there is no unique or exclusion constraint matching…</code>. A saída não é “criar um índice
+único no nome” por reflexo: é perguntar qual coluna identifica a linha de verdade. Neste banco, é o
+<code>id</code>; em outros, é uma combinação de colunas — e é essa que vai no alvo.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que <code>on conflict do nothing</code> faz?</p>
+<label><input type="radio" name="q1"> apaga a linha que estava lá e insere a nova</label>
+<label><input type="radio" name="q1"> tenta inserir e, se houver conflito de unicidade, ignora a linha
+nova</label>
+<label><input type="radio" name="q1"> desliga as constraints da tabela durante o comando</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que é <code>excluded</code> no <code>do update</code>?</p>
+<label><input type="radio" name="q2"> a linha que foi apagada por outro usuário</label>
+<label><input type="radio" name="q2"> uma tabela temporária do PostgreSQL</label>
+<label><input type="radio" name="q2"> a linha que seria inserida, com os valores que vieram na
+instrução</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>on conflict (nome)</code> pode ser
+recusado?</p>
+<label><input type="radio" name="q3"> porque a coluna não tem constraint de unicidade nem índice
+único</label>
+<label><input type="radio" name="q3"> porque nomes com acento não podem ser comparados</label>
+<label><input type="radio" name="q3"> porque o conflito só funciona em chave primária</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">insert into clientes (nome, email)
+values ('Ana', 'ana@loja.test')
+on conflict (email) do
+<input data-answer="nothing">;</div>
+<p class="ex-dica">Dica: essa é a forma que ignora a linha nova quando o e-mail já existe — sem erro e sem
+sobrescrever nada.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>INSERT … ON CONFLICT</code> é o upsert do PostgreSQL: tenta inserir e, se a linha colidir com uma
+regra de unicidade, faz outra coisa em vez de abortar. <code>do nothing</code> descarta a linha nova;
+<code>do update set … = excluded.…</code> atualiza a existente com os valores que chegaram na instrução.</p>
+
+<p>O alvo do conflito — <code>(email)</code>, <code>(id)</code>, <code>(pedido_id, produto_id)</code> ou
+<code>on constraint nome</code> — precisa de uma constraint de unicidade ou índice único por trás. Sem isso, o
+comando é recusado com <code>there is no unique or exclusion constraint matching…</code>. A etiqueta
+<code>INSERT 0 0</code> quer dizer que nada foi inserido; <code>INSERT 0 1</code> aparece tanto na inserção
+quanto na atualização.</p>
+
+<p>Use <code>do nothing</code> quando o dado novo não é melhor que o antigo, e <code>do update</code> quando é
+— listando só as colunas que você realmente quer sobrescrever. Com <code>returning</code>, o comando devolve a
+linha final e fecha o ciclo em uma ida ao banco. Na próxima aula a Ana começa a limpar texto: as funções de
+string do PostgreSQL.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

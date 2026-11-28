@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>COUNT, SUM, AVG | Guia PostgreSQL</title>
+<meta name="description" content="Contar, somar e tirar média no PostgreSQL: count(*) contra count(coluna), o que o NULL faz em cada função, min e max, e o tipo que a média devolve.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>COUNT, <span class="hl">SUM, AVG</span></h1>
+<p class="intro">Todo fim de mês a Ana precisa do mesmo resumo: quantos pedidos, quantos clientes, quanto
+faturou, qual foi o ticket médio e qual foi a maior venda. São cinco números, e cada um tem uma função
+própria. Nesta aula ela aprende as três que fazem o trabalho — <code>count</code>, <code>sum</code> e
+<code>avg</code> —, descobre o que cada uma faz com o <code>NULL</code> e entende por que a média às vezes
+aparece com dezesseis casas decimais.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Contar linhas com <code>count(*)</code> e contar valores com <code>count(coluna)</code>.</li>
+  <li>Por que a diferença entre as duas é o <code>NULL</code> — e quando isso muda o relatório.</li>
+  <li>Somar com <code>sum</code>, inclusive somando contas (<code>preco * estoque</code>).</li>
+  <li>Por que <code>sum(preco) * sum(estoque)</code> não é o valor do estoque.</li>
+  <li>Média com <code>avg</code>, o que ela ignora e o tipo que devolve.</li>
+  <li>Arredondar com <code>round</code> e usar <code>min</code> e <code>max</code>.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o resumo do mês em cinco números</h2>
+
+<p>A sócia da Ana pediu um resumo de uma linha: “quantos pedidos a gente teve, quanto entrou, qual foi o
+ticket médio e qual foi a maior venda”. No caderno, isso é meia hora de soma. No banco, são cinco funções e
+uma consulta só — desde que cada função seja usada para o que ela faz.</p>
+
+<p>As funções de agregação são as que pegam um monte de linhas e devolvem <em>um</em> valor. <code>count</code>
+conta, <code>sum</code> soma, <code>avg</code> faz média, <code>min</code> e <code>max</code> acham os
+extremos. Elas não mudam os dados: só resumem o que já está lá. E, como todo resumo, dependem de você saber o
+que ficou de fora — é aí que o <code>NULL</code> aparece.</p>
+
+<p>Há também uma diferença de risco entre as três. Contar é seguro: o pior que acontece é contar a mais ou
+a menos, e você percebe na hora, porque o número é pequeno e comparável. Somar já envolve dinheiro: um erro
+de nível (somar o pai depois de juntar com o filho, como na aula anterior) produz um valor plausível e
+errado. E a média é a mais traiçoeira das três, porque ela mistura os dois erros anteriores e ainda arredonda
+no fim — um número redondo e convincente pode esconder duas contagens erradas.</p>
+
+<p>Um jeito de pensar: você tem uma pilha de fichas de pedido na mesa. <code>count(*)</code> conta fichas;
+<code>count(valor)</code> conta fichas que têm valor escrito; <code>sum</code> soma os valores escritos e
+ignora as fichas em branco; <code>avg</code> divide a soma pela quantidade de fichas <em>com valor</em>, não
+pelo total de fichas. Cada uma responde uma pergunta diferente, e o relatório diz qual delas você precisa.</p>
+
+<h2>2. Contar: a estrela e a coluna</h2>
+
+<p>Existem duas formas de contar e elas não são sinônimos. <code>count(*)</code> conta linhas, ponto.
+<code>count(coluna)</code> conta quantas linhas têm valor <em>naquela coluna</em> — ou seja, ignora os nulos.
+Quando a coluna é obrigatória (como <code>clientes.nome</code>), os dois números coincidem e ninguém nota a
+diferença. Quando a coluna é opcional (como <code>clientes.cidade</code>), a diferença aparece.</p>
+
+<pre class="term">loja=# select count(*) as todos,
+loja-#        count(cidade) as cidades,
+loja-#        count(email) as emails
+loja-# from clientes;
+todos | cidades | emails
+------+---------+--------
+    4 |       3 |      4
+(1 row)</pre>
+
+<p>Quatro clientes, três cidades, quatro e-mails. A que falta é a Dora: ela se cadastrou pelo site e não
+preencheu a cidade, então a coluna dela está em <code>NULL</code>. Repare que o e-mail dela conta: nulo é
+diferente de vazio, e o e-mail existe. Esse é o tipo de diferença que faz um relatório de “clientes por
+cidade” fechar com 3 quando a base tem 4 — e alguém passar a tarde procurando o cliente perdido.</p>
+
+<p>Há uma terceira contagem, que confunde menos do que parece: <code>count(distinct coluna)</code> conta
+<em>valores diferentes</em>. Com a Dora na base, <code>count(distinct cidade)</code> dá 3 — São Paulo,
+Campinas e o próprio <code>NULL</code>, que o <code>distinct</code> trata como um valor. Já
+<code>count(distinct id)</code> dá 4, porque não há id repetido. Guarde: <code>distinct</code> conta valores,
+não linhas.</p>
+
+<p>Contar com filtro é o uso mais comum de todos: <code>count(*)</code> com um <code>where</code> conta
+as linhas que passaram pelo filtro. <code>select count(*) from pedidos where status = 'entregue'</code> dá 2 —
+dois pedidos entregues, dos quatro. Existe uma forma mais elegante que conta várias coisas na mesma consulta
+sem repetir a tabela, o <code>filter</code>: <code>count(*) filter (where status = 'entregue')</code> devolve o
+mesmo 2, ao lado de outras contagens. Ela é útil quando o relatório tem uma linha e várias medidas, e é a
+porta de entrada para o <code>group by</code>, que vem na próxima aula.</p>
+
+<h2>3. Somar: o que a soma ignora</h2>
+
+<p><code>sum(coluna)</code> soma os valores não nulos da coluna. Se você somar o estoque de quatro produtos e
+um deles estiver em <code>NULL</code>, a soma considera três — e não reclama. Isso é útil quando o nulo
+significa “não informado”, e perigoso quando você esperava que significasse zero.</p>
+
+<p>Existe um caso em que a soma devolve <code>NULL</code> em vez de número: quando não há nenhuma linha para
+somar. Não é zero; é vazio. E a diferença importa, porque zero é um resultado (“vendi zero”) e
+<code>NULL</code> é ausência de resultado (“não houve pedido para somar”). O contraste com <code>count</code>
+é o melhor jeito de fixar:</p>
+
+<pre class="term">loja=# select count(*) as pedidos,
+loja-#        sum(total) as soma
+loja-# from pedidos where status = 'cancelado';
+pedidos | soma
+--------+-----
+      0 |
+(1 row)</pre>
+
+<p>Zero pedidos e soma em branco. Se essa linha fosse parar num relatório com a conta “total menos cancelado”,
+o <code>NULL</code> contaminaria a conta e o resultado viria vazio também. O conserto é
+<code>coalesce(sum(total), 0)</code>, que troca o nulo por zero quando ele aparece — e o nome
+<code>coalesce</code> você vai reencontrar em toda parte.</p>
+
+<p>Vale insistir na diferença entre nulo e zero porque ela muda o relatório. Estoque em zero significa
+“acabou”; estoque em <code>NULL</code> significa “ninguém contou”. Se você somar uma coluna com os dois casos,
+o resultado é o mesmo — mas o significado não. E se você usar essa soma numa média, o nulo sai da conta e o
+zero fica, o que faz a média subir ou descer sem que ninguém entenda por quê. Antes de somar, olhe a
+definição da coluna: <code>\d produtos</code> mostra se ela aceita nulo.</p>
+
+<h2>4. Passo 1 — as duas contagens na mesma linha</h2>
+
+<p>Para ver a diferença sem decorar, dá para pedir as duas contagens na mesma linha e juntar tudo num texto.
+O operador <code>||</code> cola texto com número: ele transforma o resultado em uma frase, do jeito que você
+mostraria para a sócia. A caixa começa com as duas contagens iguais — o erro clássico de quem usa
+<code>count(*)</code> para tudo.</p>
+
+<div class="trypg" data-goal="texto:3 com cidade;;texto:4 no total">
+  <p class="try-task">Cadastre a Dora (sem cidade) e rode. Depois troque a segunda contagem por
+  <code>count(cidade)</code> para o texto dizer quantos clientes realmente têm cidade.</p>
+<pre class="sql">insert into clientes (nome, email)
+values ('Dora',
+        'dora@loja.test');
+
+select count(*) || ' no total, '
+  || count(*)
+  || ' com cidade' as resumo
+from clientes;</pre>
+<pre class="out">
+INSERT 0 1
+resumo
+------------------------
+4 no total, 4 com cidade
+(1 row)
+</pre>
+  <pre class="solucao">insert into clientes (nome, email)
+values ('Dora',
+        'dora@loja.test');
+
+select count(*) || ' no total, '
+  || count(cidade)
+  || ' com cidade' as resumo
+from clientes;</pre>
+</div>
+
+<p>O resultado passa de <code>4 no total, 4 com cidade</code> para <code>4 no total, 3 com cidade</code>. A
+frase é a mesma; o número é que muda de significado. Esse é o argumento para nunca escrever
+<code>count(*)</code> por hábito: ele conta linhas, e “linhas” nem sempre é o que a pergunta pede. Se a
+pergunta é “quantos preencheram a cidade”, a resposta é <code>count(cidade)</code>.</p>
+
+<p>Note também que contar no PostgreSQL devolve <code>bigint</code>, um inteiro grande. Não é
+<code>numeric</code>, então não tem casas decimais — e é por isso que a concatenação sai limpa, sem
+<code>.00</code> no fim.</p>
+
+<h2>5. Passo 2 — a soma que não é soma de somas</h2>
+
+<p>Agora a pergunta do estoque: <em>quanto vale o que está na prateleira?</em> Cada produto tem preço e
+quantidade, e o valor dele é <code>preco * estoque</code>. O valor total é a soma desses valores — uma
+multiplicação por linha, depois uma soma. O erro comum é inverter: somar todos os preços, somar todos os
+estoques e multiplicar os dois totais.</p>
+
+<div class="trypg" data-goal="texto:1278.00">
+  <p class="try-task">Rode: a resposta vem onze mil setecentos e dezenove reais, o que é absurdo para uma
+  padaria. Troque para somar a conta de cada linha — <code>sum(preco * estoque)</code> — e rode de novo.</p>
+<pre class="sql">select sum(preco) * sum(estoque)
+  as total
+from produtos;</pre>
+<pre class="out">
+   total
+--------
+11719.60
+(1 row)
+</pre>
+  <pre class="solucao">select sum(preco * estoque)
+  as total
+from produtos;</pre>
+</div>
+
+<p>A diferença é grande porque a multiplicação de totais soma coisas que não existem: ela pega o preço de um
+produto e multiplica pelo estoque de outro, várias vezes. O valor certo é <code>1278.00</code>; o errado é
+<code>11719.60</code>. E repare: os dois são números plausíveis à primeira vista — só a comparação com a
+prateleira revela qual está errado.</p>
+
+<p>A regra é a mesma da aula de junção, com outra roupa: <strong>a conta tem de acontecer no nível certo</strong>.
+Por produto, <code>preco * estoque</code>; para o total, a soma dessas contas. Escrever
+<code>sum(preco * estoque)</code> diz exatamente isso: para cada linha, multiplique; depois some tudo. O banco
+executa na ordem em que você escreveu, e é isso que faz a diferença.</p>
+
+<p>Um cuidado que volta de outra aula: se a consulta juntar <code>pedidos</code> com
+<code>itens_pedido</code>, somar <code>p.total</code> vai inflar. A soma certa de um relatório depende de
+onde a linha está — e <code>sum</code> não sabe disso, ela soma o que você mandar. Antes de fechar qualquer
+total, rode o detector de duas colunas da aula de junção: se <code>count(*)</code> for maior que
+<code>count(distinct p.id)</code>, alguém está repetido na lista e a soma vai sair maior que a gaveta.</p>
+
+<h2>6. Passo 3 — a média e o tipo que ela devolve</h2>
+
+<p>A média é a função que mais surpreende quem vem de planilha. <code>avg(preco)</code> não devolve
+<code>8.83</code>: devolve <code>8.8250000000000000</code>. Isso não é bug — é o tipo. A média de uma coluna
+<code>numeric</code> é <code>numeric</code>, e o PostgreSQL escolhe um número de casas suficiente para não
+perder precisão. Quem decide quantas casas mostrar é você, com <code>round</code>.</p>
+
+<div class="trypg" data-goal="texto:8.83">
+  <p class="try-task">Rode: a média sai com dezesseis casas. Envolva o cálculo em <code>round</code> com duas
+  casas — <code>round(avg(preco), 2)</code> — e rode de novo.</p>
+<pre class="sql">select avg(preco) as media
+from produtos;</pre>
+<pre class="out">
+             media
+------------------
+8.8250000000000000
+(1 row)
+</pre>
+  <pre class="solucao">select round(avg(preco), 2)
+  as media
+from produtos;</pre>
+</div>
+
+<p>O tipo também explica outra coisa: <code>avg</code> de coluna inteira (como <code>quantidade</code>)
+devolve <code>numeric</code>, e não inteiro. Média de 1, 2 e 4 é 2.33, não 2. O banco prefere te dar o número
+completo a arredondar por conta própria — decisão dele, e boa: arredondar cedo demais estraga soma depois.</p>
+
+<p><code>min</code> e <code>max</code> são as funções mais subestimadas do grupo. Elas funcionam com
+número, com texto e com data — e o resultado é sempre do tipo da coluna. Com datas, respondem “qual foi o
+primeiro pedido e qual foi o último”: <code>min(feito_em)</code> dá
+<code>2026-11-20 09:15:00-03</code> e <code>max(feito_em)</code> dá <code>2026-11-25 11:30:00-03</code>. Com
+texto, respondem “qual o primeiro e o último nome em ordem alfabética”: <code>Ana</code> e
+<code>Caio</code>. Não é “o mais antigo” no sentido de cadastro, é ordem de comparação — o que para data
+coincide e para texto nem sempre é o que a pessoa espera.</p>
+
+<dl class="anatomy">
+<dt>count(*)</dt>
+<dd>Conta linhas, inclusive as que têm nulo em tudo. Devolve <code>bigint</code>.</dd>
+<dt>count(coluna)</dt>
+<dd>Conta valores não nulos daquela coluna. Devolve <code>bigint</code>.</dd>
+<dt>sum(expressão)</dt>
+<dd>Soma os valores não nulos. A expressão pode ser uma conta, como <code>preco * estoque</code>. Devolve
+<code>bigint</code> para inteiros e <code>numeric</code> para decimais.</dd>
+<dt>avg(coluna)</dt>
+<dd>Soma e divide pela quantidade de valores não nulos. Devolve <code>numeric</code>, com muitas casas.</dd>
+<dt>round(valor, casas)</dt>
+<dd>Arredonda para o número de casas pedido. Não muda o tipo; muda a apresentação.</dd>
+<dt>as nome</dt>
+<dd>Dá nome à coluna do resultado. Sem isso, o cabeçalho mostra o texto da expressão.</dd>
+</dl>
+
+<p>E o <code>NULL</code> na média: <code>avg</code> ignora os nulos, tanto no numerador quanto no
+denominador. Se metade das cidades fosse nula, a média de “quantidade por cidade” seria calculada só com as
+que têm cidade — o que costuma ser o desejado, mas precisa ser dito em voz alta no relatório. Quando você
+quiser que o nulo conte como zero, a ferramenta é <code>coalesce(coluna, 0)</code> dentro da média.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório de clientes por cidade que perdia um cliente</p>
+<p>O painel mostrava “4 clientes” no topo e uma lista de cidades que somava 3. A causa era
+<code>count(*)</code> no total e <code>count(cidade)</code> no detalhe. Nenhum dos dois estava errado: eles
+respondiam perguntas diferentes. O conserto foi padronizar — o total passou a contar clientes com cidade, e
+uma linha “sem cidade informada” apareceu embaixo.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O ticket médio que não fechava com a gaveta</p>
+<p>A média de <code>total</code> dava 20.95, e a conta “faturamento dividido por pedidos” dava o mesmo — até o
+dia em que um pedido foi cancelado com <code>total</code> nulo. <code>avg</code> ignorou o nulo e dividiu por
+três em vez de quatro, subindo a média. O relatório certo passou a filtrar o status antes de tirar a média, e
+a diferença ficou visível em vez de escondida.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A soma de estoque que valia uma casa</p>
+<p>Alguém escreveu <code>sum(preco) * sum(estoque)</code> e o valor do estoque virou onze mil reais. O número
+foi para uma planilha de banco antes de alguém comparar com a prateleira. Desde então, a regra da padaria é
+simples: toda soma que envolve duas colunas se escreve como soma da conta, nunca como conta das somas.</p>
+</div>
+
+<h2>8. As tabelas de referência</h2>
+
+<p>A primeira lista o que cada função faz com o nulo e que tipo devolve. A segunda compara as três contagens
+com os números do nosso banco, para você reconhecer cada uma na hora do aperto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As funções e o que elas fazem com o NULL</caption>
+<thead><tr><th>Função</th><th>Com nulo</th><th>Sem linha nenhuma</th><th>Devolve</th></tr></thead>
+<tbody>
+<tr><td><code>count(*)</code></td><td>conta a linha do mesmo jeito</td><td>0</td><td><code>bigint</code></td></tr>
+<tr><td><code>count(coluna)</code></td><td>ignora a linha</td><td>0</td><td><code>bigint</code></td></tr>
+<tr><td><code>sum</code></td><td>ignora o valor</td><td><code>NULL</code></td><td><code>bigint</code> ou
+<code>numeric</code></td></tr>
+<tr><td><code>avg</code></td><td>ignora o valor, no numerador e no denominador</td><td><code>NULL</code></td><td><code>numeric</code></td></tr>
+<tr><td><code>min</code> / <code>max</code></td><td>ignoram o valor</td><td><code>NULL</code></td><td>o tipo da
+coluna</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Três contagens, três perguntas</caption>
+<thead><tr><th>Consulta</th><th>Resposta no nosso banco</th><th>Pergunta que ela responde</th></tr></thead>
+<tbody>
+<tr><td><code>count(*) from clientes</code></td><td>4</td><td>quantas linhas existem</td></tr>
+<tr><td><code>count(cidade) from clientes</code></td><td>3</td><td>quantos preencheram a cidade</td></tr>
+<tr><td><code>count(distinct cidade) from clientes</code></td><td>3</td><td>quantas cidades diferentes
+aparecem</td></tr>
+<tr><td><code>count(*) from pedidos where status = 'cancelado'</code></td><td>0</td><td>quantos pedidos
+cancelados (nenhum)</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A sócia quer o número que mais aparece em conversa de padaria: o <strong>ticket médio</strong> — o valor
+médio dos pedidos. Antes de escrever, traduza: “valor médio” é <code>avg</code>; a coluna com o valor é
+<code>total</code>; e, como a sócia quer um número com cara de dinheiro, o resultado passa por
+<code>round</code> com duas casas.</p>
+
+<p>Com os quatro pedidos do banco, a conta é 83.80 dividido por 4 — vinte e nove e setenta e cinco por pedido?
+Não: o ticket médio é 20.95, porque 83.80 dividido por 4 é 20.95. O <code>round</code> só entra para não
+mostrar as dezesseis casas do <code>numeric</code>.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o ticket médio</p>
+<div class="ex-code">select round(avg(<input data-answer="total">), 2) as ticket
+from pedidos;</div>
+<p class="ex-dica">Dica: é a coluna que guarda o valor do pedido — a mesma que você somou no passo 2, agora
+dentro de <code>avg</code>.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>As três funções resumem um conjunto de linhas em um valor. <code>count(*)</code> conta linhas;
+<code>count(coluna)</code> conta valores; <code>sum</code> soma valores e ignora nulos; <code>avg</code> soma e
+divide pelos não nulos; <code>min</code> e <code>max</code> acham extremos. Sem linha nenhuma,
+<code>count</code> devolve 0 e as outras devolvem <code>NULL</code>.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual a diferença entre <code>count(*)</code> e
+<code>count(cidade)</code>?</p>
+<label><input type="radio" name="q1"> nenhuma: as duas contam linhas</label>
+<label><input type="radio" name="q1"> <code>count(*)</code> conta linhas; <code>count(cidade)</code> conta só
+as linhas em que a cidade não é nula</label>
+<label><input type="radio" name="q1"> <code>count(cidade)</code> conta as cidades diferentes</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. <code>select sum(total) from pedidos where status =
+'cancelado'</code> devolve o quê, se não há pedido cancelado?</p>
+<label><input type="radio" name="q2"> zero</label>
+<label><input type="radio" name="q2"> uma linha com 0.00</label>
+<label><input type="radio" name="q2"> <code>NULL</code>, porque não houve valor para somar</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>avg(preco)</code> aparece com dezesseis
+casas?</p>
+<label><input type="radio" name="q3"> porque a média de <code>numeric</code> devolve <code>numeric</code>, com
+precisão alta; quem arredonda é o <code>round</code></label>
+<label><input type="radio" name="q3"> porque o banco guarda os preços com dezesseis casas</label>
+<label><input type="radio" name="q3"> porque falta <code>distinct</code> na consulta</label>
+</div>
+
+<p>Uma última conferência, que a Ana passou a fazer sempre: some as partes e compare com o todo. O
+faturamento total tem de ser igual à soma do faturamento de cada status; a contagem de clientes tem de ser
+igual à contagem por cidade mais os sem cidade. Quando as partes não fecham com o todo, o erro está numa das
+consultas — e é muito mais barato descobrir isso no terminal do que na conversa com a sócia.</p>
+
+<p>Na próxima aula a Ana junta tudo o que aprendeu numa consulta só: contar e somar <em>por grupo</em> — por
+status, por categoria, por cliente —, que é onde o relatório de verdade começa.</p>
+
+<h2>Resumo</h2>
+
+<p><code>count(*)</code> conta linhas; <code>count(coluna)</code> conta valores preenchidos; a diferença entre
+as duas é o número de nulos. <code>count(distinct coluna)</code> conta valores diferentes, e o
+<code>distinct</code> trata o <code>NULL</code> como um valor entre os demais. Sem linha nenhuma,
+<code>count</code> devolve 0.</p>
+
+<p><code>sum</code> soma valores e ignora nulos; <code>avg</code> soma e divide pela quantidade de valores não
+nulos, devolvendo <code>numeric</code> — daí as casas decimais que o <code>round</code> doma. As duas devolvem
+<code>NULL</code> quando não há linha, e é aí que <code>coalesce</code> entra. <code>min</code> e
+<code>max</code> completam o time e funcionam com número, texto e data.</p>
+
+<p>E a regra que vale além desta aula: a conta tem de acontecer no nível certo. Valor do estoque é
+<code>sum(preco * estoque)</code>, não <code>sum(preco) * sum(estoque)</code>; ticket médio é
+<code>avg(total)</code>, não a média das médias. Quando o número parecer estranho, escreva a consulta de novo
+em voz alta: se a frase não fizer sentido na padaria, a conta também não faz.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

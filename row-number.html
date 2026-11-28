@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ROW_NUMBER | Guia PostgreSQL</title>
+<meta name="description" content="ROW_NUMBER no PostgreSQL: numerar linhas com over (order by), o que decide a ordem, o empate que embaralha a numeração, paginação determinística e o uso em subconsulta.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">ROW_NUMBER</span></h1>
+<p class="intro">A Ana precisa entregar um relatório com os pedidos da semana numerados: o primeiro, o
+segundo, o terceiro. Parece bobo até ela tentar. O banco não tem uma coluna “número do pedido na lista”,
+porque o banco não guarda lista nenhuma — ele guarda linhas, e a ordem delas só existe quando alguém
+pede. Nesta aula a Ana conhece a <code>row_number</code>, a primeira função que existe só como janela:
+ela devolve um número para cada linha, seguindo a ordem que você declarar dentro do <code>over</code>.
+No caminho, ela descobre por que essa numeração é a base da paginação que não repete linha e do
+“primeiro de cada cliente” que ela vai usar muito daqui para frente.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que a <code>row_number()</code> devolve e por que ela precisa de <code>over</code>.</li>
+  <li>Que a ordem da numeração vem do <code>order by</code> de dentro do <code>over</code>, e não da
+  ordem da tela.</li>
+  <li>O que acontece quando duas linhas empatam — e por que isso quebra a paginação.</li>
+  <li>Como reiniciar a contagem por grupo com <code>partition by</code>.</li>
+  <li>Por que o número não pode ser usado direto no <code>where</code>.</li>
+  <li>O padrão de subconsulta para paginar e para escolher uma linha de cada grupo.</li>
+</ul>
+</div>
+
+<h2>1. A cena: uma lista que precisa de número</h2>
+
+<p>O contador da padaria pediu um relatório simples: os quatro pedidos da semana, do maior valor para o
+menor, com uma coluna de posição. “Quero saber qual foi o campeão, qual foi o segundo”, ele disse. A Ana
+olhou a tabela <code>pedidos</code> e viu o que sempre vê: <code>id</code>, <code>cliente_id</code>,
+<code>feito_em</code>, <code>status</code> e <code>total</code>. Nenhuma coluna de posição.</p>
+
+<p>A primeira ideia dela foi usar o <code>id</code>. Mas o <code>id</code> não é posição: ele é a
+identidade da linha, nasceu junto com ela e nunca muda. O pedido de número 3 pode ser o mais caro da
+semana ou o mais barato — o <code>id</code> não sabe de nada disso. Usar o <code>id</code> como “número
+na lista” é como usar o número do cadastro do cliente como “ordem de chegada na fila”: são coisas
+diferentes que só coincidem por acaso.</p>
+
+<p>A segunda ideia foi contar com o <code>row_number</code>… sem saber que ele existia. É normal: quem
+vem de planilha pensa em “arrastar a coluna de números para baixo” e espera que o banco tenha o mesmo
+gesto. Tem, e o nome é este. A diferença é que, no banco, a numeração é uma <strong>decisão da
+consulta</strong>: você diz em que ordem numerar, e o número é recalculado a cada execução. Se a ordem
+mudar, os números mudam junto — e é justamente isso que a torna útil.</p>
+
+<h2>2. A primeira função que só existe como janela</h2>
+
+<p>Nas aulas anteriores a Ana aprendeu que <code>sum(total) over ()</code> é a mesma <code>sum</code> de
+sempre, só que sem juntar as linhas. A <code>row_number</code> é diferente: ela <em>só</em> existe como
+janela. Não há uma agregação chamada <code>row_number</code> para usar sozinha — o número de uma linha
+depende da posição dela dentro de um conjunto ordenado, e “posição dentro de um conjunto” é exatamente o
+que o <code>over</code> declara.</p>
+
+<p>Por isso, quem escreve <code>row_number()</code> sem <code>over</code> leva um erro direto e curto. A
+mensagem vale ser lida, porque ela nomeia o que falta:</p>
+
+<pre class="term">loja=# select id, row_number() as posicao from pedidos;
+ERROR:  window function row_number requires an OVER clause
+LINE 1: select id, row_number() as posicao from pedidos
+                   ^</pre>
+
+<p>“Função de janela <code>row_number</code> exige uma cláusula <code>OVER</code>.” O banco não está
+sendo chato: sem dizer <em>em que ordem</em> numerar, não existe resposta possível. A função precisa de
+duas informações — quais linhas entram na conta e em que sequência — e as duas moram dentro do
+<code>over</code>.</p>
+
+<p>Com o <code>over</code> no lugar, a função devolve um inteiro para cada linha de entrada, começando em
+1. Não reduz nada, não agrupa nada, não junta linhas: devolve o mesmo número de linhas que recebeu, com
+uma coluna a mais. É a definição de função de janela aplicada a um caso em que a “conta” é só a posição
+da linha na fila.</p>
+
+<dl class="anatomy">
+<dt>row_number()</dt>
+<dd>Devolve a posição da linha dentro da janela, contando de 1 em 1, sem repetir e sem pular.</dd>
+<dt>over (order by …)</dt>
+<dd>A fila que a numeração segue. Sem <code>order by</code>, a ordem é a que o banco entregar — e
+ninguém promete qual é.</dd>
+<dt>partition by</dt>
+<dd>Divide a fila em grupos e recomeça a contagem em cada grupo.</dd>
+<dt>empate</dt>
+<dd>Duas linhas com o mesmo valor na coluna da ordem. A <code>row_number</code> desempata por conta
+própria, e você não escolhe quem vem primeiro.</dd>
+<dt>subconsulta</dt>
+<dd>Consulta dentro da consulta. É onde o número vira coluna utilizável, porque o <code>where</code>
+não enxerga janelas.</dd>
+<dt>paginação</dt>
+<dd>Entregar o resultado em pedaços (“os 10 primeiros”, “do 11 ao 20”) sem repetir nem perder
+linhas.</dd>
+</dl>
+
+<h2>3. over (order by …): de onde vem a ordem</h2>
+
+<p>Aqui está o ponto que separa quem entendeu de quem só copiou. Uma consulta tem, no máximo, dois
+lugares com <code>order by</code>: um dentro do <code>over</code> e um no fim, que ordena a
+<strong>tela</strong>. Eles não são a mesma coisa e podem discordar.</p>
+
+<p>O <code>order by</code> de dentro do <code>over</code> responde “em que ordem os números são
+distribuídos”. O <code>order by</code> do fim responde “em que ordem as linhas aparecem no resultado”.
+Se você numerar por valor e mandar exibir por data, os números aparecem embaralhados na tela — o que é
+legítimo, mas quase sempre é sinal de que a Ana queria as duas coisas na mesma ordem.</p>
+
+<p>O caso mais enganoso é o <code>over ()</code> vazio, aquele que a aula de janelas usou para somar
+tudo. Sem <code>order by</code>, ele numera as linhas na ordem em que elas chegam da tabela — que, numa
+tabela pequena e recém-criada, costuma ser a ordem de inserção. A Ana roda, vê 1, 2, 3, 4 na ordem dos
+ids, e conclui que “funcionou”. Não funcionou: funcionou <em>por enquanto</em>. Nada no SQL garante essa
+ordem, e no dia em que a tabela ganhar um índice ou o banco resolver ler as linhas de outro jeito, os
+números saem diferentes e o relatório muda sozinho.</p>
+
+<p>A regra é curta e vale para toda função de janela: <strong>se o resultado depende da ordem, escreva a
+ordem</strong>. O banco não adivinha; ele obedece.</p>
+
+<h2>4. Missão 1: numerar do mais caro ao mais barato</h2>
+
+<p>Na caixa, a consulta da Ana numera os pedidos com o <code>over</code> vazio. O resultado tem os
+números certinhos, mas na ordem errada: o pedido de <code>37.00</code> apareceu como o terceiro. A
+missão é colocar a ordem dentro do <code>over</code> e ver o campeão virar o número 1.</p>
+
+<div class="trypg" data-goal="texto:37.00 |       1;;texto:(4 rows)">
+  <p class="try-task">A numeração está na ordem física da tabela. Faça ela seguir o valor: coloque
+  <code>order by total desc</code> dentro do <code>over</code> e confira que o pedido de
+  <code>37.00</code> virou a posição 1.</p>
+<pre class="sql">select id, total, row_number() over () as posicao
+  from pedidos
+ order by posicao;</pre>
+<pre class="out">
+id | total | posicao
+---+-------+--------
+ 1 | 24.90 |       1
+ 2 | 12.00 |       2
+ 3 | 37.00 |       3
+ 4 |  9.90 |       4
+(4 rows)
+</pre>
+<pre class="solucao">select id, total, row_number() over (order by total desc) as posicao
+  from pedidos
+ order by posicao;</pre>
+</div>
+
+<p>Depois de rodar, o painel mostra o pedido 3 com <code>37.00</code> na posição 1 e o pedido 4 com
+<code>9.90</code> na posição 4. Repare que o <code>order by posicao</code> do fim continua ali, e é ele
+que faz a tabela aparecer na ordem dos números — se você o apagasse, a tela poderia vir em qualquer
+ordem, mesmo com os números certos.</p>
+
+<p>Aquela última linha do <code>over</code> é a única diferença entre as duas consultas: onze caracteres
+que mudam o resultado por completo. E note o que <em>não</em> mudou: a função continua
+<code>row_number()</code>, o alias continua <code>posicao</code>, a lista de colunas continua a mesma.
+Função de janela é assim — o esqueleto é estável e a decisão mora no parêntese.</p>
+
+<pre class="term">loja=# select id, total, row_number() over (order by total desc) as posicao
+loja-#   from pedidos order by posicao;
+ id | total | posicao
+----+-------+---------
+  3 | 37.00 |       1
+  1 | 24.90 |       2
+  2 | 12.00 |       3
+  4 |  9.90 |       4
+(4 rows)</pre>
+
+<p>Vale reparar numa coisa que confunde: o número é <strong>calculado</strong>, não guardado. Se amanhã
+o pedido 2 receber um item a mais e o total dele subir para <code>50.00</code>, a mesma consulta devolve
+outra numeração, sem ninguém atualizar coluna nenhuma. Isso é uma vantagem (o relatório nunca fica
+velho) e uma armadilha (não existe “posição oficial” de um pedido para guardar em outro lugar).</p>
+
+<h2>5. O empate e o desempate</h2>
+
+<p>Agora o problema que ninguém vê chegando. Suponha que dois pedidos tenham o mesmo total — na padaria
+isso acontece toda semana, porque os pedidos são combinações de poucos produtos. A
+<code>row_number</code> vai dar 1 para um e 2 para o outro, mas <em>não</em> decide qual é qual por
+mérito: ela desempata na ordem em que as linhas chegaram.</p>
+
+<p>“E daí?”, você pensa. Daí que a ordem em que as linhas chegam não é garantida, e por isso a
+numeração de linhas empatadas pode mudar entre uma execução e outra — principalmente quando a tabela
+cresce e o banco muda o plano de leitura. A Ana já viveu isso: exportou a página 1 do relatório numa
+sexta-feira, exportou a página 2 na segunda, e o mesmo pedido apareceu nas duas páginas. Um cliente a
+menos no total e um pedido contado duas vezes.</p>
+
+<p>O conserto é sempre o mesmo: <strong>acrescente uma coluna que não empata</strong> na ordem, de
+preferência a chave primária. <code>order by total desc, id</code> diz “do maior para o menor e, entre
+os iguais, o de menor id primeiro”. A partir daí a numeração é determinística: rodando mil vezes, o mesmo
+pedido recebe o mesmo número.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As duas formas de entregar o relatório em pedaços</caption>
+<thead><tr><th></th><th><code>limit</code> / <code>offset</code></th><th><code>row_number</code> + filtro</th></tr></thead>
+<tbody>
+<tr><td>Como se escreve</td><td><code>order by total desc limit 2 offset 2</code></td><td><code>where posicao between 3 and 4</code></td></tr>
+<tr><td>Com empate na ordem</td><td>pode repetir ou pular linha entre páginas</td><td>também pode, se faltar desempate</td></tr>
+<tr><td>Precisa de subconsulta</td><td>não</td><td>sim</td></tr>
+<tr><td>Serve para</td><td>“quero a segunda página” simples</td><td>“quero a linha 2 de cada grupo”</td></tr>
+<tr><td>Volta à primeira página</td><td>um <code>offset</code> novo a cada página</td><td>um intervalo novo a cada página</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Leia a segunda linha com atenção, porque ela é a lição: <strong>a paginação não fica determinística
+por causa da ferramenta, e sim por causa da ordem</strong>. Tanto <code>limit</code> quanto
+<code>row_number</code> entregam pedaços estáveis quando a ordem é única; nenhum dos dois conserta uma
+ordem que empata. O desempate é trabalho de quem escreve a consulta.</p>
+
+<h2>6. Missão 2: a numeração que recomeça por cliente</h2>
+
+<p>O contador gostou do relatório e pediu outro: “para cada cliente, qual foi o primeiro pedido e qual
+foi o segundo?”. Agora a fila não é uma só: é uma fila por cliente. Quem faz isso é o
+<code>partition by</code>, que a aula de janelas apresentou somando — aqui ele numera.</p>
+
+<div class="trypg" data-goal="texto:2026-11-23 |       1;;texto:2026-11-25 |       1">
+  <p class="try-task">A numeração está correndo pelo banco inteiro: o pedido de 23/11 saiu como 3. Divida
+  a janela por cliente (<code>partition by cliente_id</code>) para cada cliente ter a própria contagem,
+  e confira que os pedidos de 23/11 e de 25/11 viram posição 1.</p>
+<pre class="sql">select cliente_id, id, feito_em::date as dia,
+       row_number() over (order by feito_em) as posicao
+  from pedidos
+ order by cliente_id, posicao;</pre>
+<pre class="out">
+cliente_id | id | dia        | posicao
+-----------+----+------------+--------
+         1 |  1 | 2026-11-20 |       1
+         1 |  2 | 2026-11-22 |       2
+         2 |  3 | 2026-11-23 |       3
+         3 |  4 | 2026-11-25 |       4
+(4 rows)
+</pre>
+<pre class="solucao">select cliente_id, id, feito_em::date as dia,
+       row_number() over (partition by cliente_id order by feito_em) as posicao
+  from pedidos
+ order by cliente_id, posicao;</pre>
+</div>
+
+<p>O resultado tem quatro linhas, como antes, mas a coluna de posição agora tem dois 1 e um 2. O cliente
+1 fez dois pedidos (posições 1 e 2, na ordem das datas); os clientes 2 e 3 fizeram um cada, e cada um
+deles é o “primeiro” da própria história. A conta reinicia a cada partição porque, para o banco, cada
+partição é uma lista separada — exatamente o que o <code>partition by</code> fez na soma da aula
+anterior.</p>
+
+<p>Uma consequência importante: com <code>partition by</code>, o <code>order by</code> de dentro do
+<code>over</code> ordena <em>dentro</em> de cada grupo, não entre os grupos. Não existe “cliente 1 antes
+do cliente 2” na numeração — existe posição 1 do cliente 1 e posição 1 do cliente 2. Quem ordena os
+grupos na tela é o <code>order by</code> do fim, que aqui é <code>cliente_id, posicao</code>.</p>
+
+<p>Esse é o gesto que a Ana vai repetir muito: “a primeira compra de cada cliente”, “o item mais caro de
+cada pedido”, “a última visita de cada mês”. Todos começam com a mesma frase —
+<code>row_number() over (partition by … order by …)</code> — e terminam com um filtro no número, na
+subconsulta, que é o assunto da próxima seção.</p>
+
+<h2>7. Missão 3: paginar sem repetir linha</h2>
+
+<p>O relatório do contador vai virar uma tela com dois pedidos por página. A Ana já sabe que dá para
+fazer isso com <code>limit</code> e <code>offset</code>, mas quer o número na tela também — “página 2 de
+2, pedidos 3 e 4”. Para isso, o número precisa sair da janela e virar <strong>coluna filtrável</strong>,
+e é aí que aparece um limite do SQL: o <code>where</code> roda antes das janelas, então ele não enxerga
+<code>posicao</code>.</p>
+
+<p>O caminho é embrulhar a consulta numa subconsulta e filtrar fora, no <code>where</code> de fora, que
+roda depois. Na caixa, a subconsulta já está pronta e devolve os quatro pedidos numerados; a missão é
+recortar a segunda página com <code>where posicao between 3 and 4</code>.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:37.00">
+  <p class="try-task">A consulta devolve os quatro pedidos numerados. Recorte só a segunda página — as
+  posições 3 e 4 — com um <code>where</code> na consulta de fora, e clique em Rodar: têm de sobrar duas
+  linhas.</p>
+<pre class="sql">select posicao, id, total
+  from (select id, total,
+               row_number() over (order by cliente_id, id) as posicao
+          from pedidos) t
+ order by posicao;</pre>
+<pre class="out">
+posicao | id | total
+--------+----+------
+      1 |  1 | 24.90
+      2 |  2 | 12.00
+      3 |  3 | 37.00
+      4 |  4 |  9.90
+(4 rows)
+</pre>
+<pre class="solucao">select posicao, id, total
+  from (select id, total,
+               row_number() over (order by cliente_id, id) as posicao
+          from pedidos) t
+ where posicao between 3 and 4
+ order by posicao;</pre>
+</div>
+
+<p>Três detalhes do resultado. Primeiro: a subconsulta precisa de um nome, e o nome escolhido foi
+<code>t</code> — é o apelido da tabela temporária que ela produz; sem ele, o banco reclama de sintaxe.
+Segundo: o <code>where</code> de fora usa <code>posicao</code>, que é o alias criado <em>dentro</em> da
+subconsulta; o de dentro não poderia, porque ali a janela está sendo calculada. Terceiro: o
+<code>order by</code> no fim continua necessário, porque a subconsulta não promete ordem nenhuma.</p>
+
+<p>Repare também na ordem que a janela usa: <code>order by cliente_id, id</code>. Duas colunas, a
+segunda sem empatar. Essa é a diferença entre uma paginação que a Ana pode publicar e uma que vai
+enganar alguém na segunda-feira. Se ela usasse só <code>cliente_id</code>, os dois pedidos do cliente 1
+empatariam, e o número 1 poderia cair em qualquer um dos dois.</p>
+
+<h2>8. O número só vale depois de calculado</h2>
+
+<p>Vale registrar o erro que aparece quando a pessoa tenta economizar a subconsulta. A tentativa é
+natural — colocar a janela direto no filtro — e a resposta do banco é curta:</p>
+
+<pre class="term">loja=# select id from pedidos where row_number() over (order by total desc) = 1;
+ERROR:  window functions are not allowed in WHERE
+LINE 1: select id from pedidos where row_number() over (order by total desc) = 1
+                                     ^</pre>
+
+<p>“Funções de janela não são permitidas no <code>WHERE</code>.” É a mesma ordem de execução que a aula
+de janelas explicou: <code>from</code>, <code>where</code>, <code>group by</code>, janelas,
+<code>select</code>, <code>order by</code>, <code>limit</code>. O <code>where</code> está duas etapas
+antes da janela, então no momento do filtro o número ainda não existe. A subconsulta resolve porque o
+<code>where</code> de fora roda depois que a de dentro já produziu a coluna.</p>
+
+<p>Esse padrão — calcular a janela dentro, filtrar fora — é o mesmo para todos os casos: pegar a posição
+1, pegar as duas primeiras, pegar tudo acima da média, pegar a linha mais recente de cada grupo. A forma
+muda pouco; o que muda é a função e a ordem. Guarde o esqueleto:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que você quer x o que escrever</caption>
+<thead><tr><th>A pergunta da padaria</th><th>Como se escreve</th></tr></thead>
+<tbody>
+<tr><td>Numerar os pedidos do maior para o menor</td><td><code>row_number() over (order by total desc)</code></td></tr>
+<tr><td>Numerar os pedidos de cada cliente por data</td><td><code>row_number() over (partition by cliente_id order by feito_em)</code></td></tr>
+<tr><td>Trazer a segunda página, 10 por página</td><td><code>where posicao between 11 and 20</code>, na consulta de fora</td></tr>
+<tr><td>Trazer o pedido mais recente de cada cliente</td><td><code>where posicao = 1</code>, com <code>order by feito_em desc</code> na janela</td></tr>
+<tr><td>Escolher uma linha qualquer de cada grupo</td><td><code>row_number</code> é a escolha; <code>rank</code> e <code>dense_rank</code> são a próxima aula</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma última ressalva de quem já se queimou: paginar com <code>offset</code> grande é lento, porque o
+banco precisa produzir e descartar todas as linhas anteriores. Para o relatório de quatro linhas da Ana,
+irrelevante; para uma tabela de milhões, a paginação por <em>chave</em> (“me dá os 10 seguintes depois
+deste id”) é o caminho. É assunto de índice e plano, mais adiante no guia.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que mudou de ordem sem ninguém mexer</p>
+<p>A Ana publicou o relatório na sexta e, na segunda, o campeão era outro — com os mesmos dados. A causa
+era o <code>over ()</code> vazio: a numeração seguia a ordem física da tabela, e um índice novo mudou
+essa ordem. O conserto foi declarar a ordem dentro do <code>over</code> e desempatar pelo
+<code>id</code>. Nada no banco mudou; a consulta passou a <em>dizer</em> o que queria.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A linha que apareceu em duas páginas</p>
+<p>Com dois pedidos empatados no total e uma paginação de <code>limit</code> e <code>offset</code> por
+essa coluna, o mesmo pedido saiu no fim da página 1 e no começo da página 2, e outro pedido não saiu em
+página nenhuma. A causa é a mesma da seção 5: ordem que empata. O conserto é o desempate
+(<code>order by total desc, id</code>), e o sintoma — “a soma das páginas não fecha com o total” — é o
+jeito mais rápido de desconfiar do problema.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A numeração que recomeçou sem querer</p>
+<p>Um colega pediu “a posição de cada pedido no mês” e recebeu três pedidos com posição 1. Ele tinha
+posto <code>partition by date_trunc('month', feito_em)</code> copiando de outra consulta, e como todos
+os pedidos são de novembro, cada mês virou uma partição só. Partição não é ordenação: ela divide; quem
+ordena é o <code>order by</code>. Quando a numeração “recomeça do nada”, procure um
+<code>partition by</code> a mais.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. De onde vem a ordem que a <code>row_number</code>
+usa?</p>
+<label><input type="radio" name="q1"> do <code>order by</code> do fim da consulta</label>
+<label><input type="radio" name="q1"> do <code>order by</code> de dentro do <code>over</code></label>
+<label><input type="radio" name="q1"> da ordem física da tabela, sempre</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Dois pedidos têm o mesmo total e você usa
+<code>row_number() over (order by total desc)</code>. O que acontece?</p>
+<label><input type="radio" name="q2"> o banco recusa a consulta, porque ordem que empata não é
+permitida</label>
+<label><input type="radio" name="q2"> os dois recebem o mesmo número</label>
+<label><input type="radio" name="q2"> cada um recebe um número, mas quem vem primeiro não é
+garantido</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que o número da
+<code>row_number</code> não pode aparecer direto no <code>where</code>?</p>
+<label><input type="radio" name="q3"> porque o <code>where</code> roda antes das janelas: o número ainda
+não existe quando o filtro acontece</label>
+<label><input type="radio" name="q3"> porque <code>row_number</code> devolve número e o
+<code>where</code> só aceita texto</label>
+<label><input type="radio" name="q3"> porque <code>where</code> não aceita alias</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a numeração por cliente</p>
+<div class="ex-code">select cliente_id, id, feito_em::date as dia,
+       row_number() over (partition by cliente_id <input data-answer="order by feito_em">) as posicao
+  from pedidos
+ order by cliente_id, posicao;</div>
+<p class="ex-dica">Dica: falta a segunda metade da janela, a que decide a sequência dentro de cada
+cliente. São três palavras, na ordem em que aparecem no <code>over</code>.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>row_number()</code> devolve a posição da linha dentro da janela, de 1 em 1, sem repetir e sem
+pular, e por isso só existe com <code>over</code>. A sequência vem do <code>order by</code> de dentro do
+<code>over</code> — não do <code>order by</code> do fim, que só arruma a tela. Com
+<code>partition by</code>, a contagem reinicia em cada grupo; sem ele, é uma fila só.</p>
+
+<p>A armadilha é o empate: sem uma coluna que desempate, a numeração de linhas iguais é arbitrária e
+pode mudar entre execuções, o que estraga paginação e relatório publicado. O par
+<code>order by total desc, id</code> resolve. E como o <code>where</code> roda antes das janelas, o
+número só pode ser filtrado na consulta de fora: é o padrão “calcula dentro, filtra fora”, que serve para
+paginar e para escolher uma linha de cada grupo. Na próxima aula, a Ana mostra que esse “número” tem dois
+parentes que lidam melhor com empate: <code>rank</code> e <code>dense_rank</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

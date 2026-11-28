@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glossário | Guia PostgreSQL</title>
+<meta name="description" content="Os 40 termos do guia em uma frase cada, de ACL a window function, com o link da aula onde o termo aparece na prática — glossário de PostgreSQL em português.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Glossário</span></h1>
+<p class="intro">Toda conversa sobre banco de dados tem um vocabulário próprio, e ele aparece rápido: em
+uma reunião alguém fala de <em>índice</em>, em um erro aparece <em>SQLSTATE</em>, em um tutorial surge
+<em>CTE</em>. Quem está começando trava não por falta de raciocínio, mas por falta de tradução. Esta
+página é essa tradução: quarenta termos do guia, cada um com uma frase de definição e o link da aula
+onde ele aparece de verdade. A ideia é ser o lugar onde a Ana olha por trinta segundos antes de voltar
+ao que estava fazendo.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O vocabulário mínimo para ler uma mensagem de erro sem se perder.</li>
+  <li>Como usar esta página em trinta segundos: buscar, ler a frase, seguir o link.</li>
+  <li>Os quarenta termos do guia, em ordem alfabética, com a aula de cada um.</li>
+  <li>Quais termos costumam ser confundidos entre si (e a diferença em uma linha).</li>
+  <li>Como conferir no próprio banco o que um termo significa, quando a dúvida é sobre o seu caso.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página (e o que ela não cobre)</h2>
+
+<p>Glossário não ensina: ele desambigua. Se você já sabe o que é <code>select</code> e só quer lembrar
+o nome daquele comando que desfaz a transação, aqui está em uma linha. Se você não sabe o que é
+transação, a linha serve para decidir se vale abrir a aula — e o link leva direto para ela. É uma
+página de passagem, não de estudo: ninguém aprende PostgreSQL lendo glossário, mas todo mundo destrava
+uma leitura difícil com ele.</p>
+
+<p>Os quarenta termos foram escolhidos por um critério simples: aparecem em pelo menos duas aulas do
+guia e aparecem em mensagens de erro, documentação ou conversa de trabalho. Ficaram de fora os nomes
+internos do motor — coisas como <em>heap</em>, <em>tuplestore</em>, <em>relcache</em> — que só ajudam
+quem já está mexendo no código do PostgreSQL. Também ficaram de fora as funções soltas: para essas, a
+página certa é <a href="ref-funcoes.html">Funções</a>, que lista por categoria.</p>
+
+<p>Ela <strong>não</strong> cobre os comandos do psql (barras invertidas, atalhos de edição), que têm
+página própria em <a href="ref-comandos-psql.html">Comandos do psql</a>, nem os tipos de dados um a um,
+que estão em <a href="ref-tipos.html">Tipos</a>. O recorte é vocabulário de conceito: o que é, para que
+serve e onde aprender.</p>
+
+<p>Uma dica de uso que vale mais que a lista inteira: procure com <code>Ctrl+F</code> pelo termo em
+inglês. Quase tudo no PostgreSQL tem nome em inglês, e as mensagens de erro usam esse nome. Quando o
+texto que você tem em mãos diz <em>constraint</em> e esta página diz <em>restrição</em>, a busca falha —
+por isso cada verbete traz o nome em inglês entre parênteses, que é o que aparece na tela.</p>
+
+<h2>2. O essencial em 10 linhas</h2>
+
+<p>Um punhado de termos responde por quase toda conversa do dia a dia. <strong>Tabela</strong> é
+onde os dados moram; <strong>linha</strong> é um registro e <strong>coluna</strong> é um campo com tipo
+fixo. <strong>Chave primária</strong> identifica a linha; <strong>chave estrangeira</strong> aponta para
+a linha de outra tabela. <strong>SELECT</strong> lê, <strong>INSERT</strong> acrescenta,
+<strong>UPDATE</strong> altera, <strong>DELETE</strong> apaga.</p>
+
+<p><strong>WHERE</strong> é o filtro que decide quais linhas entram em cada um desses quatro. Um
+<strong>índice</strong> é a estrutura que evita varrer a tabela inteira para achar poucas linhas, e o
+<strong>plano de execução</strong> é o que o banco pretende fazer para responder — o
+<code>explain</code> mostra esse plano. <strong>Transação</strong> é o pacote tudo-ou-nada, e
+<strong>NULL</strong> é a ausência de valor, que não é zero nem texto vazio.</p>
+
+<p>Se você entender esses, lê 80% das mensagens de erro do guia. O resto da lista é vocabulário
+que aparece quando o assunto aperta: isolamento quando há concorrência, privilégio quando há mais de
+uma pessoa usando o banco, JSONB quando o dado não tem forma fixa.</p>
+
+<pre class="term">loja=# select current_user, current_database();
+ current_user | current_database
+--------------+------------------
+ postgres     | loja
+(1 row)
+
+loja=# show search_path;
+   search_path
+-----------------
+ "$user", public
+(1 row)</pre>
+
+<p>Esses dois comandos respondem "onde eu estou" — e as três palavras que aparecem neles são verbetes
+deste glossário: <em>role</em> (o <code>current_user</code>), <em>banco</em> (o
+<code>current_database</code>) e <em>esquema</em> (o <code>public</code> do <code>search_path</code>).
+Sempre que uma consulta funciona em uma janela e falha em outra, a diferença costuma estar em uma
+dessas três coisas, não no SQL.</p>
+
+<h2>3. Anatomia de um verbete</h2>
+
+<p>Cada linha das quatro tabelas segue o mesmo desenho: o termo, em uma frase, e onde aprender. A frase
+não tenta ser completa — ela tenta ser suficiente para você decidir se precisa abrir a aula.</p>
+
+<dl class="anatomy">
+<dt>termo</dt>
+<dd>O nome que você vai ouvir, em português, com o original em inglês entre parênteses quando os dois
+circulam. É por ele que se busca com <code>Ctrl+F</code>.</dd>
+<dt>em uma frase</dt>
+<dd>A definição curta, com a palavra técnica explicada por analogia quando dá. Sem exemplo longo: isso
+é trabalho da aula.</dd>
+<dt>onde aprender</dt>
+<dd>O link da aula em que o termo aparece em uso — com consulta, saída e erro de verdade. Se o termo
+aparece em várias, o link é a da primeira aparição.</dd>
+<dt>termo irmão</dt>
+<dd>O termo vizinho que costuma ser confundido. Quando a confusão é comum, o verbete cita o outro na
+própria frase.</dd>
+<dt>nome no motor</dt>
+<dd>Como o termo aparece em mensagem de erro e em catálogo: <code>constraint</code>,
+<code>relation</code>, <code>role</code>, <code>transaction</code>. É esse nome que se digita ao
+pesquisar.</dd>
+<dt>nível do guia</dt>
+<dd>Onde o assunto é apresentado. Fundamentos, modelagem, consultas, desempenho ou operação: o glossário
+não separa por nível nas tabelas, mas o link mostra.</dd>
+</dl>
+
+<p>Há uma razão para a frase ser curta: definição longa em glossário é definição que ninguém lê. Quem
+precisa de nuance abre a aula; quem precisa destravar a leitura de um erro lê a linha e segue. Se a
+frase não bastar, o link está na mesma linha — e é isso que faz o formato funcionar.</p>
+
+<p>Vale lembrar que o próprio banco é um glossário consultável. O catálogo <code>pg_class</code> guarda
+uma linha por objeto — tabela, índice, sequência, visão — e a coluna <code>relkind</code> diz de que
+tipo ele é: <code>r</code> para tabela comum, <code>i</code> para índice, <code>S</code> para sequência.
+É a resposta definitiva para "esse nome é tabela ou é índice?", pergunta que em conversa de plantão
+aparece mais do que se imagina.</p>
+
+<pre class="term">loja=# select relname, relkind
+loja-#   from pg_class
+loja-#  where relname like 'produtos%'
+loja-#  order by relkind;
+    relname      | relkind
+-----------------+---------
+ produtos_id_seq | S
+ produtos_pkey   | i
+ produtos        | r
+(3 rows)</pre>
+
+<p>Três objetos com o mesmo prefixo e três papéis diferentes: o contador do <code>id</code> é a
+sequência, a chave primária é o índice, e <code>produtos</code> sozinho é a tabela onde as linhas
+moram. Quem apaga "a tabela produtos" não apaga os outros dois por acidente: eles caem junto, e é por
+isso que o catálogo mostra os três.</p>
+
+<h2>4. De A a D</h2>
+
+<p>O começo do alfabeto concentra o vocabulário de permissão e de estrutura: quem pode o quê, como o
+banco guarda, como se identifica uma linha. São termos que aparecem cedo no guia e voltam sempre.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Termos de A a D</caption>
+<thead>
+<tr><th>Termo</th><th>Em uma frase</th><th>Onde aprender</th></tr>
+</thead>
+<tbody>
+<tr><td>ACL</td><td>A lista de quem pode o quê em cada objeto, alterada por
+<code>grant</code> e <code>revoke</code>.</td><td><a href="ref-privilegios.html">Privilégios</a></td></tr>
+<tr><td>Agregação</td><td>Uma função que resume muitas linhas em um valor, como
+<code>count</code> e <code>sum</code>.</td><td><a href="count-sum-avg.html">COUNT, SUM, AVG</a></td></tr>
+<tr><td>Alias</td><td>O apelido dado com <code>as</code> a uma coluna ou tabela, para encurtar o nome
+na saída.</td><td><a href="expressoes-e-alias.html">Expressões e AS</a></td></tr>
+<tr><td>ANALYZE</td><td>O comando que coleta estatísticas das tabelas, e que o planejador usa para
+estimar custos.</td><td><a href="vacuum-e-analyze.html">VACUUM e ANALYZE</a></td></tr>
+<tr><td>BEGIN</td><td>Abre uma transação: daqui até o <code>commit</code>, nada é
+definitivo.</td><td><a href="ref-transacoes.html">Transações</a></td></tr>
+<tr><td>Bloqueio (lock)</td><td>A trava que uma transação põe em uma linha ou tabela para que outra não
+a altere ao mesmo tempo.</td><td><a href="lock.html">Locks</a></td></tr>
+<tr><td>CAST</td><td>A conversão explícita de um valor de um tipo para outro, escrita com
+<code>::</code> ou <code>cast</code>.</td><td><a href="cast-e-formatos.html">CAST e formatos</a></td></tr>
+<tr><td>Chave estrangeira</td><td>A coluna que aponta para a chave primária de outra tabela e impede
+apontar para linha inexistente.</td><td><a href="chave-estrangeira.html">Chave estrangeira</a></td></tr>
+<tr><td>Chave primária</td><td>A coluna (ou par de colunas) que identifica cada linha e não se
+repete.</td><td><a href="chave-primaria.html">Chave primária</a></td></tr>
+<tr><td>CTE</td><td>Uma consulta nomeada antes da principal, escrita com <code>with</code>, que deixa o
+SQL mais legível.</td><td><a href="cte.html">CTE</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Dois desses termos costumam ser confundidos na prática. <strong>Chave primária</strong> e
+<strong>chave estrangeira</strong> não são o mesmo tipo de objeto: a primeira é a identidade da linha,
+dentro da própria tabela; a segunda é um ponteiro para a identidade de outra, e cria uma dependência —
+não se apaga o cliente enquanto houver pedido apontando para ele.</p>
+
+<p>E <strong>ANALYZE</strong> não é <strong>VACUUM</strong>, embora vivam na mesma aula e no mesmo
+comando: o primeiro coleta estatísticas, o segundo libera espaço de linhas apagadas. Rodar um não faz o
+trabalho do outro, e é comum ver banco lento porque só um dos dois está configurado.</p>
+
+<h2>5. De E a M</h2>
+
+<p>O meio do alfabeto é o território do desempenho e da concorrência: o que faz uma consulta ser rápida,
+o que faz duas consultas brigarem, e o que faz duas tabelas se encontrarem. É onde o vocabulário fica
+mais denso.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Termos de E a M</caption>
+<thead>
+<tr><th>Termo</th><th>Em uma frase</th><th>Onde aprender</th></tr>
+</thead>
+<tbody>
+<tr><td>Deadlock</td><td>O impasse em que duas transações esperam uma pela outra, e o banco mata uma
+delas.</td><td><a href="deadlock.html">Deadlock</a></td></tr>
+<tr><td>EXPLAIN</td><td>O comando que mostra o plano que o banco escolheu, sem executar a
+consulta.</td><td><a href="explain.html">EXPLAIN</a></td></tr>
+<tr><td>GIN</td><td>O tipo de índice usado para procurar dentro de documentos e arrays, como
+<code>jsonb</code>.</td><td><a href="ref-jsonb.html">JSONB</a></td></tr>
+<tr><td>GRANT</td><td>O comando que concede um privilégio a um role.</td>
+<td><a href="grant-e-revoke.html">GRANT e REVOKE</a></td></tr>
+<tr><td>GROUP BY</td><td>O comando que junta linhas iguais em grupos para agregar cada
+grupo.</td><td><a href="group-by.html">GROUP BY</a></td></tr>
+<tr><td>Índice</td><td>A estrutura auxiliar que permite achar poucas linhas sem varrer a tabela
+inteira.</td><td><a href="indices-intro.html">Índices</a></td></tr>
+<tr><td>Isolamento</td><td>O quanto uma transação vê do trabalho das outras; o nível padrão é
+<code>read committed</code>.</td><td><a href="niveis-de-isolamento.html">Isolamento</a></td></tr>
+<tr><td>JOIN</td><td>O que combina linhas de duas tabelas por uma condição de
+igualdade.</td><td><a href="inner-join.html">INNER JOIN</a></td></tr>
+<tr><td>JSONB</td><td>O tipo que guarda um documento JSON consultável, indexável e
+normalizado.</td><td><a href="ref-jsonb.html">JSONB</a></td></tr>
+<tr><td>Migração</td><td>O roteiro versionado que leva o esquema do banco de um estado ao
+seguinte.</td><td><a href="migracoes.html">Migrações</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Aqui vale fixar duas distinções que rendem muitos minutos de confusão. <strong>Índice</strong> não é
+<strong>índice GIN</strong>: GIN é um dos tipos, especializado em listas e documentos; o B-tree é o tipo
+padrão, bom para igualdade e ordem. Dizer "cria um índice" sem dizer o tipo é como dizer "pega a
+ferramenta" — o resultado depende da gaveta.</p>
+
+<p>E <strong>isolamento</strong> não é <strong>bloqueio</strong>. Isolamento é o que a transação
+<em>vê</em>; bloqueio é o que ela <em>espera</em>. Um nível de isolamento mais forte pode evitar
+resultados estranhos sem necessariamente travar mais — e é justamente por isso que a escolha do nível é
+uma decisão de correção, enquanto a do índice é uma decisão de velocidade.</p>
+
+<h2>6. De N a S</h2>
+
+<p>Esta faixa reúne o vocabulário de consulta e de segurança: como filtrar, como paginar, como desfazer,
+quem pode fazer o quê. São os termos que aparecem em quase toda mensagem de erro que a Ana já viu na
+tela.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Termos de N a S</caption>
+<thead>
+<tr><th>Termo</th><th>Em uma frase</th><th>Onde aprender</th></tr>
+</thead>
+<tbody>
+<tr><td>NULL</td><td>A ausência de valor, que não é zero nem texto vazio e que exige
+<code>is null</code> para ser testada.</td><td><a href="null.html">NULL</a></td></tr>
+<tr><td>OFFSET</td><td>O salto de N linhas antes de começar a devolver o resultado, usado com
+<code>limit</code> para paginar.</td><td><a href="limit-offset.html">LIMIT e OFFSET</a></td></tr>
+<tr><td>Plano de execução</td><td>A receita que o banco escolhe para responder a consulta, com nós como
+<code>Seq Scan</code> e <code>Hash Join</code>.</td><td><a href="ref-planos.html">Planos de
+execução</a></td></tr>
+<tr><td>Privilégio</td><td>A permissão concreta sobre um objeto: ler esta tabela, usar esta
+sequência.</td><td><a href="ref-privilegios.html">Privilégios</a></td></tr>
+<tr><td>psql</td><td>O programa de terminal que conversa com o PostgreSQL, onde se digitam as consultas
+e as barras invertidas.</td><td><a href="ref-comandos-psql.html">Comandos do psql</a></td></tr>
+<tr><td>ROLLBACK</td><td>O comando que descarta tudo o que foi feito desde o <code>begin</code> ou
+desde o último <code>savepoint</code>.</td><td><a href="commit-rollback.html">COMMIT e
+ROLLBACK</a></td></tr>
+<tr><td>SAVEPOINT</td><td>Um marco com nome dentro da transação, que permite desfazer só um pedaço
+dela.</td><td><a href="savepoint.html">SAVEPOINT</a></td></tr>
+<tr><td>SELECT</td><td>O comando que lê e devolve linhas, sem alterar
+nada.</td><td><a href="select-inicial.html">O primeiro SELECT</a></td></tr>
+<tr><td>Sequência</td><td>O contador que gera os números do <code>serial</code> e que tem privilégio
+próprio.</td><td><a href="geradas-e-identidade.html">Colunas geradas</a></td></tr>
+<tr><td>SQLSTATE</td><td>O código de cinco caracteres que identifica a classe do erro, como
+<code>23505</code> para chave repetida.</td><td><a href="ref-erros.html">Mensagens de erro</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Dois pares desta faixa merecem uma linha extra. <strong>ROLLBACK</strong> desfaz a transação em
+andamento, enquanto <strong>SAVEPOINT</strong> desfaz só o trecho depois do marco — o primeiro é o botão
+de desfazer geral, o segundo é o desfazer parcial, que mantém o resto do trabalho.</p>
+
+<p>E <strong>plano de execução</strong> não é <strong>resultado</strong>: o plano é o caminho, o
+resultado é o destino. Uma consulta pode devolver as mesmas linhas por dois planos muito diferentes, um
+rápido e um lento — e é essa diferença que o <code>explain</code> mostra. Quando alguém diz "a consulta
+está lenta", o que se investiga é o plano, não a consulta.</p>
+
+<h2>7. De T a Z</h2>
+
+<p>O fim do alfabeto tem os termos de operação e os comandos que mexem em dados existentes. É a faixa
+que mais aparece em conversa de plantão: <code>update</code> que não pegou, <code>vacuum</code> que não
+rodou, <code>truncate</code> que apagou tudo.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Termos de T a Z</caption>
+<thead>
+<tr><th>Termo</th><th>Em uma frase</th><th>Onde aprender</th></tr>
+</thead>
+<tbody>
+<tr><td>Tabela</td><td>A estrutura que guarda linhas com as mesmas colunas e tipos
+definidos.</td><td><a href="banco-e-tabelas.html">Banco, tabela, linha</a></td></tr>
+<tr><td>Transação</td><td>O pacote de comandos que vale inteiro ou não vale
+nada.</td><td><a href="ref-transacoes.html">Transações</a></td></tr>
+<tr><td>TRIGGER</td><td>O gatilho que dispara uma função automaticamente antes ou depois de uma
+alteração na tabela.</td><td><a href="funcoes-e-triggers.html">Funções e triggers</a></td></tr>
+<tr><td>TRUNCATE</td><td>O comando que esvazia a tabela de uma vez, mais rápido que
+<code>delete</code> e sem <code>where</code>.</td><td><a href="delete.html">DELETE</a></td></tr>
+<tr><td>UPDATE</td><td>O comando que altera linhas existentes, sempre com <code>where</code> para
+escolher quais.</td><td><a href="update.html">UPDATE</a></td></tr>
+<tr><td>UPSERT</td><td>O <code>insert</code> que, ao encontrar conflito, atualiza em vez de dar
+erro.</td><td><a href="upsert.html">INSERT ON CONFLICT</a></td></tr>
+<tr><td>VACUUM</td><td>O comando que libera o espaço das linhas apagadas e impede o banco de inchar sem
+limite.</td><td><a href="vacuum-e-analyze.html">VACUUM e ANALYZE</a></td></tr>
+<tr><td>WAL</td><td>O diário de alterações gravado antes dos dados, que permite recuperar o banco até
+um instante.</td><td><a href="point-in-time.html">Point-in-time</a></td></tr>
+<tr><td>WHERE</td><td>O filtro que decide quais linhas entram em cada comando — sem ele, todas
+entram.</td><td><a href="where.html">WHERE</a></td></tr>
+<tr><td>Window function</td><td>A função que calcula sobre um conjunto de linhas sem juntá-las em uma
+só, como <code>row_number</code>.</td><td><a href="window-intro.html">Funções de janela</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O par que mais causa estrago nesta faixa é <strong>UPDATE</strong> sem <strong>WHERE</strong> e
+<strong>TRUNCATE</strong> sem leitura prévia: os dois não perguntam nada e não têm desfazer fora de uma
+transação. O hábito que resolve é sempre o mesmo — rodar antes o <code>select</code> com o mesmo
+<code>where</code>, conferir as linhas, e só então trocar o <code>select</code> pelo comando de
+escrita.</p>
+
+<p>Um terceiro hábito, deste lado do alfabeto, muda a vida de quem escreve <code>update</code>: o
+<code>returning</code>. Ele devolve as linhas afetadas, o que permite conferir o efeito no mesmo
+comando, sem um <code>select</code> depois. Em script, é a diferença entre saber que três linhas
+mudaram e achar que três linhas mudaram — e o <code>returning</code> funciona igual em
+<code>insert</code> e <code>delete</code>, sempre devolvendo o que foi tocado.</p>
+
+<p>Já <strong>VACUUM</strong> e <strong>WAL</strong> pertencem a outra conversa: são a manutenção que
+mantém o banco saudável e recuperável, e nenhum dos dois muda o que uma consulta devolve. Se o assunto
+é "o banco está lento", o caminho começa em plano de execução; se é "o disco encheu", começa em
+<strong>VACUUM</strong> e no tamanho dos índices.</p>
+
+<h2>8. Duas coisas para praticar agora</h2>
+
+<p>Glossário se pratica de um jeito só: transformando palavra em comando. As duas caixas abaixo usam
+dois verbetes que estão nas tabelas acima — <em>índice</em> e <em>UPDATE</em> — e conferem o resultado
+no próprio banco, sem fé.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_class where relname like 'produtos_nome%'=1">
+  <p class="try-task">O termo <em>índice</em> na prática: crie um índice B-tree na coluna
+  <code>nome</code> de <code>produtos</code> e confira que ele existe no catálogo. O objetivo é uma
+  linha em <code>pg_class</code> cujo nome comece com <code>produtos_nome</code>.</p>
+<pre class="sql">select count(*) from pg_class
+ where relname
+   like 'produtos_nome%';</pre>
+<pre class="out">
+count
+-----
+    0
+(1 row)
+</pre>
+<pre class="solucao">create index on produtos (nome);
+select count(*) from pg_class
+ where relname
+   like 'produtos_nome%';</pre>
+</div>
+
+<p>O nome do índice não foi escolhido: quando o <code>create index</code> não traz nome, o PostgreSQL
+monta um a partir da tabela e da coluna — <code>produtos_nome_idx</code>. É por isso que a busca no
+catálogo usa <code>like 'produtos_nome%'</code>: ela aceita o nome gerado e o escolhido à mão. Quem
+nomeia sempre ganha legibilidade em mensagem de erro e em script de migração.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from produtos where preco::text like '1.1%'=1">
+  <p class="try-task">O termo <em>UPDATE</em> na prática: o preço do pão subiu para <code>1.10</code>.
+  Atualize <em>só essa linha</em> e confira. O filtro abaixo não casa com nada porque
+  <code>'Pão'</code> não é o nome completo: no fim, tem de sobrar uma linha com preço começando em
+  <code>1.1</code>.</p>
+<pre class="sql">update produtos
+   set preco = 1.10
+ where nome = 'Pão';
+select count(*) from produtos
+ where preco::text like '1.1%';</pre>
+<pre class="out">
+UPDATE 0
+count
+-----
+    0
+(1 row)
+</pre>
+<pre class="solucao">update produtos
+   set preco = 1.10
+ where nome = 'Pão francês';
+select count(*) from produtos
+ where preco::text like '1.1%';</pre>
+</div>
+
+<p>O <code>UPDATE 0</code> da primeira versão é a resposta mais útil que existe: ele diz que o
+<code>where</code> não encontrou ninguém, e não que o comando falhou. Texto em SQL é comparado
+exatamente, então <code>'Pão'</code> não acha <code>'Pão francês'</code>. Para o caso de dúvida, a
+consulta de conferência é sempre um <code>select</code> com o mesmo filtro antes do comando de
+escrita.</p>
+
+<p>Para seguir daqui, dois caminhos. Se você quer os termos que faltaram, a página de
+<a href="ref-sql.html">A linguagem SQL</a> cobre a sintaxe de ponta a ponta, e a de
+<a href="ref-funcoes.html">Funções</a> cobre as funções por categoria. Se o que ficou faltando foi o
+significado de uma mensagem específica, o catálogo é
+<a href="ref-erros.html">Mensagens de erro</a>, com o SQLSTATE de cada uma.</p>
+
+<h2>Resumo</h2>
+
+<p>Glossário serve para destravar leitura, não para ensinar: cada verbete traz uma frase e o link da
+aula onde o termo aparece em uso. Os termos de A a D são de estrutura e permissão (ACL, chave primária,
+chave estrangeira, CAST); os de E a M são de desempenho e concorrência (EXPLAIN, índice, GIN,
+isolamento, deadlock); os de N a S são de consulta e segurança (NULL, plano, privilégio, SQLSTATE);
+os de T a Z são de operação (transação, TRUNCATE, UPDATE, VACUUM, WAL).</p>
+
+<p>Três confusões se repetem e valem a memorização: <strong>plano</strong> é o caminho e
+<strong>resultado</strong> é o destino; <strong>isolamento</strong> é o que a transação vê e
+<strong>bloqueio</strong> é o que ela espera; <strong>VACUUM</strong> libera espaço e
+<strong>ANALYZE</strong> coleta estatísticas. E o hábito que evita quase todo acidente: antes de
+<code>update</code>, <code>delete</code> ou <code>truncate</code>, rodar o mesmo filtro como
+<code>select</code> e olhar as linhas.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

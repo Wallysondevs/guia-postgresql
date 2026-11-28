@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Isolamento | Guia PostgreSQL</title>
+<meta name="description" content="Níveis de isolamento no PostgreSQL: read committed, repeatable read e serializable — o que cada um impede, os erros de serialização e quando usar cada um.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Isolamento</span></h1>
+<p class="intro">Sábado à tarde, o último bolo de fubá na vitrine. A Ana vende pelo balcão e a Bia, que cuida
+do site, vende o mesmo bolo pelo celular dois minutos depois. Nenhuma das duas errou: cada uma olhou o
+estoque, viu “1” e vendeu. O problema é que as duas olharam o mesmo retrato do banco em momentos diferentes,
+e o retrato de uma já estava velho quando a outra decidiu. Nível de isolamento é exatamente isso — a
+combinação entre a transação e o banco sobre <em>qual retrato</em> ela está olhando e por quanto tempo ele
+vale. Escolher o nível é escolher o que você aceita que aconteça quando duas pessoas trabalham ao mesmo
+tempo.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um <em>snapshot</em> e por que toda transação trabalha em cima de um.</li>
+  <li>O que o <code>read committed</code> (padrão) garante e o que ele deixa passar.</li>
+  <li>Quando o <code>repeatable read</code> ajuda e quando ele produz erro.</li>
+  <li>O que o <code>serializable</code> detecta que nenhum outro nível detecta.</li>
+  <li>Como pedir o nível por transação, por sessão e por banco.</li>
+  <li>O que fazer com <code>could not serialize access</code> — e por que a resposta é repetir.</li>
+  <li>Como usar <code>read only</code> para relatório sem susto.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o último bolo do dia</h2>
+
+<p>Duas vendas, um bolo. O sistema da padaria faz o óbvio: lê o estoque, confere se tem, desconta um e grava
+o pedido. Se as duas vendas acontecem em sequência, não há problema — a segunda lê o estoque já descontado e
+recebe um “não tem mais”. O problema aparece quando as duas leem antes de qualquer uma gravar. Cada
+transação viu um retrato coerente do banco; juntas, produziram um resultado impossível: estoque
+<code>-1</code>, ou pior, dois pedidos pagos para um bolo só.</p>
+
+<p>Bancos de dados resolvem isso com duas ferramentas que trabalham juntas: <em>locks</em> (assunto da
+próxima aula) e <em>isolamento</em>, o desta. O isolamento é a resposta para a pergunta “o que uma transação
+enxerga do trabalho das outras?”. No extremo mais frouxo, todo mundo vê tudo em tempo real e as anomalias
+aparecem. No extremo mais rígido, o banco faz as transações parecerem executadas uma de cada vez, na ordem
+em que quiser — e cobra por isso com erros que obrigam a repetir a operação.</p>
+
+<p>O PostgreSQL tem três níveis de verdade (o quarto, <code>read uncommitted</code>, é aceito por
+compatibilidade e tratado como <code>read committed</code>). Nenhum deles é “o melhor”: são três contratos
+diferentes, com custo diferente. Quem escreve aplicação escolhe um por transação, e a escolha aparece no
+código — não no servidor.</p>
+
+<h2>2. O retrato de cada transação</h2>
+
+<p>A imagem que organiza tudo é a do <em>retrato</em> (snapshot, em inglês). No instante em que uma transação
+começa a ler, o banco monta para ela uma fotografia das linhas que ela tem direito de ver. Enquanto essa
+fotografia vale, a transação não enxerga nada que tenha sido confirmado depois dela. O nível de isolamento
+decide duas coisas: <em>quando</em> a fotografia é tirada de novo e <em>o que o banco faz</em> quando alguém
+tenta mudar uma linha que aparece diferente na fotografia.</p>
+
+<dl class="anatomy">
+<dt>snapshot</dt>
+<dd>O retrato das linhas visíveis para a transação. Tem hora de nascimento e não muda sozinho.</dd>
+<dt>read committed</dt>
+<dd>Nível padrão. Um retrato novo a cada <em>comando</em>: a mesma transação pode ver valores diferentes em dois <code>select</code>.</dd>
+<dt>repeatable read</dt>
+<dd>Um retrato só, tirado no primeiro comando e mantido até o fim. Ler duas vezes devolve o mesmo resultado.</dd>
+<dt>serializable</dt>
+<dd>Como o <code>repeatable read</code>, mais uma vigilância: o banco detecta transações que, juntas, dariam um resultado impossível.</dd>
+<dt>leitura suja</dt>
+<dd>Ver dado que outra transação ainda não confirmou. No PostgreSQL isso nunca acontece, em nenhum nível.</dd>
+<dt>leitura não repetível</dt>
+<dd>A mesma linha mudar de valor entre dois comandos da mesma transação.</dd>
+<dt>leitura fantasma</dt>
+<dd>Aparecer (ou desaparecer) uma linha que casa com o filtro entre dois comandos.</dd>
+<dt>anomalia de serialização</dt>
+<dd>Duas transações corretas sozinhas cujo resultado combinado seria impossível se rodassem uma após a outra.</dd>
+<dt>SSI</dt>
+<dd>O mecanismo do <code>serializable</code> no PostgreSQL: ele rastreia dependências entre transações em vez de travar tudo.</dd>
+<dt>set transaction</dt>
+<dd>Muda o nível <em>da transação atual</em>. Só vale dentro de um <code>begin</code>.</dd>
+<dt>read only</dt>
+<dd>Marca a transação como só de leitura: qualquer <code>insert</code>, <code>update</code> ou <code>delete</code> é recusado.</dd>
+<dt>retry</dt>
+<dd>Repetir a transação inteira, do começo, quando o banco pede. É a resposta certa para erro de serialização.</dd>
+</dl>
+
+<p>Guarde a distinção que causa mais confusão: <em>isolamento não é sobre verdade, é sobre visão</em>. Uma
+transação em <code>repeatable read</code> pode ler <code>18.50</code> para um preço que já é
+<code>19.90</code> no banco. Ela não está mentindo nem lendo lixo: está olhando um retrato antigo, e o banco
+garante que esse retrato não muda no meio do caminho. Isso é exatamente o que se quer num relatório que soma
+três tabelas — e exatamente o que não se quer num caixa que precisa do preço de agora.</p>
+
+<h2>3. O nível padrão: read committed</h2>
+
+<p>Se você nunca escreveu <code>isolation level</code> na vida, suas transações rodam em
+<code>read committed</code>. A regra é curta: <em>cada comando</em> tira um retrato novo, no instante em que
+começa. Consequência prática: dois <code>select</code> iguais, na mesma transação, podem devolver resultados
+diferentes se alguém confirmou uma mudança entre eles. Não é bug — é o contrato.</p>
+
+<p>Para escrita, o PostgreSQL usa a política “o primeiro que atualiza ganha”. Se a sua transação tenta
+atualizar uma linha que outra pessoa atualizou e confirmou no meio do caminho, o banco não aplica por cima
+do valor velho: ele relê a versão nova e aplica a sua mudança em cima dela. É por isso que
+<code>update produtos set estoque = estoque - 1</code> costuma ser seguro mesmo sob concorrência — o valor
+lido é o atual, não o do retrato antigo. O que não é seguro é <em>ler, decidir no código e gravar depois</em>:
+entre a leitura e a gravação cabe o mundo inteiro.</p>
+
+<p>Na maioria dos sistemas, <code>read committed</code> é a escolha certa para o dia a dia: statements curtos,
+pouca espera, nenhuma surpresa de erro. Você só precisa saber onde ele é fraco: em regras que dependem de
+várias leituras concordarem entre si — “o total do pedido é a soma dos itens que eu acabei de ler”, “o
+estoque não pode ficar negativo”, “não pode existir pedido aberto para este cliente”.</p>
+
+<h2>4. repeatable read: o retrato que não envelhece</h2>
+
+<p><code>repeatable read</code> tira o retrato uma vez, no primeiro comando, e o mantém até o
+<code>commit</code>. Ler duas vezes devolve o mesmo resultado, mesmo que outra transação tenha mudado e
+confirmado no meio. É o nível dos relatórios de fechamento e das regras que leem várias tabelas e precisam
+que todas contem a mesma história.</p>
+
+<p>O preço aparece na escrita. Se a sua transação tenta atualizar uma linha que mudou depois do seu retrato,
+o banco não pode aplicar a mudança sem quebrar a promessa de “nada muda para mim”. A saída dele é recusar e
+avisar: <code>could not serialize access due to concurrent update</code>. A transação inteira é abortada, e
+o trabalho tem que ser refeito do começo — não é só repetir o <code>update</code>, é repetir a transação.</p>
+
+<pre class="term">sessão 1                              sessão 2
+loja=# begin isolation level repeatable read;
+BEGIN
+loja=# select preco from produtos where id = 3;
+ preco
+-------
+ 18.50
+(1 row)
+
+                                       loja=# update produtos set preco = 19.90
+                                       loja-#   where id = 3;
+                                       UPDATE 1
+
+loja=# select preco from produtos where id = 3;
+ preco
+-------
+ 18.50
+(1 row)
+
+loja=# update produtos set preco = 20.00 where id = 3;
+ERROR:  could not serialize access due to concurrent update
+loja=# commit;
+ROLLBACK</pre>
+
+<p>Transcrição de um servidor real, com dois terminais abertos. Repare em três coisas. Primeiro, a sessão 1
+continua vendo <code>18.50</code> depois de a sessão 2 ter gravado <code>19.90</code> — o retrato não
+envelhece. Segundo, a tentativa de atualizar morre com a mensagem de serialização, e não com um valor errado
+gravado por cima. Terceiro, o <code>commit</code> no fim imprime <code>ROLLBACK</code>: quando o erro
+acontece dentro de uma transação, ela já está condenada e o banco descarta tudo.</p>
+
+<p>Detalhe que vale ouro: <code>repeatable read</code> no PostgreSQL também impede leitura fantasma — uma
+linha nova que casaria com o seu <code>where</code> não aparece no meio da transação. O padrão SQL não exige
+isso nesse nível; o PostgreSQL entrega de graça. Quem vem de outro banco costuma se surpreender para o lado
+bom.</p>
+
+<h2>5. serializable: quando o banco desconfia do conjunto</h2>
+
+<p>O <code>serializable</code> parte do mesmo retrato do <code>repeatable read</code> e acrescenta uma
+vigilância estatística: o banco anota o que cada transação leu e escreveu e procura ciclos de dependência —
+situações em que o resultado só seria possível se as transações tivessem rodado fora de ordem. Achou um
+ciclo, derruba uma delas com <code>could not serialize access due to read/write dependencies among
+transactions</code>. É a única forma de garantir que <em>o conjunto</em> das transações equivale a alguma
+ordem sequencial, sem travar linhas por antecipação.</p>
+
+<pre class="term">loja=# begin isolation level serializable;
+BEGIN
+loja=# select count(*) from pedidos where status = 'aberto';
+ count
+-------
+     1
+(1 row)
+
+loja=# insert into pedidos (cliente_id, total) values (2, 30.00);
+ERROR:  could not serialize access due to read/write dependencies among transactions
+DETAIL:  Reason code: Canceled on identification as a pivot, during write.
+HINT:  The transaction might succeed if retried.
+loja=# rollback;
+ROLLBACK</pre>
+
+<p>Outra transcrição de servidor real. A dica está escrita na própria mensagem e não é retórica: a transação
+<em>pode</em> dar certo se for repetida, porque o conflito que o banco viu era circunstancial. O erro não diz
+que a sua lógica está errada; diz que naquele instante outra transação tornou o seu resultado não
+serializável. Por isso a resposta certa a <code>40001</code> e <code>40P01</code> é sempre a mesma: pegar o
+código do erro, esperar um pouco e repetir a transação inteira, com um limite de tentativas.</p>
+
+<p>O custo do <code>serializable</code> não é esperar por lock: é <em>erro e retrabalho</em>. Em troca, ele
+é o único nível que protege invariantes entre linhas e tabelas — “não pode haver mais de um pedido aberto por
+cliente”, “a soma das contas fecha com o total do pedido”, “o horário reservado por um cliente não pode
+sobrepor o de outro”. Se a regra cabe num <code>unique</code> ou num <code>check</code>, use a constraint e
+fique em <code>read committed</code>: constraint não precisa de retry.</p>
+
+<h2>6. Como pedir e conferir o nível</h2>
+
+<p>Há três lugares onde o nível pode ser declarado, e a diferença entre eles é o alcance. O
+<code>begin isolation level …</code> vale para <em>uma</em> transação. O <code>set transaction …</code>
+serve para mudar o nível de uma transação já aberta — e, fora de um <code>begin</code>, não tem efeito nenhum
+(num <code>psql</code> real, o servidor responde com um <code>WARNING: SET TRANSACTION can only be used in
+transaction blocks</code>; o painel deste guia mostra só <code>SET</code>). O
+<code>set session characteristics as transaction isolation level …</code> muda o padrão de todas as
+transações seguintes daquela sessão.</p>
+
+<div class="trypg" data-goal="valor:select current_setting('transaction_isolation')=repeatable read">
+  <p class="try-task">A transação abaixo mostra o nível padrão. Peça <code>repeatable read</code> ao abrir a
+  transação, em vez de usar o padrão, e rode de novo: o Verificar lê o nível da transação aberta.</p>
+<pre class="sql">begin;
+
+show transaction_isolation;</pre>
+<pre class="out">
+BEGIN
+transaction_isolation
+---------------------
+read committed
+(1 row)
+</pre>
+<pre class="solucao">begin isolation level
+  repeatable read;
+
+show transaction_isolation;</pre>
+</div>
+
+<p>A caixa termina com a transação aberta de propósito: é o único jeito de o verificador ler o nível por
+dentro. Se você acrescentar <code>commit;</code> no fim, a transação fecha e o nível volta a ser o da sessão
+— a leitura passa a devolver <code>read committed</code>. Esse detalhe é o mesmo que pega gente em produção:
+nível de transação não é configuração do banco, é promessa que vale enquanto a transação existir.</p>
+
+<p>Para valer além de uma transação, a mudança é na sessão. O comando é mais comprido, mas o efeito é o que
+se quer num serviço que só faz relatório: toda transação daquela conexão nasce em <code>repeatable
+read</code>.</p>
+
+<div class="trypg" data-goal="valor:select current_setting('transaction_isolation')=repeatable read">
+  <p class="try-task">Aqui o nível foi pedido só para uma transação, e a segunda consulta já voltou ao padrão.
+  Faça o nível valer para a sessão inteira, sobrevivendo ao <code>commit</code>.</p>
+<pre class="sql">begin isolation level
+  repeatable read;
+
+commit;
+
+show transaction_isolation;</pre>
+<pre class="out">
+BEGIN
+COMMIT
+transaction_isolation
+---------------------
+read committed
+(1 row)
+</pre>
+<pre class="solucao">set session characteristics
+  as transaction isolation level
+  repeatable read;
+
+show transaction_isolation;</pre>
+</div>
+
+<p>Repare que a solução não abre transação nenhuma: ela muda o padrão da sessão e depois confere. Num
+<code>psql</code> real isso é útil na mão; numa aplicação, o equivalente é configurar o pool de conexões para
+que aquela conexão (a do relatório) nasça com o nível certo. E há um terceiro alcance, o do banco inteiro:
+<code>alter database loja set default_transaction_isolation = 'repeatable read'</code> grava o padrão no
+catálogo, para toda conexão nova. Use com moderação — é o tipo de mudança global que ninguém lembra de ter
+feito.</p>
+
+<h2>7. Transação de leitura: read only</h2>
+
+<p>Existe um nível a mais de proteção que não mexe em isolamento: <code>read only</code>. A transação é
+declarada só de leitura, e o banco passa a recusar qualquer comando que escreva. A vantagem não é só
+segurança contra dedo errado: em <code>serializable</code>, uma transação <code>read only deferrable</code>
+pode esperar por um instante seguro e nunca ser abortada — é o modo ideal para um relatório longo, que
+prefere esperar dois segundos a falhar no meio.</p>
+
+<div class="trypg" data-goal="erro:cannot execute INSERT in a read-only transaction">
+  <p class="try-task">Esta transação deveria ser só de leitura — é um relatório — mas ela grava um produto
+  novo. Declare a transação como <code>read only</code> e rode de novo para ver o banco recusar a
+  escrita.</p>
+<pre class="sql">begin;
+
+insert into produtos
+  (nome, categoria, preco,
+   estoque)
+values ('Pão de queijo',
+        'padaria', 4.50, 30);
+
+commit;</pre>
+<pre class="out">
+BEGIN
+INSERT 0 1
+COMMIT
+</pre>
+<pre class="solucao">begin read only;
+
+insert into produtos
+  (nome, categoria, preco,
+   estoque)
+values ('Pão de queijo',
+        'padaria', 4.50, 30);</pre>
+</div>
+
+<p>A mensagem é literal: <code>cannot execute INSERT in a read-only transaction</code>. O
+<code>insert</code> nem chega a ser planejado; a transação inteira está marcada como leitura. Note que, depois
+do erro, a transação fica condenada — e a solução nem fecha com <code>commit</code>, justamente para deixar
+claro que não há nada a confirmar.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O fechamento que não fechava</p>
+<p>Um relatório somava pedidos e itens em duas consultas separadas, em <code>read committed</code>. Entre uma
+e outra, o site confirmava uma venda e o total do relatório saía com pedido sem item. A correção não foi
+“rodar de novo até dar certo”: foi abrir a transação do relatório como <code>repeatable read</code>, para as
+duas consultas olharem o mesmo retrato.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O bolo vendido duas vezes</p>
+<p>A regra “só um pedido aberto por cliente” era verificada com <code>select</code> antes do
+<code>insert</code>, em <code>read committed</code>. Dois cliques simultâneos passaram pela verificação. A
+solução mais barata foi um índice <code>unique</code> parcial; a solução mais geral seria
+<code>serializable</code> na transação da venda, aceitando o retry quando o banco reclamasse.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O retry que esqueceu de refazer a leitura</p>
+<p>Depois de um <code>could not serialize access</code>, o código repetia só o <code>update</code> que falhou,
+com os valores lidos antes do erro. O banco aceitou, e a conta ficou errada por dez centavos. Retry é repetir
+a transação <em>inteira</em>, incluindo as leituras — não o comando que deu erro.</p>
+</div>
+
+<h2>9. Os três níveis lado a lado</h2>
+
+<p>A tabela resume o contrato de cada nível. Leia a coluna do erro como parte do contrato: se você escolhe
+<code>repeatable read</code> ou <code>serializable</code>, precisa ter retry no código. Sem retry, esses
+níveis transformam concorrência em falha para o usuário.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada nível garante e cobra</caption>
+<thead><tr><th>Nível</th><th>O que a transação vê</th><th>Erro que pode aparecer</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>read committed</code></td><td>retrato novo a cada comando; só vê o que já foi
+confirmado</td><td>nenhum por isolamento</td><td>o dia a dia: cadastro, venda simples, qualquer coisa
+curta</td></tr>
+<tr><td><code>repeatable read</code></td><td>um retrato só, tirado no primeiro comando</td><td><code>could not
+serialize access due to concurrent update</code></td><td>relatórios de várias consultas; regras que leem
+várias tabelas</td></tr>
+<tr><td><code>serializable</code></td><td>um retrato só, com vigilância de dependências</td><td><code>could not
+serialize access due to read/write dependencies</code></td><td>invariantes entre linhas: reserva de horário,
+saldo, limite</td></tr>
+<tr><td><code>read only</code></td><td>igual ao nível escolhido, mas sem escrita</td><td><code>cannot execute
+INSERT in a read-only transaction</code></td><td>relatório, exportação, conferência</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>E as mensagens, traduzidas para o que fazer:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As mensagens de concorrência e a resposta certa</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>could not serialize access due to concurrent update</code></td><td>outra transação confirmou
+mudança na linha que você ia atualizar</td><td>repetir a transação inteira, do começo</td></tr>
+<tr><td><code>could not serialize access due to read/write dependencies</code></td><td>o banco viu um ciclo
+entre transações <code>serializable</code></td><td>repetir com espera crescente e limite de
+tentativas</td></tr>
+<tr><td><code>current transaction is aborted</code></td><td>um erro anterior condenou a transação</td><td><code>rollback</code>
+e recomeçar</td></tr>
+<tr><td><code>cannot execute INSERT in a read-only transaction</code></td><td>escrita em transação
+<code>read only</code></td><td>tirar o <code>read only</code> ou mover a escrita para outra
+transação</td></tr>
+<tr><td><code>SET TRANSACTION can only be used in transaction blocks</code></td><td><code>set transaction</code>
+fora de um <code>begin</code></td><td>abrir a transação antes; ou usar <code>set session
+characteristics</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. Um exercício e três perguntas</h2>
+
+<p>A tradução, como sempre, resolve metade. “Quero o mesmo retrato nas três consultas do relatório” é
+<code>repeatable read</code>. “Quero a garantia de que duas vendas simultâneas não vendem o mesmo bolo,
+mesmo custando um retry” é <code>serializable</code>. “Essa transação não escreve nada” é
+<code>read only</code>. O exercício pede o nível mais rígido — aquele que enxerga o conjunto, e não só a
+linha.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a transação do fechamento</p>
+<div class="ex-code">begin isolation level
+  <input data-answer="serializable">;
+
+select sum(total) from pedidos
+where status = 'entregue';
+
+update fechamentos
+set conferido = true
+where dia = current_date;
+
+commit;</div>
+<p class="ex-dica">Dica: é o nível que o PostgreSQL implementa com SSI e que pode devolver
+<code>could not serialize access</code> mesmo sem duas transações mexerem na mesma linha. Sem retry no
+código, não use.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. No nível padrão, <code>read committed</code>, duas
+consultas iguais na mesma transação podem devolver resultados diferentes?</p>
+<label><input type="radio" name="q1"> não: a transação congela o retrato no primeiro comando</label>
+<label><input type="radio" name="q1"> sim: cada comando tira um retrato novo</label>
+<label><input type="radio" name="q1"> só se a tabela tiver menos de mil linhas</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Uma transação <code>repeatable read</code> tenta atualizar
+uma linha que outra transação confirmou depois do retrato. O que acontece?</p>
+<label><input type="radio" name="q2"> a atualização é aplicada por cima do valor novo</label>
+<label><input type="radio" name="q2"> a transação espera até a outra terminar e segue</label>
+<label><input type="radio" name="q2"> erro <code>could not serialize access due to concurrent update</code> e a
+transação precisa ser repetida</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual nível do PostgreSQL detecta ciclos de dependência
+entre transações?</p>
+<label><input type="radio" name="q3"> <code>serializable</code></label>
+<label><input type="radio" name="q3"> <code>read committed</code></label>
+<label><input type="radio" name="q3"> <code>read uncommitted</code></label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Toda transação trabalha em cima de um retrato, e o nível de isolamento decide quando esse retrato é
+tirado de novo. <code>read committed</code> é o padrão e tira um por comando: rápido, sem erro de
+isolamento, e com a política “o primeiro que atualiza ganha”. <code>repeatable read</code> tira um retrato só
+e mantém até o fim — ideal para relatórios de várias consultas —, mas recusa atualizar linha que mudou depois
+do retrato, com <code>could not serialize access due to concurrent update</code>.</p>
+
+<p><code>serializable</code> acrescenta a vigilância de dependências do SSI: garante que o conjunto das
+transações equivale a alguma ordem sequencial, ao custo de abortar uma delas com
+<code>could not serialize access due to read/write dependencies among transactions</code>. Em todos os níveis
+o PostgreSQL impede leitura suja; e o <code>repeatable read</code> dele também impede leitura fantasma, o que
+o padrão SQL não exige.</p>
+
+<p>O nível vale por transação (<code>begin isolation level …</code>), por sessão
+(<code>set session characteristics …</code>) ou por banco (<code>alter database … set
+default_transaction_isolation</code>). <code>read only</code> protege a transação de escrita e é o que
+relatório pede. E, sempre que o nível escolhido for <code>repeatable read</code> ou
+<code>serializable</code>, o código precisa de retry — repetindo a transação inteira, leituras
+incluídas.</p>
+
+<p>Na próxima aula o assunto é o pior desfecho possível da concorrência: duas transações que ficam
+esperando uma à outra, para sempre. O banco chama isso de <code>deadlock</code>, e a solução começa em
+escolher uma ordem.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

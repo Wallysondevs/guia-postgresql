@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CROSS JOIN | Guia PostgreSQL</title>
+<meta name="description" content="O CROSS JOIN explicado sem susto: produto cartesiano, a vírgula esquecida que multiplica tudo, o calendário de duas lojas e a soma que sai triplicada.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>O <span class="hl">CROSS JOIN</span></h1>
+<p class="intro">A Ana precisa montar o quadro de entregas do fim de ano: sete dias, duas lojas, e cada dia
+tem de aparecer nas duas. Escrever quatorze linhas na mão é chato e dá erro. Existe um comando que faz
+exatamente isso — combinar cada linha de uma tabela com cada linha da outra — e ele é o mesmo que aparece,
+sem ninguém pedir, quando você esquece a condição de junção e recebe doze linhas onde esperava quatro. Nesta
+aula você aprende o <code>cross join</code> de propósito e reconhece o acidente.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é produto cartesiano e por que o número de linhas se multiplica.</li>
+  <li>Por que <code>from a, b</code> sem <code>where</code> já é um cross join.</li>
+  <li>Quando o cross join é a ferramenta certa: calendário, tamanho, cor, turno.</li>
+  <li>Como o acidente infla <code>count</code> e <code>sum</code> sem dar erro nenhum.</li>
+  <li>O jeito de conferir a contagem antes de confiar no relatório.</li>
+  <li>Como escrever combinações com <code>generate_series</code> e <code>values</code>.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o quadro de entregas do fim de ano</h2>
+
+<p>A padaria vai abrir duas unidades no fim do ano: a do centro, que fecha às dezoito, e a da praia, que
+atende até mais tarde. A Ana quer um quadro com todos os dias da última semana de novembro e, para cada dia,
+uma linha por loja — assim ela preenche quem entrega, quanto gasta de combustível e qual foi o movimento. Sete
+dias, duas lojas, quatorze linhas. Ela começou digitando à mão numa planilha e desistiu na quinta linha, quando
+percebeu que ia errar a data.</p>
+
+<p>O raciocínio que ela precisa é o mesmo das combinações de roupa: três camisetas e duas calças dão seis
+looks, não cinco. Cada item de um conjunto se combina com todos os itens do outro, sem exceção e sem
+repetição. Em SQL esse raciocínio tem nome — produto cartesiano — e um comando: <code>cross join</code>. Ele
+não pede condição de junção porque a resposta não é “quais se encaixam”: é “todas as combinações
+possíveis”.</p>
+
+<p>É um comando com má fama, e a má fama tem motivo. O mesmo produto cartesiano aparece quando alguém esquece
+o <code>on</code> de um join comum, e aí o resultado não é um quadro bonito: é um relatório que triplica o
+faturamento e ninguém entende por quê. As duas caras do comando são o assunto desta aula — primeiro a que
+assusta, depois a que trabalha.</p>
+
+<h2>2. Produto cartesiano em uma frase</h2>
+
+<p>Se a tabela A tem <em>m</em> linhas e a tabela B tem <em>n</em> linhas, o cross join devolve
+<em>m</em> × <em>n</em> linhas: cada linha de A aparece uma vez para cada linha de B. Nada é descartado, nada é
+filtrado, nenhum valor é comparado. A base da padaria tem quatro pedidos e três clientes; um cross join entre
+as duas devolve doze linhas.</p>
+
+<pre class="term">loja=# select count(*) as linhas
+loja-# from pedidos, clientes;
+ linhas
+--------
+     12
+(1 row)</pre>
+
+<p>Repare no que está escrito: <code>from pedidos, clientes</code>, sem <code>where</code> e sem
+<code>on</code>. Essa forma — a vírgula entre duas tabelas — é a sintaxe antiga de junção, e quando não vem
+acompanhada de uma condição ela significa exatamente “combine tudo com tudo”. O comando moderno
+<code>cross join</code> diz a mesma coisa, mas com o nome escrito na consulta: quem lê sabe que a
+multiplicação foi intencional.</p>
+
+<dl class="anatomy">
+<dt>produto cartesiano</dt>
+<dd>Resultado de combinar cada linha de uma tabela com todas as linhas de outra. O número de linhas é o
+produto das duas contagens.</dd>
+<dt>cross join</dt>
+<dd>O comando que faz isso de propósito. Não aceita <code>on</code>: não há condição a testar, porque todas
+as combinações valem.</dd>
+<dt>from a, b</dt>
+<dd>Sintaxe antiga, equivalente a <code>cross join</code> quando não há <code>where</code>. Com
+<code>where a.id = b.a_id</code> ela vira um inner join.</dd>
+<dt>generate_series</dt>
+<dd>Função que fabrica uma sequência — de números, de datas — para você combinar com uma tabela de
+verdade.</dd>
+<dt>values</dt>
+<dd>Lista de valores escrita na própria consulta, usada como se fosse uma tabela pequena. Ótima para
+combinar com dias, turnos e lojas.</dd>
+</dl>
+
+<h2>3. O acidente: a vírgula que esqueceu a condição</h2>
+
+<p>A caixa abaixo tem a consulta que a Ana escreveu para listar “o pedido e o nome de quem comprou”. Ela usou
+a vírgula, esqueceu de dizer como as tabelas se ligam, e recebeu doze linhas: cada pedido apareceu com a Ana,
+com a Bia e com o Caio. Nenhum erro, nenhum aviso — o banco fez exatamente o que foi pedido. O conserto é
+dizer a ligação: <code>on c.id = p.cliente_id</code>.</p>
+
+<div class="trypg" data-goal="texto:(4 rows)">
+  <p class="try-task">A consulta lista cada pedido com todos os clientes, porque falta a condição de junção.
+  Ligue as duas tabelas pela chave para que cada pedido apareça uma vez só, com o cliente certo.</p>
+<pre class="sql">select p.id as pedido,
+  c.nome as cliente
+from pedidos p, clientes c
+order by 1, 2;</pre>
+<pre class="out">
+pedido | cliente
+-------+--------
+     1 | Ana
+     1 | Bia
+     1 | Caio
+     2 | Ana
+     2 | Bia
+     2 | Caio
+     3 | Ana
+     3 | Bia
+     3 | Caio
+     4 | Ana
+     4 | Bia
+     4 | Caio
+(12 rows)
+</pre>
+<pre class="solucao">select p.id as pedido,
+  c.nome as cliente
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+order by 1, 2;</pre>
+</div>
+
+<p>A saída cai de doze para quatro linhas, e agora cada pedido tem um nome só. O sinal de que algo assim
+aconteceu é sempre o mesmo: a contagem de linhas ficou “redonda demais” e maior que a tabela principal. Se a
+consulta parte de pedidos e devolve mais linhas do que a tabela de pedidos tem, alguma coisa multiplicou — e
+multiplicação em relatório quase nunca é boa notícia.</p>
+
+<p>Vale conhecer a mensagem que o banco dá quando você tenta usar uma coluna que a junção não trouxe. Numa
+consulta com vírgula e sem condição, escrever uma coluna de uma tabela que não está no <code>from</code>
+produz um erro curto e direto:</p>
+
+<p><code>ERROR: missing FROM-clause entry for table "pods"</code> — o banco está dizendo que não conhece esse
+nome. É o mesmo tipo de recado que aparece quando o apelido está errado: <code>LINE 1</code> mostra a linha da
+consulta e o circunflexo aponta a palavra exata. Ler esse ponteiro economiza muito tempo de quem está
+começando.</p>
+
+<h2>4. De propósito: o calendário das duas lojas</h2>
+
+<p>Agora o uso honesto. A Ana tem uma lista de datas — sete dias — e uma lista de lojas — duas — e quer o
+produto cartesiano das duas, porque cada dia precisa de uma linha por loja. Não existe coluna que ligue um dia
+a uma loja: elas simplesmente se combinam. É o caso clássico em que o cross join é a resposta, e não o
+acidente.</p>
+
+<div class="trypg" data-goal="texto:praia">
+  <p class="try-task">O quadro tem só os dias, sem as lojas. Combine as datas com as duas lojas
+  (<code>centro</code> e <code>praia</code>) para que cada dia apareça nas duas — quatorze linhas no
+  total.</p>
+<pre class="sql">select d::date as dia
+from generate_series(
+  '2026-11-24'::date,
+  '2026-11-30',
+  '1 day') as d
+order by 1;</pre>
+<pre class="out">
+dia
+----------
+2026-11-24
+2026-11-25
+2026-11-26
+2026-11-27
+2026-11-28
+2026-11-29
+2026-11-30
+(7 rows)
+</pre>
+<pre class="solucao">select d::date as dia,
+  l.loja
+from generate_series(
+  '2026-11-24'::date,
+  '2026-11-30',
+  '1 day') as d
+cross join (values ('centro'),
+  ('praia')) as l(loja)
+order by 1, 2;</pre>
+</div>
+
+<p>A saída tem quatorze linhas e uma coluna nova: cada data aparece duas vezes, uma com <code>centro</code> e
+uma com <code>praia</code>. O <code>generate_series</code> fabricou as datas sem precisar de tabela nenhuma, e
+o <code>values</code> fabricou a lista de lojas do mesmo jeito. Juntando as duas invenções com
+<code>cross join</code>, você monta um quadro completo sem digitar uma linha de dados — o tipo de consulta que
+economiza meia hora de planilha por mês.</p>
+
+<p>Três detalhes que fazem diferença. O primeiro é o <code>::date</code>, que transforma a data em algo
+legível em vez de mostrar hora e fuso. O segundo é o intervalo <code>'1 day'</code>, que precisa ser texto
+entre aspas. O terceiro é o <code>order by 1, 2</code>: sem ordenação, o banco pode devolver as linhas em
+qualquer ordem, e um quadro de trabalho sem ordem é quase inútil para quem vai preencher à mão.</p>
+
+<h2>5. A conta que multiplica sem avisar</h2>
+
+<p>O efeito mais perigoso do produto cartesiano não é a lista longa: é a soma errada. Quando você faz
+<code>sum(total)</code> numa consulta que combinou pedidos com clientes, cada pedido entra na soma três vezes
+— uma para cada cliente — e o total sai triplicado. O número parece plausível, o relatório abre, e só o
+contador do lado percebe que o faturamento do mês cresceu sozinho.</p>
+
+<div class="trypg" data-goal="texto:83.80">
+  <p class="try-task">O faturamento saiu com o triplo do valor real, porque a consulta misturou
+  <code>pedidos</code> com a tabela de clientes sem condição. Deixe a soma olhando só para os pedidos.</p>
+<pre class="sql">select sum(total)
+    as faturamento
+from pedidos, clientes;</pre>
+<pre class="out">
+faturamento
+-----------
+     251.40
+(1 row)
+</pre>
+<pre class="solucao">select sum(total)
+    as faturamento
+from pedidos;</pre>
+</div>
+
+<p>O valor certo é 83.80: vinte e quatro e noventa, mais doze, mais trinta e sete, mais nove e noventa. O
+valor que a consulta errada devolve é 251.40, exatamente três vezes maior — três clientes na base, três
+cópias de cada pedido na soma. Se a base tivesse trezentos clientes, o faturamento sairia trezentas vezes
+maior, e ninguém desconfiaria de um número redondo.</p>
+
+<p>A lição prática: <code>sum</code>, <code>count</code>, <code>avg</code> e <code>min</code> são calculados
+sobre as linhas do resultado, não sobre as linhas da tabela. Se o resultado tem linha repetida, a conta
+também tem. Antes de somar, conte: <code>select count(*) from ...</code> precisa bater com o número de linhas
+que você espera da tabela principal.</p>
+
+<h2>6. Quando o cross join é a resposta certa</h2>
+
+<p>Existe uma família de perguntas em que a resposta é sempre a combinação, e reconhecê-la é o que separa o
+uso do acidente. Todas elas têm a mesma forma: duas listas curtas, independentes, que precisam ser cruzadas
+para produzir um quadro de trabalho — dias e turnos, produtos e tamanhos, lojas e meses, funcionários e
+categorias de treinamento.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Combinações que valem um cross join</caption>
+<thead><tr><th>Lista A</th><th>Lista B</th><th>Para que serve</th></tr></thead>
+<tbody>
+<tr><td>dias do mês</td><td>lojas</td><td>quadro de entregas e escala</td></tr>
+<tr><td>produtos</td><td>tamanhos</td><td>tabela de preços por embalagem</td></tr>
+<tr><td>meses do ano</td><td>categorias</td><td>orçamento com uma célula por mês e categoria</td></tr>
+<tr><td>funcionários</td><td>turnos</td><td>escala semanal a preencher</td></tr>
+<tr><td>lojas</td><td>formas de pagamento</td><td>relatório em que toda combinação tem de aparecer, mesmo com zero</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O último caso merece atenção, porque é onde o cross join resolve um problema que o left join não resolve
+sozinho. Quando você quer um relatório com todas as lojas em todas as formas de pagamento — inclusive as
+combinações que não tiveram venda —, a combinação precisa existir <em>antes</em> da soma. Monta-se o quadro com
+cross join, junta-se com as vendas por <code>left join</code>, e o <code>coalesce</code> transforma o buraco em
+zero. Sem o cross join, as combinações sem venda simplesmente não aparecem, e o leitor acha que faltou dado.</p>
+
+<h2>7. Como não se machucar</h2>
+
+<p>A primeira proteção é escrever o comando com nome: se a intenção é combinar, escreva
+<code>cross join</code>; se a intenção é ligar, escreva <code>join ... on</code>. A vírgula no
+<code>from</code> faz as duas coisas e não avisa qual delas você quis, então ela é a única forma de juntar que
+o guia evita de propósito.</p>
+
+<p>A segunda é contar antes de acreditar. Multiplique as duas contagens de cabeça e confira com o banco. Dois
+números que servem de teste rápido:</p>
+
+<pre class="term">loja=# select count(*) as combinacoes
+loja-# from produtos, clientes;
+ combinacoes
+-------------
+          12
+(1 row)</pre>
+
+<p>Quatro produtos e três clientes dão doze, e é isso que a consulta devolve. Se o número vier diferente do
+produto das contagens, existe filtro escondido ou tabela a mais no <code>from</code>. A terceira proteção é
+olhar o <code>explain</code>: quando o plano mostra <code>Nested Loop</code> sem condição de junção entre as
+duas entradas, é produto cartesiano — e em tabelas grandes isso significa memória e tempo crescendo ao
+quadrado.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O sinal, a causa e o conserto</caption>
+<thead><tr><th>Sinal na saída</th><th>Causa provável</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td>linhas a mais que a tabela principal</td><td>join sem condição</td><td>acrescentar <code>on</code> pela chave</td></tr>
+<tr><td><code>sum</code> múltiplo exato do esperado</td><td>tabela extra no <code>from</code></td><td>tirar a tabela ou movê-la para uma subconsulta</td></tr>
+<tr><td><code>count</code> redondo e grande</td><td>duas tabelas combinadas sem filtro</td><td>conferir o produto das contagens</td></tr>
+<tr><td>colunas repetidas com nomes iguais</td><td><code>select *</code> em produto cartesiano</td><td>listar colunas e usar apelidos</td></tr>
+<tr><td>mesma linha aparecendo com dois clientes</td><td>falta a chave estrangeira no <code>on</code></td><td>ligar por <code>cliente_id</code>, não por cidade</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. Os três tropeços do cross join</h2>
+
+<p>O primeiro é achar que o <code>where</code> conserta. Ele filtra <em>depois</em> da combinação: a consulta
+com <code>from pedidos, clientes where p.status = 'pago'</code> continua combinando cada pedido pago com todos
+os clientes. Para ligar, a condição precisa ligar as tabelas — <code>where p.cliente_id = c.id</code> funciona,
+mas escrever <code>join ... on</code> deixa a intenção visível para quem revisa.</p>
+
+<p>O segundo é o cross join acidental em três tabelas. Cada tabela acrescentada multiplica de novo: quatro
+pedidos, três clientes e seis itens dão setenta e duas linhas, e uma soma sobre isso fica dezoito vezes maior.
+Quando a conta não fecha, o caminho é reduzir a consulta até o mínimo que ainda reproduz o erro e ir
+acrescentando uma tabela por vez, conferindo a contagem em cada passo.</p>
+
+<p>O terceiro é usar cross join onde o left join bastava. Se o quadro já vem de uma tabela que tem todas as
+combinações — um calendário comercial, por exemplo —, combinar com a lista de lojas duplica linhas. A
+pergunta que decide é sempre a mesma: as duas listas são independentes? Se uma depende da outra, o comando é
+<code>left join</code> com o filtro certo, não a combinação.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório de vendas que dobrou no mês do cadastro novo</p>
+<p>Um cliente novo foi cadastrado no meio do mês e o relatório de vendas por cliente dobrou de tamanho. A
+consulta tinha <code>from pedidos, clientes where pedidos.status = 'pago'</code> e nenhuma condição ligando as
+tabelas: cada pedido pago saía com todos os clientes da base. O conserto foi uma linha, e o número voltou ao
+normal no mesmo minuto.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A escala que ninguém conseguia imprimir</p>
+<p>A planilha de escala tinha dezenove funcionários e sete dias, e alguém montou a consulta com
+<code>left join</code> entre as duas tabelas. Saíram dezenove linhas em vez de cento e trinta e três. Com
+<code>cross join</code>, o quadro apareceu completo e a Ana conseguiu imprimir a semana inteira para colar na
+parede da cozinha.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O orçamento com as combinações que ninguém preencheu</p>
+<p>O orçamento anual precisava mostrar doze meses por quatro categorias, incluindo as que não tiveram gasto
+nenhum. A primeira versão só mostrava o que existia no banco, e as células vazias sumiam. O quadro foi
+montado com <code>cross join</code> entre meses e categorias, ligado às despesas com <code>left join</code> e
+fechado com <code>coalesce(valor, 0)</code> — e aí as vinte e duas células sem gasto apareceram com zero, como
+deviam.</p>
+</div>
+
+<h2>10. Três perguntas para fixar</h2>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. Uma tabela com 5 linhas e outra com 8 linhas são combinadas
+com <code>cross join</code>. Quantas linhas saem?</p>
+<label><input type="radio" name="q1"> 8, porque a maior manda</label>
+<label><input type="radio" name="q1"> 13, porque as linhas se somam</label>
+<label><input type="radio" name="q1"> 40, porque as contagens se multiplicam</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. O que <code>from pedidos, clientes</code> sem
+<code>where</code> faz?</p>
+<label><input type="radio" name="q2"> combina cada pedido com cada cliente</label>
+<label><input type="radio" name="q2"> liga as tabelas pela chave estrangeira sozinho</label>
+<label><input type="radio" name="q2"> dá erro de sintaxe</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. O <code>sum(total)</code> saiu exatamente três vezes maior
+que o esperado. Qual é a explicação mais provável?</p>
+<label><input type="radio" name="q3"> o banco arredondou errado</label>
+<label><input type="radio" name="q3"> cada pedido entrou na soma uma vez para cada cliente, por causa de um produto cartesiano</label>
+<label><input type="radio" name="q3"> existe um pedido com total triplicado</label>
+</div>
+
+<div class="exercise">
+<h2>Exercício: o quadro de dias e turnos</h2>
+<p>Complete a consulta que monta o quadro de três dias por dois turnos — seis linhas, todas as combinações:</p>
+<div class="ex-code">select d::date as dia, t.turno
+from generate_series(
+  '2026-11-24'::date, '2026-11-26', '1 day') as d
+<input data-answer="cross join"> (values ('manhã'), ('tarde')) as t(turno)
+order by 1, 2;</div>
+<p class="ex-dica">Dica: aqui não existe coluna que ligue dia a turno, e é isso que autoriza a combinação. Se
+você escrevesse <code>join ... on</code> precisaria inventar uma condição, e qualquer condição inventada
+jogaria combinações fora.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O <code>cross join</code> combina cada linha de uma tabela com todas as linhas da outra: o resultado tem o
+produto das contagens, sem filtro e sem condição. Ele é a ferramenta certa quando as duas listas são
+independentes — dias e lojas, produtos e tamanhos, meses e categorias — e é a causa mais comum de relatório
+inflado quando aparece sem querer.</p>
+
+<p>A forma antiga <code>from a, b</code> faz o mesmo que <code>cross join</code> quando não vem com
+<code>where</code>. Assim que a condição de ligação entra, ela vira um inner join; o problema é que a vírgula
+não avisa qual das duas coisas você quis, e é por isso que vale escrever o nome do comando.</p>
+
+<p>O estrago do acidente não aparece no número de linhas, aparece nas contas: <code>sum</code>,
+<code>count</code> e <code>avg</code> são calculados sobre o resultado, então linha repetida significa valor
+repetido. Antes de somar, conte as linhas; antes de confiar, multiplique as contagens de cabeça e compare com
+a saída.</p>
+
+<p>E fique com o uso que compensa: <code>generate_series</code> mais <code>values</code> mais
+<code>cross join</code> produz qualquer quadro de trabalho em uma consulta só. Na próxima aula a mesma tabela
+aparece duas vezes na mesma consulta — é o <code>self join</code>, o jeito de comparar linhas entre si e de
+percorrer hierarquias como “quem indicou quem”.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

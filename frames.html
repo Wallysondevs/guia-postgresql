@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frames | Guia PostgreSQL</title>
+<meta name="description" content="Frames no PostgreSQL: rows between e range between, média móvel, o frame que muda o resultado, empates que andam juntos e os atalhos unbounded preceding.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Frames</span></h1>
+<p class="intro">A Ana quer saber se o pedido de hoje é normal. Comparar com a média do ano não ajuda —
+o ano tem Natal, tem semana fraca, tem tudo. O que ela quer é comparar com os <em>três últimos</em> pedidos:
+a régua que anda junto com a linha. No banco, essa régua tem nome e sintaxe própria: o <em>frame</em>, o
+pedaço da janela que a conta enxerga. Na aula anterior, a <em>Soma acumulada</em>, o frame apareceu de
+fininho, ditando o comportamento do acumulado. Agora ele vem para a frente: com <code>rows between</code> e
+<code>range between</code>, a Ana escolhe exatamente quais linhas entram em cada conta — e vê o resultado
+mudar de valor quando troca uma palavra.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é o frame e por que ele existe separado da janela.</li>
+  <li><code>rows between</code>: contar <em>linhas</em> para trás e para frente.</li>
+  <li><code>range between</code>: contar <em>valores</em>, e o que acontece com os empates.</li>
+  <li>As bordas possíveis: <code>unbounded</code>, <code>current row</code>, <code>n preceding</code>.</li>
+  <li>Como fazer média móvel — a que só olha para trás e a centrada.</li>
+  <li>Como a mesma consulta devolve três respostas diferentes, só trocando o frame.</li>
+  <li>Os dois erros de frame mais comuns, traduzidos.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a régua que anda</h2>
+
+<p>Imagine a Ana com o caderno de pedidos aberto. Para julgar se o pedido de hoje foi bom, ela não olha a
+página inteira: põe o dedo no pedido de hoje, desliza três dedos para trás e faz a média daquele trecho.
+No dia seguinte, o dedo anda uma linha e o trecho é outro. A régua é sempre do mesmo tamanho; o que muda é
+onde ela está apoiada.</p>
+
+<p>Esse trecho móvel é o que dá sentido à palavra <em>janela</em>. Uma janela é o conjunto de linhas que a
+conta pode ver; um <em>frame</em> é o recorte dentro dessa janela, a parte que a conta realmente usa. Sem
+frame explícito, o PostgreSQL escolhe um por você — e essa escolha silenciosa é a origem de metade das
+respostas estranhas que aparecem em relatório.</p>
+
+<p>A diferença entre os dois conceitos fica clara com um exemplo. A padaria tem quatro pedidos. A janela é
+“todos os pedidos”. O frame pode ser “todos os pedidos” (e aí a soma dá 83,80 em toda linha), “do começo
+até aqui” (e aí a soma cresce: 24,90, 36,90, 73,90, 83,80) ou “só os três últimos” (e aí a soma anda:
+24,90, 36,90, 73,90, 58,90). Três perguntas diferentes, uma única tabela, três frames.</p>
+
+<p>Quem vem de planilha costuma resolver isso criando uma coluna auxiliar por linha, com fórmulas que
+apontam para as células de cima. Funciona até a primeira linha inserida no meio, quando todas as fórmulas
+deslizam e os números que estavam certos mudam. O frame não tem esse problema: ele é relativo à ordem, não
+à posição física na planilha.</p>
+
+<h2>2. O frame é o pedaço da janela</h2>
+
+<p>A janela tem três peças, e cada uma responde a uma pergunta: <code>partition by</code> diz <em>quais
+linhas</em> participam; <code>order by</code> diz <em>em que ordem</em>; o frame diz <em>qual pedaço</em>
+delas entra em cada linha. A sintaxe é curta: uma palavra (<code>rows</code> ou <code>range</code>), a
+palavra <code>between</code>, a borda de início, <code>and</code> e a borda de fim. Numa média móvel de
+três pedidos, o frame se escreve <code>rows between 2 preceding and current row</code> — e é essa frase,
+escrita depois do <code>order by</code> da janela, que muda o resultado.</p>
+
+<p>As bordas aceitam cinco formas. <code>unbounded preceding</code> é “desde a primeira linha da
+partição”; <code>unbounded following</code> é “até a última”; <code>current row</code> é a linha atual;
+<code>n preceding</code> e <code>n following</code> são “n linhas antes” e “n linhas depois”. Com
+<code>rows</code>, “n” quer dizer linhas físicas. Com <code>range</code>, quer dizer unidades do valor
+ordenado — e é aí que a vida complica, como a seção 4 mostra.</p>
+
+<p>Quando o frame não aparece, o PostgreSQL usa um padrão que depende de haver <code>order by</code>: com
+ordem, o padrão é <code>range between unbounded preceding and current row</code> — do começo até a linha
+atual, contando empates juntos; sem ordem, é a partição inteira. A aula <em>Soma acumulada</em> mostrou
+esse padrão em ação. Aqui o assunto é escrevê-lo por extenso e escolher outro.</p>
+
+<dl class="anatomy">
+<dt>rows</dt>
+<dd>Conta linhas. <code>2 preceding</code> é literalmente “duas linhas antes desta”, mesmo que os valores
+sejam iguais.</dd>
+<dt>range</dt>
+<dd>Conta valores. Com empate na coluna de ordem, as linhas empatadas entram e saem do frame juntas.</dd>
+<dt>between … and …</dt>
+<dd>As duas bordas. A de início nunca pode vir depois da de fim, nem ser <code>unbounded following</code>.</dd>
+<dt>unbounded preceding</dt>
+<dd>Do começo da partição até a outra borda. É o que faz o acumulado.</dd>
+<dt>current row</dt>
+<dd>A linha que está sendo calculada. Quase todo frame termina aqui.</dd>
+<dt>1 following</dt>
+<dd>Uma linha depois. Só faz sentido como borda de fim — ou como início, com o fim mais adiante.</dd>
+<dt>exclude current row</dt>
+<dd>Opcional, depois das bordas: tira a própria linha da conta.</dd>
+</dl>
+
+<h2>3. rows between: contar linhas</h2>
+
+<p>O primeiro frame é o que a Ana desenhou no caderno: a linha atual mais as duas de trás. Em SQL,
+<code>rows between 2 preceding and current row</code>. Com <code>avg</code> em volta, vira a média móvel de
+três pedidos — o número que responde “este pedido está acima ou abaixo do que a padaria vinha vendendo?”.
+A caixa começa com a média <em>acumulada</em>, que é o padrão do PostgreSQL, e o pedido do dia 25 aparece
+com 20,95: a média de <em>todos</em> os pedidos, não dos três últimos.</p>
+
+<div class="trypg" data-goal="texto:2026-11-25 | 19.63">
+  <p class="try-task">Transforme a média acumulada em média móvel dos três últimos pedidos. Na última
+  linha, a média tem de ser a de 12,00, 37,00 e 9,90 — e não a de tudo.</p>
+<pre class="sql">select id, feito_em::date,
+       round(avg(total) over (
+         order by feito_em), 2)
+       as media
+  from pedidos
+ order by feito_em;</pre>
+<pre class="out">
+id | feito_em   | media
+---+------------+------
+ 1 | 2026-11-20 | 24.90
+ 2 | 2026-11-22 | 18.45
+ 3 | 2026-11-23 | 24.63
+ 4 | 2026-11-25 | 20.95
+(4 rows)
+</pre>
+<pre class="solucao">select id, feito_em::date,
+       round(avg(total) over (
+         order by feito_em
+         rows between 2 preceding
+              and current row), 2)
+       as media
+  from pedidos
+ order by feito_em;</pre>
+</div>
+
+<p>Leia a coluna de baixo para cima na saída. O pedido 1 abre com 24,90 — a média de um pedido só, porque
+não há dois atrás. O pedido 2 traz 18,45, que é a média entre 24,90 e 12,00. O 3 traz 24,63, média dos
+três. E o 4 traz 19,63, a média dele com os dois anteriores. Repare que o frame <strong>não inventa
+linhas</strong>: nas primeiras posições ele simplesmente tem menos linhas para somar, e a média sai do que
+existe. É por isso que a série começa “torta” e vai se firmando.</p>
+
+<p>Esse comportamento é uma vantagem e um risco. A vantagem é que a conta nunca quebra: não há divisão por
+zero nem <code>NULL</code> no começo. O risco é comparar o primeiro pedido do mês, calculado sobre uma
+linha, com o décimo, calculado sobre três. Em relatório de verdade, uma saída é exigir o frame cheio: use
+<code>count(*)</code> com o mesmo frame numa coluna ao lado e mostre a média só quando a contagem for 3. É
+a mesma ideia de “amostra pequena não vale”, só que escrita em SQL.</p>
+
+<p>Existe um atalho que economiza teclas e confunde menos no celular: quando a borda de fim é
+<code>current row</code>, dá para escrever só o início. <code>rows unbounded preceding</code> é o mesmo
+que <code>rows between unbounded preceding and current row</code>; <code>rows 3 preceding</code> é o mesmo
+que <code>rows between 3 preceding and current row</code>. A forma curta é açúcar, não outra regra.</p>
+
+<h2>4. range between: contar valores</h2>
+
+<p>Aqui está a palavra que separa quem entendeu de quem decorou. <code>rows</code> conta posições;
+<code>range</code> conta <em>valores</em>. Se a coluna de ordem tem empates, os empatados são tratados como
+um bloco: entram juntos e saem juntos do frame. Numa soma acumulada, isso quer dizer que duas linhas com o
+mesmo valor recebem o mesmo total — e nenhuma delas recebe o total “parcial” que incluiria só a si
+mesma.</p>
+
+<div class="trypg" data-goal="texto:10 |   23">
+  <p class="try-task">Some os valores até a linha atual contando <em>linhas</em>, não valores: a primeira
+  linha de valor 10 tem de somar 10, e a segunda, 20. Hoje as duas somam 33, porque o padrão é
+  <code>range</code>.</p>
+<pre class="sql">select q,
+       sum(q) over (order by q)
+       as soma
+  from (values (10), (10), (8),
+               (5)) as v(q)
+ order by q desc;</pre>
+<pre class="out">
+ q | soma
+---+-----
+10 |   33
+10 |   33
+ 8 |   13
+ 5 |    5
+(4 rows)
+</pre>
+<pre class="solucao">select q,
+       sum(q) over (order by q
+         rows unbounded preceding)
+       as soma
+  from (values (10), (10), (8),
+               (5)) as v(q)
+ order by q desc;</pre>
+</div>
+
+<p>Com <code>rows</code>, a linha de cima soma 23 — 5, 8 e o primeiro 10 — e a de baixo soma 33, que é
+tudo até ela. Com <code>range</code>, as duas linhas de 10 somam 33, porque o frame termina no
+<em>valor</em> 10 e os dois 10 estão no mesmo lugar da fila. Nenhuma das duas respostas está errada: são
+perguntas diferentes. “Quanto eu já vendi até esta linha?” pede <code>rows</code>. “Quanto eu já vendi até
+este valor de quantidade?” pede <code>range</code>.</p>
+
+<p>Na padaria isso aparece com dados de verdade, porque quantidade repete muito. Uma sessão de
+<code>psql</code> no banco da loja, com as duas contas lado a lado, mostra a diferença sem precisar de
+tabela inventada:</p>
+
+<pre class="term">loja=# select quantidade,
+loja-#   sum(quantidade) over (order by quantidade
+loja(#     range between unbounded preceding and current row) as por_valor,
+loja-#   sum(quantidade) over (order by quantidade, pedido_id
+loja(#     rows between unbounded preceding and current row) as por_linha
+loja-#   from itens_pedido order by quantidade, pedido_id;
+ quantidade | por_valor | por_linha
+------------+-----------+-----------
+          1 |         3 |         1
+          1 |         3 |         2
+          1 |         3 |         3
+          2 |         7 |         5
+          2 |         7 |         7
+         10 |        17 |        17
+(6 rows)</pre>
+
+<p>Os três itens de quantidade 1 recebem 3 na coluna <code>por_valor</code> — todos juntos, porque
+empatam — e 1, 2 e 3 na coluna <code>por_linha</code>, que avança item por item. Repare também num
+detalhe prático: a segunda consulta precisou de um desempate na ordem (<code>pedido_id</code> aqui, e
+<code>produto_id</code> quando dois itens do mesmo pedido empatam). Sem ele, qual dos três itens de
+quantidade 1 vem primeiro é decisão do banco, e o número 1, 2 ou 3 pode cair em linhas diferentes a cada
+execução.</p>
+
+<p>Daí sai uma regra que economiza muita discussão: <strong>sem empate na ordem e sem deslocamento no
+frame, <code>rows</code> e <code>range</code> dão exatamente o mesmo resultado.</strong> Basta ordenar por
+uma coluna única — o id, por exemplo — e os dois recortes coincidem, porque cada linha é um valor sozinho.
+O empate é o que separa um do outro; o deslocamento é o outro separador, e a seção 5 mostra os dois em
+ação. Por isso, quando alguém reclama que “o acumulado repetiu o valor em duas linhas”, a resposta quase
+sempre é: a ordem tinha empate.</p>
+
+<p>Com datas, o <code>range</code> fica ainda mais útil, porque a unidade é o tempo. <code>range between
+interval '2 days' preceding and current row</code> junta todos os pedidos das últimas 48 horas — perfeito
+para “quantos pedidos na última semana” sem depender de haver exatamente sete linhas. Dois cuidados reais:
+o tipo do deslocamento tem de casar com o tipo da coluna (data com data, número com número, senão o
+PostgreSQL reclama com <code>RANGE with offset PRECEDING/FOLLOWING is not supported for column type
+date</code>), e o <code>order by</code> da janela tem de ter <em>uma</em> coluna só — com duas, vem
+<code>RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column</code>.</p>
+
+<h2>5. As bordas, uma por uma</h2>
+
+<p>Vale decorar meia dúzia de combinações, porque quase todo relatório é uma delas. A tabela abaixo usa
+<code>sum(total)</code> sobre os pedidos da padaria, com a data como ordem; os números citados são os que o
+motor devolve.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Frames que aparecem toda semana</caption>
+<thead><tr><th>Frame</th><th>O que entra</th><th>Resultado nos quatro pedidos</th></tr></thead>
+<tbody>
+<tr><td><code>rows between unbounded preceding and unbounded following</code></td><td>A partição inteira</td><td>83,80 em todas as linhas</td></tr>
+<tr><td><code>rows between unbounded preceding and current row</code></td><td>Do começo até aqui</td><td>24,90 · 36,90 · 73,90 · 83,80</td></tr>
+<tr><td><code>rows between 1 preceding and current row</code></td><td>A anterior e esta</td><td>24,90 · 36,90 · 49,00 · 46,90</td></tr>
+<tr><td><code>rows between 2 preceding and current row</code></td><td>As duas anteriores e esta</td><td>24,90 · 36,90 · 73,90 · 58,90</td></tr>
+<tr><td><code>rows between 1 preceding and 1 following</code></td><td>A anterior, esta e a seguinte</td><td>36,90 · 73,90 · 58,90 · 46,90</td></tr>
+<tr><td><code>… unbounded … unbounded following exclude current row</code></td><td>A partição inteira menos a própria linha</td><td>58,90 · 71,80 · 46,80 · 73,90</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A última linha merece um exemplo, porque <code>exclude</code> resolve uma pergunta que parece impossível
+à primeira vista: “quanto os <em>outros</em> pedidos somam?”. Com o frame da partição inteira e
+<code>exclude current row</code>, cada linha mostra o total menos o próprio valor: 58,90, 71,80, 46,80 e
+73,90. Serve para comparar um item com o resto do conjunto sem precisar de duas consultas e uma subtração
+na mão.</p>
+
+<h2>6. Frames que andam para os dois lados</h2>
+
+<p>Todos os frames até aqui olham só para trás, o que é natural: o futuro ainda não aconteceu quando a
+linha é calculada. Mas dentro de uma tabela o “futuro” existe — são as linhas seguintes. Um frame centrado
+(<code>1 preceding and 1 following</code>) faz a média do pedido com o vizinho de cima e o de baixo, e o
+resultado é uma série mais lisa, em que um pico isolado não domina o gráfico.</p>
+
+<div class="trypg" data-goal="texto:2026-11-20 | 18.45;;texto:2026-11-25 | 23.45">
+  <p class="try-task">Hoje a média é do pedido com o anterior. Mude o frame para incluir também o pedido
+  <em>seguinte</em>: o primeiro pedido tem de mostrar 18,45 (a média com 12,00) e o último, 23,45 (a média
+  com 37,00).</p>
+<pre class="sql">select id, feito_em::date,
+       round(avg(total) over (
+         order by feito_em
+         rows between 1 preceding
+              and current row), 2)
+       as media
+  from pedidos
+ order by feito_em;</pre>
+<pre class="out">
+id | feito_em   | media
+---+------------+------
+ 1 | 2026-11-20 | 24.90
+ 2 | 2026-11-22 | 18.45
+ 3 | 2026-11-23 | 24.50
+ 4 | 2026-11-25 | 23.45
+(4 rows)
+</pre>
+<pre class="solucao">select id, feito_em::date,
+       round(avg(total) over (
+         order by feito_em
+         rows between 1 preceding
+              and 1 following), 2)
+       as media
+  from pedidos
+ order by feito_em;</pre>
+</div>
+
+<p>Na saída, cada linha é a média de três pedidos, exceto as pontas: o primeiro e o último só têm dois
+vizinhos disponíveis. Os valores são 18,45, 24,63, 19,63 e 23,45. Compare com a média móvel da seção 3 —
+24,90, 18,45, 24,63, 19,63 — e veja que a série inteira desliza uma posição. Isso não é bug: é o frame
+dizendo onde a régua está apoiada.</p>
+
+<p>Média móvel centrada é o padrão em gráfico de tendência, e por isso ela aparece em ferramenta de
+planilha com o nome de “média móvel de 3 períodos”. O detalhe que ninguém conta: nas pontas, a série
+centrada e a série para trás diferem justamente onde o dado é mais frágil. Num relatório de verdade,
+vale mostrar a coluna de contagem junto, ou aceitar que as pontas são provisórias.</p>
+
+<h2>7. O frame que muda o resultado</h2>
+
+<p>Juntando tudo numa consulta só, a mesma tabela ganha três leituras. A transcrição é de uma sessão real
+no <code>psql</code>, com três janelas na mesma consulta:</p>
+
+<pre class="term">loja=# select id, total,
+loja-#   sum(total) over (order by feito_em
+loja(#     rows between unbounded preceding
+loja(#     and unbounded following) as total_geral,
+loja-#   sum(total) over (order by feito_em) as acumulado,
+loja-#   sum(total) over (order by feito_em
+loja(#     rows between 1 preceding and current row) as soma_movel
+loja-#   from pedidos order by feito_em;
+ id | total | total_geral | acumulado | soma_movel
+----+-------+-------------+-----------+------------
+  1 | 24.90 |       83.80 |     24.90 |      24.90
+  2 | 12.00 |       83.80 |     36.90 |      36.90
+  3 | 37.00 |       83.80 |     73.90 |      49.00
+  4 |  9.90 |       83.80 |     83.80 |      46.90
+(4 rows)</pre>
+
+<p>Três colunas, três perguntas. <code>total_geral</code> responde “quanto a padaria vendeu no período?” e
+repete 83,80 porque a partição inteira é o frame. <code>acumulado</code> responde “quanto já vendemos até
+este pedido?” e cresce. <code>soma_movel</code> responde “quanto estes dois pedidos somam?” e anda. As três
+têm o mesmo <code>order by</code>, a mesma tabela e a mesma função; o que muda é só o frame.</p>
+
+<p>Frame também é o conserto do <code>last_value</code> que a aula <em>LAG e LEAD</em> deixou no ar. Com o
+frame padrão, a última linha do frame é a própria linha atual, e a função devolve o valor dela; com
+<code>rows between unbounded preceding and unbounded following</code>, a última linha passa a ser a última
+da partição, e o número fica certo. É o mesmo tipo de raciocínio: pergunte “qual é o frame?”, e a função
+para de surpreender.</p>
+
+<p>Errar a montagem do frame dá erro na hora, e as mensagens são úteis. As duas mais comuns:</p>
+
+<pre class="term">loja=# select sum(total) over (order by feito_em
+loja(#   rows between 1 following and current row)
+loja-#   from pedidos;
+ERROR:  frame starting from following row cannot have preceding rows
+loja=# select sum(q) over (order by q, id
+loja(#   range between 1 preceding and current row)
+loja-#   from (values (1, 10), (2, 10)) as v(id, q);
+ERROR:  RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column</pre>
+
+<p>A primeira diz que o frame começa depois de onde termina — o início é “uma linha à frente” e o fim é
+“aqui”, ou seja, de trás para a frente. Inverta as bordas. A segunda diz que <code>range</code> com
+deslocamento só aceita <em>uma</em> coluna de ordem: com duas, o banco não saberia medir a distância entre
+linhas. Tire o desempate ou troque para <code>rows</code>, que aceita várias colunas sem reclamar.</p>
+
+<p>Sobre desempenho, uma frase honesta: o banco ordena as linhas uma vez e depois passa por elas somando e
+subtraindo o que entra e sai do frame. Frames de <code>rows</code> aproveitam esse vaivém; frames de
+<code>range</code> com deslocamento costumam custar mais, porque o motor precisa comparar valores para
+achar as bordas. Em quatro linhas nada disso aparece; em quatro milhões, aparece.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O começo da série dá números diferentes dos do meio</p>
+<p>Não é erro: o frame pega o que existe, e nas primeiras linhas existem menos linhas. Se o relatório
+precisa de médias comparáveis, mostre a contagem do frame ao lado
+(<code>count(*) over (… mesmo frame …)</code>) e trate as pontas na apresentação, em vez de fingir que
+todas as linhas têm três vizinhos.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Duas linhas com o mesmo valor receberam o mesmo total</p>
+<p>É o <code>range</code> padrão fazendo o trabalho dele: empates andam juntos. Se a intenção era numerar
+uma linha por vez, troque para <code>rows</code> e dê um desempate na ordem —
+<code>order by quantidade, pedido_id</code> — para que a ordem seja única e o resultado se repita amanhã.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O frame com intervalo não compila</p>
+<p>Duas causas comuns. A primeira é o tipo do deslocamento: em coluna de data, use
+<code>interval '7 days'</code>, não <code>7</code>. A segunda é haver duas colunas no <code>order by</code>
+da janela — <code>range</code> com deslocamento quer exatamente uma. Nos dois casos a mensagem do
+PostgreSQL aponta o caminho, e as duas estão transcritas acima.</p>
+</div>
+
+<h2>9. A tabela que resolve a dúvida e um exercício</h2>
+
+<p>Quando bater a dúvida entre <code>rows</code> e <code>range</code>, olhe os dados antes de olhar a
+sintaxe: há empate na coluna de ordem? Se não há — e o frame não tem deslocamento —, os dois dão o mesmo
+resultado e a escolha é de gosto. Se há, a tabela abaixo decide.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>rows e range com os itens de verdade da padaria</caption>
+<thead><tr><th>Situação</th><th><code>rows</code></th><th><code>range</code></th></tr></thead>
+<tbody>
+<tr><td>Três itens de quantidade 1, acumulando</td><td>1 · 2 · 3</td><td>3 · 3 · 3</td></tr>
+<tr><td>Dois itens de quantidade 2, acumulando</td><td>5 · 7</td><td>7 · 7</td></tr>
+<tr><td>Item de quantidade 10 (sem empate)</td><td>17</td><td>17</td></tr>
+<tr><td>Ordem com duas colunas</td><td>Aceita</td><td>Recusa com deslocamento</td></tr>
+<tr><td>Pergunta típica</td><td>“as três últimas linhas”</td><td>“tudo até este valor”</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício fecha a ideia de frame centrado. A Ana quer a média do pedido com o anterior e o seguinte,
+mas com uma régua de cinco posições — duas para cada lado. O número que falta é quantas linhas olhar para
+frente; o resto do frame já está escrito.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select id, round(avg(total) over (
+         order by feito_em
+         rows between 2 preceding
+              and <input data-answer="2"> following), 2)
+       as media
+  from pedidos
+ order by feito_em;</div>
+<p class="ex-dica">Dica: o número é simétrico ao de trás — duas posições para cada lado dão uma régua de
+cinco linhas. Escreva só o número, sem aspas.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>As três perguntas cobrem o que mais aparece em revisão de consulta: o que o frame inclui, o efeito dos
+empates e a ordem das bordas.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O frame <code>rows between 1 preceding and 1
+following</code> inclui quantas linhas no meio da série?</p>
+<label><input type="radio" name="q1"> duas: a anterior e a seguinte</label>
+<label><input type="radio" name="q1"> três: a anterior, a atual e a seguinte</label>
+<label><input type="radio" name="q1"> todas as linhas da partição</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Duas linhas têm o mesmo valor na coluna de ordem e
+recebem o mesmo acumulado. Qual frame está em uso?</p>
+<label><input type="radio" name="q2"> <code>range</code>, que trata os empates como um bloco</label>
+<label><input type="radio" name="q2"> <code>rows</code>, que sempre repete valores empatados</label>
+<label><input type="radio" name="q2"> nenhum: sem frame explícito não há como saber</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">3. Por que <code>rows between 1 following and current
+row</code> é recusado?</p>
+<label><input type="radio" name="q3"> porque <code>following</code> só existe com <code>range</code></label>
+<label><input type="radio" name="q3"> porque falta <code>unbounded</code> em uma das bordas</label>
+<label><input type="radio" name="q3"> porque o início ficaria depois do fim — o frame andaria para trás</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>A janela diz quais linhas e em que ordem; o frame diz qual pedaço delas entra em cada conta. Escreve-se
+<code>{rows|range} between &lt;início&gt; and &lt;fim&gt;</code>, com bordas
+<code>unbounded preceding</code>, <code>n preceding</code>, <code>current row</code>,
+<code>n following</code> e <code>unbounded following</code>, e um <code>exclude</code> opcional.
+<code>rows</code> conta linhas físicas — é o que faz a média móvel de três pedidos e a soma que anda.
+<code>range</code> conta valores, então empates entram e saem juntos, e é por isso que duas linhas de
+mesmo valor recebem o mesmo acumulado. Sem frame explícito, o padrão vai do começo até a linha atual,
+contando empates juntos. O frame também é o que conserta o <code>last_value</code>: para ele ver a última
+linha da partição, é preciso dizer isso por extenso. E o início nunca pode ficar depois do fim — quando
+isso acontece, o PostgreSQL responde <code>frame starting from following row cannot have preceding
+rows</code>. Na próxima aula, a Ana para de repetir a mesma janela várias vezes e dá um nome a ela.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

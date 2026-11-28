@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JSON e JSONB | Guia PostgreSQL</title>
+<meta name="description" content="json e jsonb no PostgreSQL: a diferença entre os dois tipos, os operadores de extração, o índice GIN e quando o dado deixa de ser coluna e vira documento.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>JSON e <span class="hl">JSONB</span></h1>
+<p class="intro">O cliente pediu “pão francês, sem sal, cortado na máquina, entregar depois das seis, deixar
+na portaria se não tiver ninguém”. A Ana olhou para a tabela de pedidos, viu colunas fixas de cliente,
+data e total, e pensou em criar uma coluna para cada recado possível. Nesta aula ela conhece o outro
+caminho: guardar o recado inteiro como um documento, dentro de uma coluna só, e ainda assim conseguir
+buscar dentro dele com índice.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A diferença entre <code>json</code> e <code>jsonb</code> — e por que quase sempre se usa o segundo.</li>
+  <li>Os operadores que tiram um pedaço do documento: <code>-&gt;</code>, <code>-&gt;&gt;</code>, <code>#&gt;</code>.</li>
+  <li>Os operadores que perguntam ao documento: <code>@&gt;</code> e <code>?</code>.</li>
+  <li>Como filtrar, atualizar e juntar documentos com <code>||</code>.</li>
+  <li>Como criar um índice GIN e ver o plano mudar de <em>Seq Scan</em> para <em>Bitmap Index Scan</em>.</li>
+  <li>Quando o dado deve ser coluna, e quando deve virar documento.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o recado que não cabe na coluna</h2>
+
+<p>O recado do cliente não tem forma fixa. Hoje é “sem sal”; amanhã é “entregar na portaria”; depois de
+amanhã é uma lista de três observações e um desconto combinado por telefone. Se cada recado virar uma
+coluna, a tabela de pedidos ganha dezenas de colunas quase sempre vazias, e cada cliente novo exige um
+<code>ALTER TABLE</code> e uma alteração no sistema.</p>
+
+<p>A alternativa é guardar o recado como <strong>documento</strong>: um texto com estrutura própria,
+dentro de uma coluna só. O PostgreSQL entende dois formatos de documento, os dois com o mesmo nome do
+padrão que você já viu em API: JSON, com chaves e valores entre chaves, listas entre colchetes, textos
+entre aspas. Um recado guardado assim pode ter dois campos hoje e sete amanhã, sem mudar a tabela.</p>
+
+<p>O recado da Ana não nasceu no banco: ele chega pronto, em texto com chaves, do aplicativo do
+cliente, do site de delivery, do sistema de nota fiscal. Guardar esse texto como veio, numa coluna só, é
+menos trabalho do que desmontá-lo em vinte colunas — e é menos frágil, porque o formato do recado muda
+sem avisar e a tabela não precisa mudar junto.</p>
+
+<p>Isso não quer dizer que documento seja sempre melhor. Quer dizer que existe uma terceira opção entre
+“uma coluna para cada coisa” e “um monte de texto solto”. As duas seções seguintes mostram os custos de
+cada escolha.</p>
+
+<h2>2. Coluna ou documento?</h2>
+
+<p>Coluna é para o que todo pedido tem e o sistema precisa comparar, somar ou ordenar: cliente, data,
+total, status. Documento é para o que varia de pedido para pedido, o que só é lido inteiro, o que vem de
+fora e muda de forma sem avisar — configuração de integração, resposta de um serviço, ficha com campos
+extras.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Quando usar cada um</caption>
+<thead><tr><th>Situação</th><th>Melhor em</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td>Total do pedido, soma e relatório</td><td>coluna <code>numeric</code></td><td>o banco soma, compara e indexa direto</td></tr>
+<tr><td>Status com quatro valores</td><td>coluna com <code>CHECK</code></td><td>o banco recusa valor inválido</td></tr>
+<tr><td>Observações do cliente</td><td>documento <code>jsonb</code></td><td>varia de pedido para pedido</td></tr>
+<tr><td>Resposta crua de um serviço externo</td><td>documento <code>jsonb</code></td><td>você guarda para auditoria, não consulta por dentro</td></tr>
+<tr><td>Endereço de entrega</td><td>colunas (CEP, rua, número)</td><td>é consultado e validado com frequência</td></tr>
+<tr><td>Preferências do cliente</td><td>documento <code>jsonb</code></td><td>cresce sem parar e quase sempre é lido inteiro</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare no critério escondido: <em>quem consulta</em>. Se o sistema precisa filtrar, somar ou ordenar
+por aquele dado muitas vezes por dia, coluna ganha. Se o dado é carregado junto com o registro e mostrado
+na tela, documento resolve e simplifica. O erro comum é o contrário: guardar o total do pedido dentro do
+documento e depois descobrir que somar dentro de JSON é chato e lento.</p>
+
+<h2>3. json e jsonb: dois tipos, uma escolha</h2>
+
+<p>O PostgreSQL tem dois tipos para documento. O <code>json</code> guarda o texto exatamente como você
+mandou: espaços, ordem das chaves, chaves repetidas, tudo. Ele valida a sintaxe na entrada e não guarda
+nada além do texto — cada consulta que olha para dentro precisa reprocessar aquele texto. O
+<code>jsonb</code> guarda uma forma binária, já decomposta: as chaves ficam ordenadas, chaves repetidas
+ficam só com a última e as consultas ficam muito mais rápidas.</p>
+
+<p>É por isso que o <code>jsonb</code> é o tipo do dia a dia. Ele ocupa um pouco mais de espaço em disco,
+perde a formatação original e não preserva a ordem das chaves — em troca, aceita índice, comparação e
+busca por dentro com boa velocidade.</p>
+
+<p>Sobre espaço, uma nota tranquilizadora: documento grande não estoura a linha da tabela. O PostgreSQL
+guarda valores longos em uma área separada, comprimida, chamada <em>TOAST</em>, e deixa na linha apenas
+uma referência. Um documento de cem quilobytes fica fora do caminho e só é lido quando a consulta pede
+alguma chave dele — o que é outra razão para preferir <code>jsonb</code>, que consegue buscar uma chave
+sem descomprimir o documento inteiro.</p>
+
+<div class="trypg" data-goal="texto:ficha_jsonb;;texto:com_duplicata">
+  <p class="try-task">A ficha está guardada como <code>json</code>, e o painel precisa compará-la com
+  outra cópia. Converta a ficha para <code>jsonb</code> e mostre também o que ele faz com uma chave
+  repetida: as duas colunas têm de se chamar <code>ficha_jsonb</code> e <code>com_duplicata</code>.</p>
+<pre class="sql">select '{&quot;b&quot;:2,&quot;a&quot;:1}'::json
+       as ficha;</pre>
+<pre class="out">
+ficha
+-------------
+{"b":2,"a":1}
+(1 row)
+</pre>
+<pre class="solucao">select '{&quot;b&quot;:2,&quot;a&quot;:1}'::jsonb
+       as ficha_jsonb,
+       '{&quot;a&quot;:1,&quot;a&quot;:2}'::jsonb
+       as com_duplicata;</pre>
+</div>
+
+<p>Olhe as duas colunas. A primeira virou <code>{"a":1,"b":2}</code>: o <code>jsonb</code> reordenou as
+chaves, e o que era <code>b</code> antes de <code>a</code> agora aparece depois. A segunda virou
+<code>{"a":2}</code>: a chave repetida foi resolvida pela última ocorrência, sem aviso nenhum. Nenhuma
+das duas coisas é erro — é o preço de ter um formato que o banco consegue indexar.</p>
+
+<p>A diferença mais visível aparece na comparação. O tipo <code>json</code> não tem operador de
+igualdade, então esta consulta nem chega a rodar:</p>
+
+<pre class="term">loja=# select '{"a":1}'::json = '{"a":1}'::json;
+ERROR:  operator does not exist: json = json
+DETAIL:  No operator of that name accepts
+the given argument types.
+HINT:  You might need to add explicit
+type casts.</pre>
+
+<p>“Não existe operador para json = json” é a resposta. Faz sentido: se o texto é guardado como veio,
+dois documentos com os mesmos dados e espaços diferentes não seriam iguais. Com <code>jsonb</code> a
+comparação funciona, porque os dois lados já estão na mesma forma normalizada. É mais um motivo para
+declarar a coluna como <code>jsonb</code> desde o começo.</p>
+
+<h2>4. Os operadores de extração</h2>
+
+<p>Documento não se lê com <code>WHERE coluna = 'texto'</code>; lê-se com operadores que descem um nível
+por vez. Os quatro que resolvem quase tudo estão na tabela abaixo — e a diferença entre eles é o tipo do
+que devolvem, não a sintaxe.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os operadores que você vai usar</caption>
+<thead><tr><th>Operador</th><th>Devolve</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>-&gt; 'chave'</code></td><td>o valor ainda como JSON</td><td><code>doc -&gt; 'itens'</code></td></tr>
+<tr><td><code>-&gt;&gt; 'chave'</code></td><td>o valor como texto puro</td><td><code>doc -&gt;&gt; 'canal'</code></td></tr>
+<tr><td><code>#&gt; '{a,b}'</code></td><td>um caminho, como JSON</td><td><code>doc #&gt; '{endereco,cep}'</code></td></tr>
+<tr><td><code>@&gt; '{"k":1}'</code></td><td>verdadeiro se o documento contém aquele pedaço</td><td><code>doc @&gt; '{"pago":true}'</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A regra de bolso: <strong>uma seta devolve JSON, duas setas devolvem texto</strong>. Se o próximo passo
+é comparar com uma string ou somar um número, use duas setas e converta com <code>::int</code> ou
+<code>::numeric</code>. Se o próximo passo é continuar descendo no documento, use uma seta.</p>
+
+<pre class="syntax">select doc -&gt; 'itens' -&gt; 0 -&gt;&gt; 'pao'
+from pedidos
+where id = 1;</pre>
+
+<p>Esse encadeamento diz: pegue a lista <code>itens</code>, o primeiro elemento dela, e o campo
+<code>pao</code> como texto. Índice de lista começa em zero. Quando o caminho é fundo assim, o operador
+<code>#&gt;&gt;</code> encurta: <code>doc #&gt;&gt; '{itens,0,pao}'</code> faz a mesma coisa em uma
+passada.</p>
+
+<dl class="anatomy">
+<dt>documento</dt>
+<dd>Um valor JSON guardado numa coluna só, com estrutura própria e tamanho variável.</dd>
+<dt>json</dt>
+<dd>O tipo que guarda o texto exatamente como chegou. Valida a sintaxe e não indexa por dentro.</dd>
+<dt>jsonb</dt>
+<dd>O tipo que guarda a forma binária, com chaves ordenadas. É o tipo para consultar e indexar.</dd>
+<dt>caminho</dt>
+<dd>O endereço de um pedaço do documento, como <code>{endereco,cep}</code>.</dd>
+<dt>contém</dt>
+<dd>O operador <code>@&gt;</code>, que pergunta se o documento inclui certo pedaço.</dd>
+<dt>GIN</dt>
+<dd>O índice feito para procurar dentro de documentos e arrays, chave por chave.</dd>
+</dl>
+
+<h2>5. Extrair, filtrar e atualizar</h2>
+
+<p>Para guardar um documento, a coluna precisa ser declarada com o tipo certo; para os pedidos que já
+existem, um <code>ALTER TABLE</code> acrescenta a coluna sem tocar nas linhas antigas. Depois, o
+<code>UPDATE</code> preenche só quem tem recado. E a consulta lê o pedaço que interessa com
+<code>-&gt;&gt;</code> e filtra com <code>@&gt;</code>.</p>
+
+<div class="trypg" data-goal="texto:canal_do_pedido">
+  <p class="try-task">Acrescente a coluna <code>ficha jsonb</code> em <code>pedidos</code>, grave
+  <code>{"canal":"app"}</code> no pedido 2 e mostre, só para os pedidos que têm ficha com canal
+  <code>app</code>, o id e o canal numa coluna chamada <code>canal_do_pedido</code>.</p>
+<pre class="sql">alter table pedidos
+  add column ficha jsonb;
+update pedidos
+set ficha = '{&quot;canal&quot;:&quot;app&quot;}'
+where id = 2;
+select id, ficha from pedidos
+order by id;</pre>
+<pre class="out">
+ALTER
+UPDATE 1
+id | ficha
+---+----------------
+ 1 |
+ 2 | {"canal":"app"}
+ 3 |
+ 4 |
+(4 rows)
+</pre>
+<pre class="solucao">alter table pedidos
+  add column ficha jsonb;
+update pedidos
+set ficha = '{&quot;canal&quot;:&quot;app&quot;}'
+where id = 2;
+select id,
+       ficha -&gt;&gt; 'canal'
+         as canal_do_pedido
+from pedidos
+where ficha @&gt; '{&quot;canal&quot;:&quot;app&quot;}';</pre>
+</div>
+
+<p>Três coisas para guardar desse resultado. Primeiro: a linha 2 aparece, as outras não, porque
+<code>@&gt;</code> compara pedaços e ignora o resto do documento — não precisa saber quais outras chaves
+existem. Segundo: <code>ficha</code> nas outras linhas é <code>NULL</code>, e <code>NULL</code> não
+“contém” nada; por isso o filtro já exclui quem não tem ficha. Terceiro: a extração com
+<code>-&gt;&gt;</code> devolveu texto, sem aspas, prontinho para ir para a tela.</p>
+
+<p>Para atualizar um pedaço sem reescrever o documento todo, use <code>||</code>, que junta dois
+documentos, com o da direita ganhando nas chaves repetidas:</p>
+
+<pre class="syntax">update pedidos
+set ficha = ficha || '{"pago":true}'
+where id = 2;</pre>
+
+<p>Para remover uma chave, o operador é o menos: <code>ficha - 'pago'</code> devolve o documento sem
+ela, e <code>ficha #- '{endereco,cep}'</code> remove um caminho inteiro. Para trocar um valor no fundo do
+documento, existe <code>jsonb_set</code>, que recebe o documento, o caminho, o valor novo e um quarto
+argumento dizendo se deve criar o caminho quando ele não existe. Vale conhecer, mas vale desconfiar: se
+você começa a usar <code>jsonb_set</code> toda hora, provavelmente aquele pedaço já merecia ser coluna.</p>
+
+<p>E cuidado com o tipo na hora de somar. O documento não tem tipo: o valor é texto até alguém
+converter. Se a conversão não der certo, o erro vem na hora da consulta, não na hora da gravação:</p>
+
+<pre class="term">loja=# select ('{"total":"abc"}'::jsonb ->> 'total')::numeric;
+ERROR:  invalid input syntax for type numeric: "abc"</pre>
+
+<p>“Sintaxe de entrada inválida para o tipo numeric” — o banco tentou ler o texto <code>abc</code> como
+número e não conseguiu. Documento é flexível na entrada e rígido na saída: quem grava não é obrigado a
+respeitar formato, quem lê precisa lidar com isso. Em documento de produção vale a pena gravar com
+formato combinado (número como número, não como texto) e validar na aplicação antes de salvar.</p>
+
+<h2>6. Indexar com GIN</h2>
+
+<p>Sem índice, toda consulta que olha para dentro de um documento varre a tabela inteira e desmonta cada
+linha para testar a condição. Em tabela pequena isso passa despercebido; em tabela com milhares de linhas
+vira o gargalo do dia. O índice certo para documento é o <strong>GIN</strong>, que guarda as chaves e os
+valores do documento de forma invertida — parecido com o índice remissivo de um livro: em vez de procurar
+no texto, você vai direto na página onde a palavra aparece.</p>
+
+<div class="trypg" data-goal="texto:Bitmap Index Scan">
+  <p class="try-task">A tabela <code>fichas</code> tem vinte mil documentos. Veja o plano da busca por
+  bairro <code>c7</code> antes e depois: crie o índice <code>fichas_doc</code> com
+  <code>using gin (doc)</code> e rode o mesmo <code>EXPLAIN</code> no fim.</p>
+<pre class="sql">create table fichas (
+  id int primary key,
+  doc jsonb not null
+);
+insert into fichas
+select i,
+       jsonb_build_object(
+         'bairro',
+         'c' || (i % 50))
+from generate_series(1, 20000) as i;
+explain (costs off)
+select * from fichas
+where doc @&gt; '{&quot;bairro&quot;:&quot;c7&quot;}';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 20000
+QUERY PLAN
+--------------------------------------------
+Seq Scan on fichas
+  Filter: (doc @&gt; '{"bairro": "c7"}'::jsonb)
+(2 rows)
+</pre>
+<pre class="solucao">create table fichas (
+  id int primary key,
+  doc jsonb not null
+);
+insert into fichas
+select i,
+       jsonb_build_object(
+         'bairro',
+         'c' || (i % 50))
+from generate_series(1, 20000) as i;
+create index fichas_doc
+  on fichas using gin (doc);
+explain (costs off)
+select * from fichas
+where doc @&gt; '{&quot;bairro&quot;:&quot;c7&quot;}';</pre>
+</div>
+
+<p>O plano do início diz <em>Seq Scan</em>: o banco leu as vinte mil linhas para achar quatrocentas. O
+plano do fim diz <em>Bitmap Index Scan</em> seguido de <em>Bitmap Heap Scan</em>: ele consultou o índice
+GIN primeiro, montou um mapa das páginas certas e só leu essas. É a mesma consulta, o mesmo dado, e o
+caminho completamente diferente.</p>
+
+<p>Duas observações práticas. O GIN acelera busca por conteúdo (<code>@&gt;</code> e <code>?</code>), não
+busca por igualdade de documento inteiro nem por ordenação. E ele tem um custo: cada
+<code>INSERT</code> e <code>UPDATE</code> paga a manutenção do índice, que é mais cara que a de um
+índice comum. Se você só extrai uma chave e compara com texto, um índice comum sobre uma expressão
+resolvido com <code>create index on pedidos ((ficha -&gt;&gt; 'canal'))</code> é mais barato e mais
+rápido. Como sempre, o efeito se mede: veja em <a href="monitoramento.html">Monitoramento</a> como
+acompanhar o tempo das consultas antes e depois de criar o índice.</p>
+
+<h2>7. Quando o documento é a resposta errada</h2>
+
+<p>Documento é confortável demais, e é aí que mora o perigo. Se toda a modelagem vira documento, o banco
+deixa de garantir o que ele garante de melhor: tipos, chaves estrangeiras, valores permitidos. Um
+<code>{"total":"37,00"}</code> gravado como texto não entra em soma nenhuma; um
+<code>{"cliente":42}</code> sem chave estrangeira não impede o pedido de apontar para cliente que não
+existe.</p>
+
+<p>Três sinais de que você passou do ponto: as consultas começaram a extrair sempre as mesmas três
+chaves; relatórios precisam abrir documento por documento; e alguém teve de criar uma tabela paralela
+com os dados “sérios” que estavam dentro do JSON. Em qualquer um dos três, o caminho de volta é promover
+aquele pedaço a coluna de verdade, com um <code>UPDATE</code> que copia do documento para a coluna nova e
+um índice comum em cima.</p>
+
+<p>Dá para exigir um pouco de disciplina sem abrir mão do documento: um <code>CHECK</code> na coluna,
+como <code>check (jsonb_typeof(ficha) = 'object')</code>, garante que ninguém grave uma lista onde se
+espera um objeto; e a aplicação valida as chaves obrigatórias antes do <code>INSERT</code>. Não é a mesma
+garantia de uma coluna com tipo e <code>NOT NULL</code>, mas evita o caso mais comum, que é gravar
+qualquer coisa e descobrir o formato errado três meses depois, no meio de um relatório.</p>
+
+<p>A regra que funciona na prática: documento para o que varia e é lido inteiro, coluna para o que é
+comparado, somado ou cobrado. Um pedido pode ter as duas coisas — total em <code>numeric</code>, recado do
+cliente em <code>jsonb</code> — e é assim que a maioria dos sistemas sérios fica.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório ficou dez vezes mais lento e ninguém mexeu em índice</p>
+<p>A tabela de pedidos ganhou a coluna <code>ficha jsonb</code> e o relatório mensal passou a somar
+<code>(ficha -&gt;&gt; 'desconto')::numeric</code>. Nada foi indexado, e a soma desmontava o documento de
+cada linha. A correção foi promover desconto a coluna <code>numeric</code>, com
+<code>CHECK (desconto &gt;= 0)</code>, e deixar no documento só o que era recado. O relatório voltou a
+rodar em segundos.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O <code>json</code> guardou tudo e a comparação não funcionou</p>
+<p>O sistema gravava a coluna como <code>json</code> porque era o tipo “mais óbvio”. Na hora de evitar
+pedido duplicado, o teste <code>where ficha = ficha_nova</code> respondeu
+<code>operator does not exist</code>. Trocar a coluna para <code>jsonb</code> resolveu a comparação e,
+de brinde, deixou o índice GIN possível. A migração foi um <code>ALTER TABLE ... USING ficha::jsonb</code>
+e um <code>VACUUM</code> depois.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice GIN deixou o `INSERT` lento</p>
+<p>Depois de criar o índice GIN na ficha, a importação de pedidos do dia dobrou de tempo: cada linha
+paga a manutenção das chaves no índice invertido. A solução não foi remover o índice, foi criá-lo depois
+da carga — <code>CREATE INDEX</code> ao final da importação, em vez de antes. Índice é troca: acelera
+leitura, cobra na escrita.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer saber quais pedidos vieram pelo aplicativo, para separar a fila do balcão. O documento já
+está na coluna <code>ficha</code>. O filtro certo é o que pergunta “este documento contém este pedaço?”,
+e não o que compara o documento inteiro — assim a consulta continua funcionando quando a ficha ganhar
+mais chaves.</p>
+
+<p>O operador é o mesmo da caixa da seção 5, e o pedaço a procurar é um documento pequeno, com uma chave
+só.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o filtro</p>
+<div class="ex-code">select id,
+       ficha -&gt;&gt; 'canal' as canal_do_pedido
+from pedidos
+where ficha <input data-answer="@>"> '{"canal":"app"}';</div>
+<p class="ex-dica">Dica: são dois caracteres, o arroba e o “maior que”. Ele pergunta se o documento da
+esquerda contém o da direita, e é justamente o operador que o índice GIN acelera.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Documento resolve o dado de forma variável, e <code>jsonb</code> é o tipo para trabalhar com ele:
+ordena chaves, resolve duplicatas e aceita índice. Você extrai com <code>-&gt;</code> e
+<code>-&gt;&gt;</code>, pergunta com <code>@&gt;</code>, atualiza com <code>||</code>, e indexa com GIN
+quando a busca é por conteúdo.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual é a diferença central entre <code>json</code> e <code>jsonb</code>?</p>
+<label><input type="radio" name="q1"> json aceita índice e jsonb não</label>
+<label><input type="radio" name="q1"> json guarda o texto como veio; jsonb guarda a forma binária e ordenada</label>
+<label><input type="radio" name="q1"> json é para números e jsonb é para textos</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Qual operador devolve o valor como texto puro?</p>
+<label><input type="radio" name="q2"> <code>-&gt;</code></label>
+<label><input type="radio" name="q2"> <code>@&gt;</code></label>
+<label><input type="radio" name="q2"> <code>-&gt;&gt;</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Quando vale a pena parar de usar documento e criar colunas?</p>
+<label><input type="radio" name="q3"> quando o dado é comparado, somado ou cobrado com frequência</label>
+<label><input type="radio" name="q3"> sempre; documento nunca deve ser usado</label>
+<label><input type="radio" name="q3"> quando o documento passa de três chaves</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>json</code> é o texto como chegou; <code>jsonb</code> é a forma binária, ordenada e indexável —
+use <code>jsonb</code>. Extraia com <code>-&gt;</code> (JSON) e <code>-&gt;&gt;</code> (texto), desça
+caminhos com <code>#&gt;&gt;</code>, pergunte com <code>@&gt;</code> e junte com <code>||</code>. Para
+buscar por dentro com velocidade, crie um índice GIN; para comparar um campo só, um índice comum sobre
+<code>((doc -&gt;&gt; 'chave'))</code> custa menos.</p>
+
+<p>E a decisão de modelagem continua sendo a mais importante da aula: documento para o que varia e é lido
+inteiro, coluna para o que o sistema precisa comparar, somar e garantir. Quando a estrutura que se repete
+é uma lista simples de valores do mesmo tipo, o caminho pode ser ainda mais direto: veja
+<a href="arrays.html">Arrays</a>, que resolve etiquetas e listas curtas com <code>text[]</code> e o mesmo
+índice GIN. O banco só protege o que você
+declara — dentro do JSON, quem protege é você.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

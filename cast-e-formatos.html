@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAST e formatos | Guia PostgreSQL</title>
+<meta name="description" content="Converter tipos no PostgreSQL com :: e cast(), ler número e data no formato brasileiro com to_number e to_date, e formatar a saída com to_char.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>CAST e <span class="hl">formatos</span></h1>
+<p class="intro">A Ana tem o total dos pedidos em número, a data em instante e o relatório precisa dos dois
+como texto: “24.90 reais”, “20/11/2026 09:15”. O PostgreSQL não mistura tipos por conta própria — ele
+converte quando o caminho é óbvio e reclama quando não é, e é justamente aí que aparece a maior parte dos
+erros de relatório. Nesta aula a Ana aprende as duas formas de converter (<code>::</code> e
+<code>cast()</code>), a diferença entre converter e formatar, e as funções que leem e escrevem no formato
+brasileiro: <code>to_char</code>, <code>to_number</code> e <code>to_date</code>.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Converter com <code>::tipo</code> e com <code>cast(x as tipo)</code>, e quando cada forma é melhor.</li>
+  <li>Por que <code>total + ' reais'</code> dá erro e como juntar número com texto de verdade.</li>
+  <li>Converter texto em número e o que a mensagem de erro está apontando.</li>
+  <li>Ler data no formato brasileiro com <code>to_date</code> e o papel do <code>DateStyle</code>.</li>
+  <li>Formatar com <code>to_char</code> e as máscaras de data, hora e número.</li>
+  <li>Ler “1.234,56” com <code>to_number</code>, separando conversão de formatação.</li>
+</ul>
+</div>
+
+<h2>1. Por que converter é necessário</h2>
+
+<p>O banco é rígido com tipos, e por um bom motivo: <code>24.90</code> e <code>'24.90'</code> são coisas
+diferentes — um número e um texto que parece número. O primeiro soma, compara, arredonda; o segundo
+concatena, corta, mede comprimento. Se o banco misturasse os dois sem avisar, uma soma poderia virar
+concatenação e ninguém perceberia até o relatório sair errado. Então ele exige que você diga o que quer, e
+chama isso de conversão de tipo.</p>
+
+<p>Há dois momentos em que a conversão aparece. O primeiro é quando você quer <em>mudar o tipo</em>: pegar
+um texto que veio de um formulário e transformar em número para poder somar. O segundo é quando você quer
+<em>mudar o formato</em>: pegar uma data e escrever “27/11/2026” em vez de “2026-11-27”. São coisas
+diferentes, com ferramentas diferentes, e confundi-las é o que faz gente tentar <code>to_char</code> onde
+precisava de <code>::integer</code>.</p>
+
+<p>Converter é uma operação que pode falhar, e falhar é o comportamento correto. Se o texto é “4,50” com
+vírgula, o banco não sabe se você quer quatro e meio ou quatro mil quinhentos e cinquenta — e ele não
+adivinha. A mensagem <code>invalid input syntax for type numeric: "4,50"</code> é o banco pedindo que você
+decida. Nesta aula, cada erro vai aparecer com a tradução do que fazer.</p>
+
+<h2>2. A forma curta: ::</h2>
+
+<p>O jeito mais comum de converter é o <code>::</code>, que em PostgreSQL quer dizer “transforme o valor da
+esquerda no tipo da direita”. <code>select '42'::integer</code> devolve 42, e a partir daí o valor é número:
+soma, divide, compara. A sintaxe é curta e aparece colada no valor, o que é ótimo em expressão e ruim em
+leitura quando tem muita conversão junta. <code>'2026-11-27'::date</code> devolve a data; <code>
+preco::integer</code> devolve o preço arredondado para inteiro.</p>
+
+<div class="trypg" data-goal="texto:24.90 reais">
+  <p class="try-task">Monte a etiqueta do pedido 1 juntando o total como texto com a palavra
+  <code> reais</code> — o primeiro comando tenta somar número com texto e não funciona.</p>
+<pre class="sql">select total + ' reais'
+         as etiqueta
+from pedidos
+where id = 1;</pre>
+<pre class="out">
+ERROR:  invalid input syntax for type numeric: " reais"
+LINE 1: select total + ' reais'
+                       ^
+</pre>
+<pre class="solucao">select total::text || ' reais'
+         as etiqueta
+from pedidos
+where id = 1;</pre>
+</div>
+
+<p>A mensagem do primeiro comando é <code>invalid input syntax for type numeric: " reais"</code>: o banco
+viu o número de um lado, o operador de soma no meio e tentou transformar o texto do outro lado em número —
+“ reais” não é número, e ele desistiu. Com <code>total::text</code>, a conversão acontece antes, o valor vira
+texto, e o <code>||</code> concatena em vez de somar. O resultado é <code>24.90 reais</code>, com o ponto
+decimal que o banco usa.</p>
+
+<p>Repare em duas coisas. A primeira é que <code>::text</code> não formata nada: o texto sai exatamente como
+o banco escreveria o número, com ponto e sem separador de milhar. A segunda é que a conversão para texto é
+segura — qualquer número vira texto —, enquanto a conversão contrária pode falhar. Guarde essa assimetria:
+converter para texto quase nunca dá erro; converter de texto para número, data ou boolean pode dar erro em
+cada linha.</p>
+
+<h2>3. cast() e as conversões que custam</h2>
+
+<p>A forma padrão do SQL é <code>cast(valor as tipo)</code>. Ela faz a mesma coisa que o <code>::</code>, com
+mais letras e mais portabilidade — é o que você escreve quando quer que o código funcione também em outros
+bancos. Na prática, o <code>::</code> é o idioma do PostgreSQL e aparece em toda documentação; o
+<code>cast()</code> é o idioma do SQL padrão e aparece em código de aplicação que precisa durar.</p>
+
+<p>Há conversões que são só uma nova leitura do mesmo dado — número para texto, data para instante à meia-
+noite — e há conversões que reinterpretam: <code>preco::integer</code> arredonda, e arredondar perde
+informação. Na padaria, os preços viram 1, 6, 19 e 10; o pão de 0,90 virou 1, e o bolo de 18,50 virou 19.
+Se a regra do negócio é truncar em vez de arredondar, use <code>trunc</code>, que corta as casas sem olhar
+para o resto. Escolher entre arredondar e truncar é decisão de negócio, não de banco — e ela fica escondida
+dentro de um <code>::</code> se você não tomar cuidado.</p>
+
+<p>Uma conversão que não existe dá erro de operador, não de sintaxe. Tentar
+<code>true::integer</code> não funciona; para isso existe <code>case when</code> ou
+<code>cast(true as integer)</code>, que também não existe. Quando a mensagem é
+<code>cannot cast type … to …</code>, o caminho é passar por um tipo intermediário: texto, quase sempre.
+<code>true::text::integer</code> também não funciona porque “true” não é número — e aí a resposta é um
+<code>case</code>, não uma conversão.</p>
+
+<h2>4. Texto para número: o erro real</h2>
+
+<p>O caso mais comum na vida real é o texto que chega de fora. Um formulário manda <code>'4,50'</code>,
+uma planilha manda <code>'1.234,56'</code>, um sistema antigo manda <code>' 42 '</code> com espaço nas
+pontas. Cada um desses textos tem um problema diferente, e o banco trata todos com a mesma família de
+mensagem: <code>invalid input syntax for type …</code>.</p>
+
+<p>O espaço nas pontas é o mais fácil: <code>' 42 '::integer</code> funciona, porque o PostgreSQL ignora
+espaços em branco ao converter número. A vírgula decimal é o mais comum no Brasil:
+<code>'4,50'::numeric</code> falha, e o conserto é trocar a vírgula por ponto — ou usar
+<code>to_number('4,50', '999D99')</code>, que entende o formato. E o ponto de milhar é o mais traiçoeiro,
+porque <code>'1.234'::numeric</code> <em>funciona</em> e devolve 1,234 — o ponto é decimal para o banco, não
+separador de milhar. Um valor que devia ser mil duzentos e trinta e quatro entra como um vírgula dois.</p>
+
+<p>A regra: converta com <code>::</code> só quando o formato é o do banco (ponto decimal, ano-mês-dia). Se
+o formato é brasileiro, use as funções de leitura — <code>to_number</code> para número, <code>to_date</code>
+para data —, que recebem a máscara e não dependem de adivinhação. E se o dado vem de fora, valide antes:
+uma linha ruim no meio de dez mil derruba o comando inteiro.</p>
+
+<h2>5. Data: ::date, to_date e o DateStyle</h2>
+
+<p>Converter texto em data tem uma camada a mais: o banco aceita mais de um formato, e qual deles vale
+depende de uma configuração chamada <code>DateStyle</code>. No padrão <code>ISO, MDY</code>,
+<code>'2026-11-27'::date</code> funciona e <code>'27/11/2026'::date</code> falha com
+<code>date/time field value out of range: "27/11/2026"</code> e um
+<code>HINT: Perhaps you need a different "DateStyle" setting.</code> — porque, na ordem mês-dia-ano, 27 não
+é mês.</p>
+
+<div class="trypg" data-goal="texto:2026-11-27">
+  <p class="try-task">Leia a data <code>27/11/2026</code> do formato brasileiro e devolva uma data de
+  verdade, sem depender da configuração do servidor.</p>
+<pre class="sql">select '27/11/2026'::date
+         as data;</pre>
+<pre class="out">
+ERROR:  date/time field value out of range: "27/11/2026"
+HINT:  Perhaps you need a different "DateStyle" setting.
+LINE 1: select '27/11/2026'::date
+               ^
+</pre>
+<pre class="solucao">select to_date('27/11/2026',
+         'DD/MM/YYYY') as data;</pre>
+</div>
+
+<p><code>to_date</code> recebe o texto e a máscara, e não tem dúvida: <code>DD/MM/YYYY</code> quer dizer
+dia, mês, ano, nessa ordem. A saída é a data no formato do banco, 2026-11-27, e a partir daí ela soma,
+compara e ordena como qualquer data. A diferença em relação ao <code>::date</code> é que a máscara é
+explícita: o resultado não muda se alguém mudar o <code>DateStyle</code> do servidor.</p>
+
+<pre class="term">loja=# show datestyle;
+ DateStyle
+-----------
+ ISO, MDY
+(1 row)
+loja=# select '27/11/2026'::date;
+ERROR:  date/time field value out of range: "27/11/2026"
+HINT:  Perhaps you need a different "DateStyle" setting.
+loja=# set datestyle to 'DMY';
+SET
+loja=# select '27/11/2026'::date;
+    date
+------------
+ 2026-11-27
+(1 row)
+</pre>
+
+<p>Essa transcrição é de um servidor real e mostra por que confiar no <code>DateStyle</code> é frágil: o
+mesmo literal funciona ou falha dependendo de uma configuração de sessão. Pior que falhar é funcionar
+diferente — em <code>MDY</code>, <code>'11/12/2026'</code> é 11 de dezembro; em <code>DMY</code>, é 12 de
+novembro. Em código que vai durar, escreva a data em ISO (<code>2026-11-27</code>) ou use
+<code>to_date</code> com máscara. Nunca dependa do humor do servidor.</p>
+
+<h2>6. to_char: o dado como texto formatado</h2>
+
+<p><code>to_char</code> é a função de formatação: ela recebe um número, data ou instante e uma máscara, e
+devolve texto do jeito que você pediu. É o que se usa na borda do sistema, na hora de mostrar para o humano
+— nunca para guardar. A máscara de data usa letras: <code>DD</code> dia, <code>MM</code> mês,
+<code>YYYY</code> ano, <code>HH24</code> hora de 0 a 23, <code>MI</code> minuto, <code>SS</code> segundo.</p>
+
+<div class="trypg" data-goal="texto:20/11/2026 09:15">
+  <p class="try-task">Mostre o instante do pedido 1 no formato <code>DD/MM/YYYY HH24:MI</code>, como texto,
+  para o relatório.</p>
+<pre class="sql">select feito_em
+from pedidos
+where id = 1;</pre>
+<pre class="out">
+feito_em
+----------------------
+2026-11-20 09:15:00-03
+(1 row)
+</pre>
+<pre class="solucao">select to_char(feito_em,
+         'DD/MM/YYYY HH24:MI')
+         as quando
+from pedidos
+where id = 1;</pre>
+</div>
+
+<p>A saída passa de <code>2026-11-20 09:15:00-03</code> para <code>20/11/2026 09:15</code>. Note que o tipo
+mudou: agora é texto, e texto não ordena por data, não soma dias e não respeita fuso — ele só parece bonito.
+Por isso a regra: converta para texto na última camada, depois de filtrar, agrupar e ordenar. Se você
+formatar cedo, perde a capacidade de fazer conta e ainda ganha a obrigação de converter de volta.</p>
+
+<dl class="anatomy">
+<dt>to_char</dt>
+<dd>A função de formatação. Recebe número, data ou instante e devolve sempre texto.</dd>
+<dt>feito_em</dt>
+<dd>O valor de entrada, aqui um <code>timestamptz</code>. A função não muda o dado guardado.</dd>
+<dt>'DD/MM/YYYY HH24:MI'</dt>
+<dd>A máscara: cada letra ou par de letras é um pedaço do tempo. Texto literal vai entre aspas duplas.</dd>
+<dt>HH24</dt>
+<dd>Hora no formato de 0 a 23. Com <code>HH</code> sozinho, o banco usa 12 horas e você precisa de
+<code>AM</code>/<code>PM</code>.</dd>
+<dt>as quando</dt>
+<dd>O nome da coluna de saída. Sem ele, o cabeçalho fica <code>to_char</code>.</dd>
+<dt>resultado</dt>
+<dd>Texto, não data: ordena alfabeticamente, não soma dias e ignora fuso. Formate no fim, nunca no meio da
+conta.</dd>
+</dl>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Máscaras de to_char que você vai usar</caption>
+<thead><tr><th>Máscara</th><th>Devolve</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>DD/MM/YYYY</code></td><td>Dia, mês e ano com barras</td><td><code>20/11/2026</code></td></tr>
+<tr><td><code>YYYY-MM-DD</code></td><td>Formato ISO, o melhor para guardar</td><td><code>2026-11-20</code></td></tr>
+<tr><td><code>HH24:MI</code></td><td>Hora e minuto, 24 horas</td><td><code>09:15</code></td></tr>
+<tr><td><code>DD "de" TMMonth</code></td><td>Dia e mês por extenso</td><td><code>20 de November</code></td></tr>
+<tr><td><code>9999D99</code></td><td>Número com separador decimal</td><td><code> 1234.56</code></td></tr>
+<tr><td><code>FM9999D99</code></td><td>O mesmo, sem espaços à esquerda</td><td><code>1234.56</code></td></tr>
+<tr><td><code>FM990D00</code></td><td>Duas casas obrigatórias</td><td><code>24.90</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare no exemplo <code>DD "de" TMMonth</code>: o texto entre aspas duplas é literal, e <code>TM</code>
+pede o nome do mês na forma “normal”, não em maiúsculas. E repare que o nome do mês sai em inglês, porque o
+banco está com locale <code>C</code> — num servidor configurado para português, sairia “Novembro”. Isso é
+configuração de servidor, não da consulta, e é o tipo de detalhe que muda de máquina para máquina.</p>
+
+<p>O separador decimal do <code>D</code> também é do locale. No painel do guia, que roda com locale
+<code>C</code>, ele sai como ponto; num servidor com <code>lc_numeric</code> de português, sairia como
+vírgula. Se o relatório precisa de vírgula sempre, não dependa do locale: troque o ponto por vírgula com
+<code>replace(to_char(x, 'FM990D00'), '.', ',')</code> ou monte a string você mesma. É feio e é
+determinístico — e determinístico ganha de elegante em relatório de dinheiro.</p>
+
+<h2>7. to_number e to_date: lendo o formato de fora</h2>
+
+<p>As funções de leitura são o caminho inverso: elas recebem texto e máscara e devolvem número ou data. É a
+ferramenta certa para importar planilha, arquivo de sistema antigo ou qualquer coisa que venha no formato
+brasileiro. <code>to_number('1234.56', '9999D99')</code> devolve 1234.56; com a máscara
+<code>999G999D99</code>, o <code>G</code> marca o separador de milhar e o <code>D</code> o decimal, e a
+função aceita “1.234,56” sem reclamar.</p>
+
+<p>A máscara de <code>to_number</code> tem regras: <code>9</code> é um dígito opcional, <code>0</code> é um
+dígito obrigatório, <code>D</code> é o separador decimal e <code>G</code> o de milhar — e os dois últimos
+seguem o locale do banco, o que é uma armadilha em servidor com locale diferente do arquivo. Quando o
+formato é fixo e conhecido, uma alternativa mais previsível é limpar o texto antes:
+<code>replace(replace('1.234,56', '.', ''), ',', '.')::numeric</code>, que não depende de configuração
+nenhuma.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Máscaras de leitura: to_number e to_date</caption>
+<thead><tr><th>Peça</th><th>Vale para</th><th>Significado</th></tr></thead>
+<tbody>
+<tr><td><code>9</code></td><td><code>to_number</code></td><td>Um dígito, opcional</td></tr>
+<tr><td><code>0</code></td><td><code>to_number</code></td><td>Um dígito obrigatório</td></tr>
+<tr><td><code>D</code></td><td><code>to_number</code></td><td>Separador decimal do locale</td></tr>
+<tr><td><code>G</code></td><td><code>to_number</code></td><td>Separador de milhar do locale</td></tr>
+<tr><td><code>DD</code></td><td><code>to_date</code></td><td>Dia do mês, dois dígitos</td></tr>
+<tr><td><code>MM</code></td><td><code>to_date</code></td><td>Mês numérico, dois dígitos</td></tr>
+<tr><td><code>YYYY</code></td><td><code>to_date</code></td><td>Ano com quatro dígitos</td></tr>
+<tr><td><code>HH24:MI</code></td><td><code>to_date</code></td><td>Hora e minuto, quando o texto traz hora</td></tr>
+</tbody>
+</table>
+</div>
+
+<pre class="term">loja=# \pset numericlocale on
+loja=# select nome, preco from produtos order by preco limit 2;
+    nome     | preco
+-------------+-------
+ Pão francês |  0,90
+ Café coado  |  6,00
+(2 rows)
+</pre>
+
+<p>Essa transcrição é de um servidor real com cliente em português: o <code>\pset numericlocale on</code>
+é um ajuste do <code>psql</code>, que passa a mostrar os números com o separador do locale do
+<em>cliente</em>. O dado não mudou — o que mudou foi a exibição do terminal. É a demonstração mais limpa de
+que formatação e dado são camadas diferentes, e o painel do guia não reproduz esse ajuste porque ele é do
+cliente, não do servidor.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório soma texto em vez de somar números</p>
+<p>Alguma coluna virou texto no caminho — um <code>::text</code> cedo demais, uma concatenação, um
+<code>to_char</code> antes da conta. Traga a conversão para o fim: calcule em número, formate na última
+etapa. Se a coluna é texto na tabela, converta com <code>::numeric</code> antes de somar e valide o formato
+dos dados.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">invalid input syntax for type numeric</p>
+<p>O texto não é um número no formato que o banco aceita. Procure vírgula decimal, símbolo de moeda, espaço
+no meio ou ponto de milhar. Conserte na origem (o formulário deveria mandar número), com
+<code>to_number</code> e a máscara certa, ou limpando o texto com <code>replace</code> antes do
+<code>::</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A data entrou trocada, mas sem erro nenhum</p>
+<p>É o <code>DateStyle</code> em ação: <code>'11/12/2026'</code> pode ser 11 de dezembro ou 12 de novembro,
+e o banco aceita as duas leituras conforme a configuração. Use <code>to_date</code> com máscara ou escreva
+sempre em ISO. O sintoma é o relatório com dados de dois meses misturados, e ele aparece tarde.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer a etiqueta do pedido: o total seguido da palavra “reais”. O total é número e a palavra é
+texto, então falta converter antes de concatenar. A consulta está pronta menos o operador de conversão.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select total<input data-answer="::text"> || ' reais' as etiqueta
+from pedidos
+where id = 1;</div>
+<p class="ex-dica">Dica: são dois sinais de dois-pontos seguidos do tipo de destino, colados no valor. Se
+você usar <code>cast</code>, a forma é <code>cast(total as text)</code>.</p>
+</div>
+
+<p>Depois de completar, troque a ordem: <code>' reais' || total</code> também funciona, porque a conversão
+acontece na concatenação. E experimente <code>to_char(total, 'FM990D00')</code> para ver a diferença entre
+converter e formatar: o primeiro entrega o número como texto, o segundo entrega um texto com casas
+decimais garantidas — e é o segundo que você quer no boleto.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Converter muda o tipo; formatar muda a aparência. O <code>::tipo</code> e o <code>cast(x as tipo)</code>
+fazem a mesma conversão, e a segunda é mais portável. Converter para texto quase nunca falha; converter de
+texto para número ou data pode falhar linha a linha, e a mensagem
+<code>invalid input syntax for type …</code> aponta o valor culpado. Número decimal no banco usa ponto;
+vírgula é formato brasileiro e pede <code>to_number</code>. Data em ISO é segura; data com barras depende do
+<code>DateStyle</code> e pede <code>to_date</code> com máscara. <code>to_char</code> formata número e data
+para o humano, com máscaras como <code>DD/MM/YYYY</code> e <code>FM990D00</code>, e o separador decimal
+depende do locale do servidor. Formate na última camada, depois de filtrar e somar. Na próxima aula a Ana
+aprende a fabricar dados: <code>generate_series</code> para números, datas e calendário.</p>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. Qual é a diferença entre <code>::text</code> e
+<code>to_char</code>?</p>
+<label><input type="radio" name="q1"> o primeiro converte o tipo e o segundo formata com uma máscara</label>
+<label><input type="radio" name="q1"> o primeiro formata e o segundo só converte</label>
+<label><input type="radio" name="q1"> nenhuma: os dois produzem o mesmo texto sempre</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que <code>'27/11/2026'::date</code> pode falhar?</p>
+<label><input type="radio" name="q2"> porque data não aceita barras em nenhum formato</label>
+<label><input type="radio" name="q2"> porque o ano precisa vir primeiro sempre, em qualquer banco</label>
+<label><input type="radio" name="q2"> porque o <code>DateStyle</code> padrão lê mês antes de dia, e 27 não é mês</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. O que <code>to_number('1234.56', '9999D99')</code>
+devolve?</p>
+<label><input type="radio" name="q3"> o texto <code>1234.56</code></label>
+<label><input type="radio" name="q3"> o número <code>1234.56</code></label>
+<label><input type="radio" name="q3"> um erro, porque falta o separador de milhar</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>::tipo</code> e <code>cast(x as tipo)</code> convertem; <code>to_char</code> formata. Converter
+número em texto é seguro, converter texto em número ou data pode falhar com
+<code>invalid input syntax for type …</code> ou <code>date/time field value out of range</code>. O banco usa
+ponto decimal e ano-mês-dia; o formato brasileiro pede <code>to_number</code> com <code>D</code> e
+<code>G</code>, e <code>to_date</code> com <code>DD/MM/YYYY</code>. O <code>DateStyle</code> do servidor
+muda a leitura de data com barras e é uma fonte silenciosa de erro. <code>to_char</code> usa máscaras como
+<code>DD/MM/YYYY</code>, <code>HH24:MI</code> e <code>FM990D00</code>, e o separador decimal depende do
+locale. Converta e formate na última camada, depois de filtrar, agrupar e somar. A próxima aula é sobre
+<code>generate_series</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

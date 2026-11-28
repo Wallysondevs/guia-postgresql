@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Restaurar um banco | Guia PostgreSQL</title>
+<meta name="description" content="Criar o banco vazio, rodar o pg_restore na ordem certa, entender a role que falta, a chave estrangeira que chega antes do pedido e o restauro por cima do banco antigo.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Restaurar um <span class="hl">banco</span></h1>
+<p class="intro">Na aula passada a Ana aprendeu a tirar o retrato. Agora ela precisa do contrário: pegar
+aquele arquivo e pôr o banco de pé num servidor limpo, sem nada dentro. É o momento em que todo mundo
+descobre que restaurar não é “abrir o arquivo”: é criar um banco vazio, rodar um programa que executa a
+receita na ordem certa, e depois conferir. Nesta aula a Ana restaura a padaria no servidor novo, erra de
+propósito algumas vezes e aprende a ler cada erro.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>As três perguntas que se faz antes de apertar o botão de restaurar.</li>
+  <li>Como criar o banco vazio e por que isso é pré-requisito.</li>
+  <li>As três fases do restauro e a ordem em que os objetos entram.</li>
+  <li>O comando <code>pg_restore</code> e as opções que salvam o dia.</li>
+  <li>O que quebra quando a role do dump não existe no servidor novo.</li>
+  <li>O erro de chave estrangeira que aparece quando a ordem está errada.</li>
+  <li>O que fazer quando o banco de destino já tem objetos.</li>
+  <li>Como conferir, depois do restauro, que nada ficou pelo caminho.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o servidor novo, vazio</h2>
+
+<p>A padaria alugou um servidor. A Ana tem lá um PostgreSQL instalado, o usuário <code>ana</code> criado e
+nada mais: nenhum banco de dados, nenhuma tabela, nenhum cliente. Do lado dela, sobre a mesa, o arquivo
+<code>loja-2026-11-27.dump</code> — o <a href="backup-e-restore.html">backup</a> que ela aprendeu a fazer, no
+formato custom, com a etiqueta das quatro contagens grampeada no envelope.</p>
+
+<p>O que ela quer é simples de dizer e cheio de detalhes de fazer: trazer os dados daquele arquivo para
+dentro do servidor novo, com as tabelas, as chaves, os índices e os contadores no lugar. O caminho tem um
+nome: <em>restaurar</em>. E tem uma armadilha de vocabulário que confunde muita gente: o arquivo do dump
+não é um banco, é uma receita de comandos. Restaurar é <em>executar</em> essa receita. Quem executa receita
+de texto puro é o <code>psql</code>, com <code>-f</code>; quem executa receita compactada é o
+<code>pg_restore</code>.</p>
+
+<p>Um detalhe que a Ana descobre na primeira tentativa: não existe “restaurar no ar”. O PostgreSQL não pega
+um arquivo e o transforma em banco. Ele precisa de um destino — um banco já criado, vazio — e vai
+executando os comandos dentro dele. Se o destino não existe, o primeiro erro é sobre o destino.</p>
+
+<h2>2. Três perguntas antes de restaurar</h2>
+
+<p>Restaurar mexe em dados, então vale gastar trinta segundos pensando antes. As perguntas são sempre as
+mesmas três, e todas têm consequência prática.</p>
+
+<p><strong>Onde vou restaurar?</strong> Num banco novo, com outro nome, é sempre o caminho seguro — dá para
+conferir com calma e jogar fora se der errado. Por cima do banco que está em uso é o caminho do desespero,
+útil quando o sistema precisa voltar, mas exige decidir o que fazer com os objetos que já existem.</p>
+
+<p><strong>Com qual usuário?</strong> Quem restaura precisa poder criar tabelas naquele banco. E, se o dump
+traz donos e permissões, precisa poder atribuí-los — o que quase nunca é verdade num servidor novo. Essa é
+a origem do erro mais comum de todos, o <code>role "ana" does not exist</code>, que a gente disseca na
+seção 5.</p>
+
+<p><strong>O arquivo é confiável?</strong> Se ele passou pelo ensaio da aula passada, sim. Se é a primeira
+vez que alguém abre esse arquivo, vale restaurar num banco de rascunho primeiro. Um backup que nunca foi
+restaurado é uma hipótese, e hipótese não é bom ponto de partida para um domingo de manhã.</p>
+
+<h2>3. O banco vazio e as três fases do restauro</h2>
+
+<p>Criar o banco vazio é uma linha. O <code>createdb</code> é um atalho que roda <code>CREATE DATABASE</code>
+por baixo; os dois funcionam e é bom saber que existem os dois, porque em servidor hospedado às vezes só um
+deles está liberado.</p>
+
+<pre class="file" data-file="restaurar.sh">createdb -h localhost -U ana loja_novo</pre>
+
+<p>Duas conferências de dez segundos, logo depois: o banco aparece na lista de bancos do servidor, e um
+<code>\dt</code> dentro dele não acha relação nenhuma. O <code>-At</code> pede saída sem enfeite, uma coluna
+por linha — bom para ler no terminal e melhor ainda para usar em script.</p>
+
+<pre class="term">ana@notebook:~$ createdb -h localhost -U ana loja_novo
+ana@notebook:~$ psql -h localhost -U ana -d postgres -Atc "select datname from pg_database order by 1"
+loja
+loja_novo
+postgres
+template0
+template1
+ana@notebook:~$ psql -h localhost -U ana -d loja_novo -c '\dt'
+Did not find any relations.</pre>
+
+<p>Com o banco criado, um <code>psql</code> nele não mostra nada — nem tabela, nem sequência. É o esperado:
+banco vazio quer dizer vazio de verdade. E aqui entra o conhecimento que faz o restauro dar certo: o
+<code>pg_restore</code> não joga tudo de uma vez. Ele trabalha em três fases, e a divisão não é capricho —
+é o que permite criar as chaves estrangeiras só depois de os dados existirem.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três fases de um restauro</caption>
+<thead><tr><th>Fase</th><th>O que entra</th><th>Por quê nessa ordem</th></tr></thead>
+<tbody>
+<tr><td>pré-dados</td><td>schemas, tipos, funções, tabelas</td><td>sem a tabela não há onde pôr linha</td></tr>
+<tr><td>dados</td><td>as linhas, via <code>COPY</code></td><td>as linhas entram sem checar quem é pai de quem</td></tr>
+<tr><td>pós-dados</td><td>índices, chaves estrangeiras, gatilhos, permissões</td><td>checar regra com os dados já dentro é rápido; e a FK só pode ser validada no fim</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Essa ordem explica uma coisa que intriga quem lê um dump pela primeira vez: os <code>CREATE INDEX</code>
+e os <code>ALTER TABLE … ADD CONSTRAINT</code> ficam todos no fim do arquivo, depois do
+<code>COPY</code>. Não é desorganização; é estratégia. Criar índice depois de carregar é mais rápido do que
+atualizar índice a cada linha, e validar a chave estrangeira uma vez no fim é mais barato do que checar
+linha por linha durante a carga.</p>
+
+<p>Também explica o porquê de um restauro interrompido deixar o banco num estado esquisito: dados sem
+índice, tabelas sem chave. Nada corrompido — só incompleto. A saída é criar um banco novo e começar de
+novo, não tentar “continuar de onde parou”.</p>
+
+<h2>4. O comando pg_restore</h2>
+
+<p>Para o formato custom, o comando é curto e tem sempre as mesmas peças: onde está o servidor, com quem
+entrar, em qual banco, e qual é o arquivo. O arquivo vem por último, sem opção nenhuma na frente.</p>
+
+<dl class="anatomy">
+<dt>pg_restore</dt>
+<dd>O programa que lê o arquivo custom e executa a receita no banco de destino.</dd>
+<dt>-h localhost</dt>
+<dd>O servidor de destino — o novo, não o antigo.</dd>
+<dt>-U ana</dt>
+<dd>O usuário que vai criar os objetos. Precisa de permissão de escrita no banco.</dd>
+<dt>-d loja_novo</dt>
+<dd>O banco de destino, já criado e vazio. Sem <code>-d</code>, o programa só lê o arquivo e escreve SQL na tela.</dd>
+<dt>loja-2026-11-27.dump</dt>
+<dd>O arquivo do dump, por último, sem hífen na frente.</dd>
+<dt>-j4</dt>
+<dd>Quatro processos em paralelo. Rápido, mas os erros saem embaralhados.</dd>
+</dl>
+
+<p>Sem <code>-d</code>, o <code>pg_restore</code> vira um tradutor: ele lê o arquivo custom e imprime os
+comandos SQL na tela, que é o que se usa para inspecionar um dump sem restaurar. E existe uma opção que
+vale ouro no primeiro contato: <code>--list</code> mostra o índice do arquivo, com um número por objeto.
+Com esse número, <code>-t</code> restaura uma tabela só e <code>-L</code> restaura uma lista escolhida a
+dedo — o expediente que salva quando só uma tabela foi apagada por acidente.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Opções do pg_restore que resolvem problema</caption>
+<thead><tr><th>Opção</th><th>O que faz</th><th>Quando é a certa</th></tr></thead>
+<tbody>
+<tr><td><code>--list</code></td><td>mostra o índice do arquivo, um objeto por linha</td><td>antes de qualquer restauro, para ver o que tem dentro</td></tr>
+<tr><td><code>-t pedidos</code></td><td>restaura uma tabela só</td><td>conserto pontual de um acidente</td></tr>
+<tr><td><code>--no-owner</code></td><td>não tenta acertar o dono dos objetos</td><td>servidor novo, sem as roles do dump</td></tr>
+<tr><td><code>--no-acl</code></td><td>não executa <code>GRANT</code> nem <code>REVOKE</code></td><td>permissões serão refeitas à mão depois</td></tr>
+<tr><td><code>--clean --if-exists</code></td><td>apaga cada objeto antes de criá-lo</td><td>restaurar por cima de um banco igual</td></tr>
+<tr><td><code>--exit-on-error</code></td><td>para no primeiro erro</td><td>quando você precisa saber que falhou</td></tr>
+<tr><td><code>-1</code></td><td>tudo numa transação só</td><td>restauro pequeno: ou entra tudo, ou nada</td></tr>
+<tr><td><code>-j4</code></td><td>quatro processos em paralelo</td><td>arquivos grandes, em máquina com folga</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A dupla <code>--clean --if-exists</code> é a que mais muda o comportamento. Sem ela, o
+<code>pg_restore</code> é <em>aditivo</em>: ele tenta criar, e reclama do que já existe. Com ela, é
+<em>substitutivo</em>: apaga e recria. Nenhum dos dois é melhor em absoluto; são ferramentas diferentes,
+como colar por cima e colar num arquivo novo.</p>
+
+<h2>5. Quando falta a role</h2>
+
+<p>Primeiro restauro da Ana no servidor novo, arquivo bom, banco criado. O comando roda e o terminal cospe
+uma lista de erros iguais. A transcrição abaixo é de um servidor real, com dois objetos só para caber na
+tela:</p>
+
+<pre class="term">ana@notebook:~$ pg_restore -h localhost -U postgres -d loja_novo loja.dump
+pg_restore: error: could not execute query: ERROR:  role "ana" does not exist
+Command was: ALTER TABLE public.clientes OWNER TO ana;
+pg_restore: error: could not execute query: ERROR:  role "ana" does not exist
+Command was: ALTER TABLE public.pedidos OWNER TO ana;
+pg_restore: warning: errors ignored on restore: 2
+ana@notebook:~$ echo $?
+1</pre>
+
+<p>Leia com calma, porque a mensagem é mais informativa do que parece. O erro não é de dados: é
+<code>role "ana" does not exist</code> — a usuária que era dona dos objetos no servidor antigo não existe no
+novo. O <code>Command was</code> mostra exatamente qual comando falhou, e o
+<code>errors ignored on restore</code> é o resumo: o programa seguiu em frente e terminou com código 1.
+Consequência prática: as tabelas podem até ter sido criadas, mas ficaram sem dono definido — e as
+permissões dadas no servidor antigo não vieram.</p>
+
+<p>Há duas saídas, e é importante escolher uma. A primeira é <strong>criar as roles antes de restaurar</strong>:
+levar o bloco de usuários do servidor antigo com <code>pg_dumpall --globals-only</code>, ou criar à mão. A
+segunda é <strong>restaurar sem dono</strong>, com <code>--no-owner --no-acl</code>: os objetos passam a
+pertencer a quem restaurou, e as permissões são refeitas depois. A regra de bolso: servidor que imita o
+antigo pede a primeira; servidor de teste pede a segunda.</p>
+
+<p>Dentro do banco, o problema tem o mesmo formato. A caixa abaixo reproduz o que acontece quando o dump
+traz um <code>GRANT</code> para uma role que ninguém criou: a permissão falha, e o remédio é criar a role
+primeiro.</p>
+
+<div class="trypg" data-goal="conta:select grantee from information_schema.role_table_grants where table_name in ('clientes') and grantee in ('relatorios')=1">
+  <p class="try-task">A usuária <code>relatorios</code> (a que só lê) ainda não existe neste banco, então o
+  <code>grant</code> falha. Crie a role e conceda a leitura da tabela <code>clientes</code> de novo — a
+  consulta do fim precisa voltar com uma linha.</p>
+<pre class="sql">grant select on clientes
+  to relatorios;
+
+select grantee, privilege_type
+from information_schema
+     .role_table_grants
+where table_name = 'clientes'
+  and grantee in ('relatorios');</pre>
+<pre class="out">
+ERROR:  role "relatorios" does not exist
+grantee | privilege_type
+--------+---------------
+(0 rows)
+</pre>
+<pre class="solucao">create role relatorios;
+
+grant select on clientes
+  to relatorios;
+
+select grantee, privilege_type
+from information_schema
+     .role_table_grants
+where table_name = 'clientes'
+  and grantee in ('relatorios');</pre>
+</div>
+
+<p>Repare no <code>ERROR: role "relatorios" does not exist</code> da primeira tentativa: é a mesma frase do
+restauro, em escala de uma linha. A mensagem do <code>pg_restore</code> não é um bicho diferente; é esse
+erro, repetido para cada objeto que pedia aquela role. Por isso, quando o resumo diz
+<code>errors ignored on restore: 12</code>, o caminho é rolar a tela para cima e ver qual erro se repete —
+quase sempre é uma role, um tablespace ou uma extensão que faltou.</p>
+
+<p>Um detalhe de leitura: o painel mostra <code>CREATE TABLE</code> como rótulo do
+<code>create role</code>. É um rótulo do painel, que reconhece o começo do comando; o PostgreSQL executou o
+<code>CREATE ROLE</code> normalmente. Quem confirma é a consulta do fim: antes dela não havia linha com
+<code>relatorios</code>, e depois aparece uma, com o privilégio <code>SELECT</code> na tabela
+<code>clientes</code>.</p>
+
+<h2>6. A ordem importa: o item antes do pedido</h2>
+
+<p>Um restauro pode falhar por dado, não por permissão. É o caso clássico da chave estrangeira: os itens de
+um pedido apontam para o pedido, e a regra não deixa gravar um item cujo pedido não existe. No dump isso
+está resolvido, porque os dados entram todos antes das chaves serem validadas. Mas quem carrega dado à mão —
+ou quem restaura tabelas separadas com <code>-t</code> — cai no problema.</p>
+
+<p>A caixa abaixo é essa cena. Chegou uma venda nova, do pedido 9, e a Ana tenta gravar o item primeiro.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from itens_pedido=7">
+  <p class="try-task">O item do pedido 9 não pode ser gravado antes de o pedido existir. Crie o pedido 9
+  (cliente 1, 27/11 às 9h, total 1.80) e depois grave o item, para o histórico ficar coerente.</p>
+<pre class="sql">insert into itens_pedido
+  (pedido_id, produto_id,
+   quantidade, preco_unitario)
+values (9, 1, 2, 0.90);
+
+select count(*) from itens_pedido;</pre>
+<pre class="out">
+ERROR:  insert or update on table "itens_pedido" violates foreign key constraint "itens_pedido_pedido_id_fkey"
+DETAIL:  Key (pedido_id)=(9) is not present in table "pedidos".
+count
+-----
+    6
+(1 row)
+</pre>
+<pre class="solucao">insert into pedidos (id, cliente_id,
+                     feito_em, total)
+values (9, 1, '2026-11-27 09:00-03',
+        1.80);
+
+insert into itens_pedido
+  (pedido_id, produto_id,
+   quantidade, preco_unitario)
+values (9, 1, 2, 0.90);
+
+select count(*) from itens_pedido;</pre>
+</div>
+
+<p>O erro da primeira tentativa tem duas partes e as duas importam:
+<code>violates foreign key constraint "itens_pedido_pedido_id_fkey"</code> diz qual regra barrou, e o
+<code>DETAIL: Key (pedido_id)=(9) is not present in table "pedidos"</code> diz qual valor faltou e onde. É a
+mensagem mais bem escrita do PostgreSQL, e você vai vê-la muitas vezes. Com o pedido criado antes, o item
+entra e a contagem termina em sete.</p>
+
+<p>Traduzindo para restauro: se você escolheu restaurar tabelas separadas, comece pelas tabelas “pai” e
+termine nas “filhas”; se está restaurando o banco todo, deixe o programa cuidar da ordem. E, se o restauro
+falhou no meio, não saia criando linha à mão para “tapar buraco”: recomece num banco vazio.</p>
+
+<h2>7. Restaurar por cima de um banco que já tem objetos</h2>
+
+<p>Segunda-feira, o banco <code>loja_novo</code> já funcionava. A Ana recebeu um dump mais novo e tentou
+restaurá-lo por cima. O resultado é uma parede de <code>already exists</code>: cada tabela do arquivo bate
+numa tabela que já está lá. O <code>pg_restore</code> aditivo não substitui; ele tenta criar e desiste.</p>
+
+<p>A caixa abaixo reproduz o essencial: você tem uma tabela <code>clientes</code> no schema
+<code>public</code> e o restauro quer criar a mesma tabela. O remédio mais limpo para um banco cujo conteúdo
+pode ser descartado é apagar o schema e recriá-lo vazio — o equivalente a “voltar ao estado do servidor
+novo” sem trocar de banco.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_tables where schemaname in ('public')=1">
+  <p class="try-task">A tabela <code>clientes</code> já existe, então o restauro não pode criá-la. Zere o
+  schema <code>public</code> (apague e recrie) e só então crie a tabela do zero.</p>
+<pre class="sql">create table public.clientes (
+  id int primary key,
+  nome text not null
+);
+
+select count(*) from pg_tables
+where schemaname in ('public');</pre>
+<pre class="out">
+ERROR:  relation "clientes" already exists
+count
+-----
+    4
+(1 row)
+</pre>
+<pre class="solucao">drop schema public cascade;
+create schema public;
+
+create table public.clientes (
+  id int primary key,
+  nome text not null
+);
+
+select count(*) from pg_tables
+where schemaname in ('public');</pre>
+</div>
+
+<p>Três coisas para guardar dessa caixa. Primeiro, o <code>cascade</code> do <code>drop schema</code> apaga
+tudo o que está dentro do schema — tabelas, visões, funções — e não tem volta; é o comando mais perigoso do
+capítulo, e é por isso que ele vem acompanhado de um banco de teste ou de um dump recém-conferido. Segundo,
+depois do <code>drop</code> o banco fica realmente vazio, e a contagem de tabelas em <code>public</code>
+passa a ser 1 (a que você acabou de criar). Terceiro, existe o caminho mais elegante quando você quer
+substituir: <code>pg_restore --clean --if-exists</code>, que faz o apagamento objeto por objeto, sem derrubar
+o schema inteiro.</p>
+
+<p>E há o caminho mais seguro de todos, que a Ana adotou depois do susto: não restaurar por cima. Crie
+<code>loja_novo2</code>, restaure nele, confira as contagens e só então troque o nome que o sistema usa —
+ou faça o sistema apontar para o banco novo. Restaurar em paralelo custa alguns gigabytes e economiza
+madrugadas.</p>
+
+<h2>8. Conferir depois de restaurar</h2>
+
+<p>Restauro terminado sem erro não quer dizer restauro completo. O <code>pg_restore</code> pode ter ignorado
+avisos — ele mesmo diz <code>errors ignored</code> —, e o resumo final não lista o que faltou. A conferência
+é a mesma da aula passada, do outro lado: pegue a etiqueta e compare.</p>
+
+<p>São quatro verificações, e cada uma pega um tipo de problema diferente. As <strong>contagens</strong> por
+tabela pegam dados faltando. Os <strong>contadores</strong> (<code>last_value</code> das sequências) pegam o
+<code>setval</code> que não rodou — o sintoma é o <code>duplicate key</code> no primeiro cadastro.
+Os <strong>donos</strong> (<code>pg_tables.tableowner</code>) pegam o restauro feito com
+<code>--no-owner</code> que ninguém corrigiu. E as <strong>permissões</strong>
+(<code>information_schema.role_table_grants</code>) pegam o <code>GRANT</code> perdido, que só aparece quando
+alguém do time de relatórios reclama que a consulta parou.</p>
+
+<pre class="file" data-file="conferir.sql">select 'clientes' as tabela, count(*)
+from clientes
+union all
+select 'produtos', count(*) from produtos
+union all
+select 'pedidos', count(*) from pedidos
+union all
+select 'itens_pedido', count(*)
+from itens_pedido
+
+select last_value from clientes_id_seq;</pre>
+
+<p>Se os números baterem com a etiqueta, o restauro está bom. Se não baterem, não tente consertar linha por
+linha: apague o banco de destino e repita o restauro, agora olhando a saída com atenção. A diferença entre
+um banco restaurado e um banco restaurado <em>e conferido</em> é a diferença entre acreditar e saber. E, se
+o problema for voltar a um segundo específico — o minuto antes do <code>delete</code> sem
+<code>where</code> —, quem responde é o <a href="point-in-time.html">point-in-time</a>, que a gente vê
+noutra aula.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">“O pg_restore terminou com código 1, mas as tabelas estão lá”</p>
+<p>É o caso das roles: o programa cria o que consegue e ignora o que não consegue. Código 1 com dados no
+lugar significa restauro <em>parcial</em>. Confira as contagens, olhe o resumo de erros e decida: criar as
+roles e refazer, ou restaurar com <code>--no-owner --no-acl</code> e ajustar as permissões depois.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“Restaurar demora uma eternidade”</p>
+<p>Quase sempre são os índices sendo criados com dados já dentro e sem paralelismo. Duas medidas: use
+<code>-j4</code> (precisa de mais de um núcleo e de arquivo custom) e, para cargas grandes, considere
+restaurar só a estrutura, carregar os dados e criar os índices no fim — é o mesmo raciocínio das três fases,
+feito à mão. Em servidor pequeno, <code>-j4</code> pode até piorar: meça.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“O banco restaurou, mas o sistema abre em branco”</p>
+<p>O sistema pode estar apontando para outro banco — o antigo, o de teste, o do arquivo de configuração. É
+o tipo de erro que não tem mensagem: tudo “funciona”, só que vazio. Confira a string de conexão, o nome do
+banco no arquivo do sistema e, se houver, a variável de ambiente que define o destino. Restaurar no banco
+errado é mais comum do que parece.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Antes de rodar o <code>pg_restore</code>, o destino
+precisa…</p>
+<label><input type="radio" name="q1"> já ter as tabelas criadas, vazias</label>
+<label><input type="radio" name="q1"> existir como banco, e estar vazio</label>
+<label><input type="radio" name="q1"> ser o mesmo banco de onde o dump saiu</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O erro <code>role "ana" does not exist</code> aparece
+porque…</p>
+<label><input type="radio" name="q2"> o dump está corrompido</label>
+<label><input type="radio" name="q2"> a senha da Ana está errada</label>
+<label><input type="radio" name="q2"> as roles são do servidor, e não viajam no dump</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Num restauro, os índices e as chaves estrangeiras
+entram…</p>
+<label><input type="radio" name="q3"> depois dos dados, na fase de pós-dados</label>
+<label><input type="radio" name="q3"> antes dos dados, junto com as tabelas</label>
+<label><input type="radio" name="q3"> no meio da carga, linha por linha</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<p>A Ana vai restaurar num servidor de teste onde a role <code>ana</code> não existe. Ela quer que os objetos
+fiquem com quem está restaurando e vai refazer as permissões depois. Qual opção faz o
+<code>pg_restore</code> não tentar acertar o dono?</p>
+<div class="ex-code">pg_restore -h localhost -U postgres \
+  -d loja_novo <input data-answer="--no-owner"> \
+  loja.dump</div>
+<p class="ex-dica">Dica: são duas palavras com dois hífens cada, na forma <code>--no-…</code>. A segunda
+palavra é o que o objeto tem, e o que falta no servidor novo.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Restaurar começa com um banco vazio: o <code>createdb</code> cria o destino, e o <code>pg_restore</code>
+executa a receita dentro dele em três fases — pré-dados (schemas, tipos, funções, tabelas), dados (as linhas
+via <code>COPY</code>) e pós-dados (índices, chaves estrangeiras, gatilhos, permissões). Essa ordem é o que
+permite carregar dados rápido e só validar as regras no fim.</p>
+
+<p>O comando é <code>pg_restore -h … -U … -d … arquivo</code>, e as opções que salvam o dia são
+<code>--list</code>, <code>-t</code>, <code>--no-owner</code>, <code>--no-acl</code>,
+<code>--clean --if-exists</code>, <code>-j4</code> e <code>--exit-on-error</code>. O erro mais comum é a
+role que falta, porque roles são objetos do servidor e não viajam no dump; o segundo é o objeto que já
+existe, quando se tenta restaurar por cima. Depois do restauro, confira contagens, contadores, donos e
+permissões contra a etiqueta do backup — e, na dúvida, prefira restaurar num banco novo, em paralelo, a
+substituir o que está em uso.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

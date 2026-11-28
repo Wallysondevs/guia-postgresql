@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>generate_series | Guia PostgreSQL</title>
+<meta name="description" content="A fábrica de linhas do PostgreSQL: gerar números com passo, séries de datas e horas, calendário com left join e dados de teste sem digitar linha por linha.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">generate_series</span></h1>
+<p class="intro">A Ana quer um relatório com todos os dias da semana, inclusive os dias em que não houve
+pedido nenhum. Uma consulta normal só vê os dias que existem na tabela — os vazios simplesmente não
+aparecem — e é aí que entra o <code>generate_series</code>: uma função que fabrica linhas do nada, números
+ou datas, para você juntar com os dados de verdade. Nesta aula a Ana usa a função para gerar números com
+passo, montar um calendário de novembro, preencher os dias sem venda com zero e semear tabelas de teste com
+milhares de linhas sem digitar nenhuma delas.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma função que devolve conjunto de linhas — e por que ela aparece no <code>FROM</code>.</li>
+  <li>Gerar números com começo, fim e passo, inclusive passo negativo e decimal.</li>
+  <li>Gerar datas e horas com <code>interval</code> como passo.</li>
+  <li>Juntar a série com a tabela para criar calendário com dias zerados.</li>
+  <li>Semear dados de teste com <code>INSERT … SELECT … generate_series</code>.</li>
+  <li>Os limites: tipo do resultado, quantidade de linhas e o que fazer quando não é PostgreSQL.</li>
+</ul>
+</div>
+
+<h2>1. Uma fábrica de linhas</h2>
+
+<p>Toda consulta que você escreveu até agora partiu de uma tabela. O <code>SELECT</code> percorreu linhas que
+já existiam e devolveu as que passaram no filtro. O <code>generate_series</code> quebra essa lógica: ele é uma
+função que <em>fabrica</em> linhas, uma por valor da série, e o resultado pode ser usado como se fosse uma
+tabela. Você diz “de 1 a 5” e o banco devolve cinco linhas com um número cada. Não há tabela, não há dado
+guardado, não há nada no disco: é cálculo virando linha.</p>
+
+<p>Por isso ela pode aparecer em dois lugares. No <code>SELECT</code>, ela devolve uma linha por valor e o
+resultado é uma coluna só, como em <code>select generate_series(1, 5)</code>. No <code>FROM</code>, ela vira
+uma tabela de verdade, com direito a alias, e pode ser juntada com outras tabelas — é essa forma que resolve
+o calendário. A diferença parece pequena e é enorme: no <code>FROM</code>, a série tem nome e coluna, e você
+pode fazer <code>join</code> com ela.</p>
+
+<p>O nome já diz o que faz: <em>generate</em>, gerar; <em>series</em>, série. Ela existe no PostgreSQL e em
+bancos que herdaram a sintaxe dele; em SQL Server ou MySQL, o caminho é uma tabela de números ou uma
+consulta recursiva. Se você levar a consulta para outro banco, esse é o pedaço que precisa ser reescrito — e
+vale saber disso antes de espalhar <code>generate_series</code> por cinquenta relatórios.</p>
+
+<h2>2. Números: começo, fim e passo</h2>
+
+<p>A forma mais simples recebe dois números: o começo e o fim. <code>generate_series(1, 5)</code> devolve 1,
+2, 3, 4 e 5 — as duas pontas incluídas. O terceiro argumento é o passo, e ele muda tudo:
+<code>generate_series(1, 9, 2)</code> devolve 1, 3, 5, 7 e 9, os ímpares no intervalo. O passo também pode
+ser negativo, desde que o começo seja maior que o fim: <code>generate_series(10, 6, -1)</code> devolve 10, 9,
+8, 7, 6, contando para trás.</p>
+
+<div class="trypg" data-goal="texto:(5 rows)">
+  <p class="try-task">Liste os números ímpares de 1 a 9, um por linha — o primeiro comando traz todos os
+  números do intervalo.</p>
+<pre class="sql">select generate_series(1, 9)
+         as n;</pre>
+<pre class="out">
+n
+-
+1
+2
+3
+4
+5
+6
+7
+8
+9
+(9 rows)
+</pre>
+<pre class="solucao">select generate_series(1, 9, 2)
+         as n;</pre>
+</div>
+
+<p>A saída passa de nove linhas para cinco, com o rodapé <code>(5 rows)</code> confirmando. Repare que o
+passo não é “quantidade de linhas”: é o tamanho do salto. Com passo 2, você pula de dois em dois; se quiser
+exatamente cinco linhas, o passo é <code>(fim - começo) / 4</code> — e é por isso que o passo decimal existe:
+<code>generate_series(0, 1, 0.25)</code> devolve 0, 0.25, 0.50, 0.75 e 1.00, cinco pontos igualmente
+espaçados entre zero e um.</p>
+
+<p>O tipo do resultado acompanha os argumentos. Com inteiros, você recebe inteiros; com
+<code>0.25</code>, o banco escolhe <code>numeric</code> e mostra com casas decimais. Não há surpresa, mas há
+uma pegadinha: se o passo for maior que o intervalo, o resultado tem uma linha só (o começo); se o passo for
+zero, o banco dá erro, porque a série nunca terminaria. E se o começo for maior que o fim com passo positivo,
+o resultado é vazio — sem erro, como no <code>between</code> invertido.</p>
+
+<dl class="anatomy">
+<dt>generate_series</dt>
+<dd>O nome da função. Ela devolve um conjunto de linhas, não um valor só — por isso pode ir no
+<code>FROM</code>.</dd>
+<dt>1</dt>
+<dd>O começo da série. É a primeira linha do resultado, sempre incluída.</dd>
+<dt>9</dt>
+<dd>O fim da série. Também é incluído quando o passo cai exatamente nele; se não cair, a série para
+antes.</dd>
+<dt>2</dt>
+<dd>O passo: o tamanho do salto entre uma linha e a seguinte. Pode ser negativo ou decimal, nunca zero.</dd>
+<dt>as n</dt>
+<dd>O nome da coluna de saída. Sem alias, ela se chamaria <code>generate_series</code>.</dd>
+<dt>from generate_series(…) as g</dt>
+<dd>A forma de usar como tabela: com alias, a série pode ser juntada com outras tabelas e a coluna vira
+<code>g</code>.</dd>
+</dl>
+
+<h2>3. Datas e horas</h2>
+
+<p>Com datas, a função recebe começo, fim e um <code>interval</code> como passo. É aqui que ela vira
+calendário: <code>generate_series(date '2026-11-01', date '2026-11-05', interval '1 day')</code> devolve
+cinco linhas, uma por dia. O passo pode ser <code>'12 hours'</code>, <code>'1 week'</code>,
+<code>'1 month'</code> — qualquer intervalo que o PostgreSQL entenda, e a série avança somando esse intervalo
+a cada linha.</p>
+
+<div class="trypg" data-goal="texto:2026-11-05;;texto:(5 rows)">
+  <p class="try-task">Gere os cinco dias de 1 a 5 de novembro de 2026, como datas, e não como números.</p>
+<pre class="sql">select generate_series(1, 5)
+         as dia;</pre>
+<pre class="out">
+dia
+---
+  1
+  2
+  3
+  4
+  5
+(5 rows)
+</pre>
+<pre class="solucao">select generate_series(
+         date '2026-11-01',
+         date '2026-11-05',
+         interval '1 day')
+       ::date as dia;</pre>
+</div>
+
+<p>O <code>::date</code> no fim não é enfeite. Quando o passo é um <code>interval</code>, o PostgreSQL
+devolve <code>timestamptz</code> — o resultado aparece com <code>00:00:00-03</code>, e não como data pura.
+Converter para <code>date</code> corta a hora e o fuso e deixa o calendário limpo. É a mesma lição da aula de
+intervalos: a conta está certa, o tipo é que carrega informação a mais.</p>
+
+<p>Para horas, o passo é o mesmo mecanismo:
+<code>generate_series(timestamp '2026-11-01', timestamp '2026-11-02', interval '12 hours')</code> devolve
+três linhas — meia-noite, meio-dia e meia-noite do dia seguinte, com a última ponta incluída. Repare que aqui
+usei <code>timestamp</code> sem fuso, e a saída não tem <code>-03</code>: o tipo escolhido no começo decide o
+tipo da série. Escolher <code>date</code>, <code>timestamp</code> ou <code>timestamptz</code> é decidir o que
+a série significa.</p>
+
+<h2>4. Calendário com left join</h2>
+
+<p>Este é o uso que paga o aprendizado. A tabela de pedidos só tem os dias em que houve pedido. O relatório
+precisa de todos os dias do período, com zero nos dias vazios. A receita: gerar a série de dias no
+<code>FROM</code>, dar um alias a ela, e fazer <code>left join</code> com a tabela de pedidos — o
+<code>left</code> garante que o dia da série apareça mesmo sem par do outro lado.</p>
+
+<div class="trypg" data-goal="texto:2026-11-19;;texto:(8 rows)">
+  <p class="try-task">Mostre, para cada dia de 19 a 26 de novembro, quantos pedidos houve — inclusive os dias
+  com zero. São oito linhas.</p>
+<pre class="sql">select feito_em::date as dia,
+       count(*) as pedidos
+from pedidos
+group by 1
+order by 1;</pre>
+<pre class="out">
+dia        | pedidos
+-----------+--------
+2026-11-20 |       1
+2026-11-22 |       1
+2026-11-23 |       1
+2026-11-25 |       1
+(4 rows)
+</pre>
+<pre class="solucao">select d::date as dia,
+       count(p.id) as pedidos
+from generate_series(
+       date '2026-11-19',
+       date '2026-11-26',
+       interval '1 day') as d
+left join pedidos p
+  on p.feito_em::date = d::date
+group by d
+order by d;</pre>
+</div>
+
+<p>A consulta original devolve quatro linhas — só os dias com pedido. A nova devolve oito, com zero nos dias
+19, 21, 24 e 26. Repare em dois detalhes que fazem diferença. O primeiro é <code>count(p.id)</code> em vez de
+<code>count(*)</code>: com <code>left join</code>, o dia sem pedido tem uma linha com todos os campos da
+direita nulos, e <code>count(*)</code> contaria essa linha como um pedido; <code>count(p.id)</code> ignora o
+nulo e devolve zero, que é o número certo.</p>
+
+<p>O segundo é a comparação <code>p.feito_em::date = d::date</code>. O <code>d</code> da série é
+<code>timestamptz</code>, e comparar instante com instante só casaria se as horas fossem idênticas; cortar os
+dois para <code>date</code> compara dias. É o mesmo cuidado da aula de intervalos, agora dentro de um
+<code>join</code>. E há um custo escondido: a função aplicada na coluna (<code>feito_em::date</code>) impede o
+uso do índice comum de <code>feito_em</code>; para tabela pequena, não importa, mas em tabela grande a
+alternativa é comparar faixas: <code>p.feito_em &gt;= d and p.feito_em &lt; d + interval '1 day'</code>.</p>
+
+<pre class="term">loja=# \set dias 5
+loja=# select generate_series(
+loja(#   date '2026-11-01',
+loja(#   date '2026-11-01' + :dias - 1,
+loja(#   interval '1 day')::date;
+ generate_series
+-----------------
+ 2026-11-01
+ 2026-11-02
+ 2026-11-03
+ 2026-11-04
+ 2026-11-05
+(5 rows)
+</pre>
+
+<p>Essa segunda transcrição, também de um servidor real, mostra um recurso do <code>psql</code> que o painel
+não reproduz: a variável <code>:dias</code>, criada com <code>\set</code>. O cliente substitui o valor antes
+de enviar a consulta, e o servidor nem sabe que existia uma variável. É útil para rodar o mesmo relatório com
+períodos diferentes sem editar o SQL — mas cuidado: <code>:dias</code> é substituição de texto, não
+parâmetro, então não use isso com valor que vem de fora.</p>
+
+<pre class="term">loja=# \timing on
+Timing is on.
+loja=# select count(*) from generate_series(1, 1000000);
+  count
+---------
+ 1000000
+(1 row)
+
+Time: 121.480 ms
+loja=# select count(*) from generate_series(1, 1000);
+ count
+-------
+  1000
+(1 row)
+
+Time: 0.412 ms
+</pre>
+
+<p>Essa transcrição é de um servidor real e mostra que a função é barata, mas não é de graça: um milhão de
+linhas levou cerca de 121 ms, mil levaram menos de meio milissegundo. O custo cresce com a quantidade de
+linhas, como qualquer coisa. Em consulta de relatório, gere só o período que interessa — não “de 1970 até
+hoje” para filtrar depois. O painel do guia também é PostgreSQL de verdade, mas o tempo dele é o do wasm no
+navegador; use os números da transcrição como ordem de grandeza, não como medida.</p>
+
+<h2>5. Semear dados de teste</h2>
+
+<p>Junto com <code>INSERT … SELECT</code>, a função vira uma fábrica de dados de teste. A receita é a mesma
+da aula de <code>INSERT</code> em lote: gerar a série e inserir o resultado. Para dados “realistas”, o
+PostgreSQL tem <code>random()</code>, que devolve um número entre 0 e 1 — mas atenção: cada execução devolve
+valores diferentes, então não dá para mostrar uma saída fixa numa aula. O que dá para fixar é a forma da
+consulta.</p>
+
+<p>Um exemplo de forma: <code>insert into vendas (dia, valor) select date '2026-11-01' + g, 100 + g * 10 from
+generate_series(0, 9) as g</code>. O <code>as g</code> é o alias da série, e funciona como nome de tabela;
+para dar nome à coluna também, escreva <code>as t(g)</code>. Essa sintaxe aparece bastante em código alheio e
+confunde: <code>as t(g)</code> quer dizer “chame a tabela de <code>t</code> e a coluna de <code>g</code>”.</p>
+
+<p>Para volume, vale lembrar do limite prático do <code>INSERT</code> em lote: lotes de 500 a 5.000 linhas e
+<code>generate_series</code> só para produzir os valores. E, para dados de teste de verdade, há duas
+ferramentas melhores que a função: <code>pgbench</code>, que gera carga e mede desempenho, e o
+<code>COPY</code> com arquivo, quando o dado já existe em algum lugar. O <code>generate_series</code> é para
+quando você só precisa de linhas com uma regra simples — e para o calendário, que é onde ele brilha.</p>
+
+<h2>6. Limites e alternativas</h2>
+
+<p>Três limites valem antes de espalhar a função pelo sistema. O primeiro é o volume: a série gera linhas de
+verdade, e um milhão de linhas custa tempo e memória, como qualquer resultado de um milhão de linhas. Gere o
+período que o relatório precisa, não “desde sempre até hoje” para filtrar depois. O segundo é o tipo: com
+número inteiro o resultado é inteiro; com decimal é <code>numeric</code>; com data e passo de
+<code>interval</code> é <code>timestamptz</code>. O terceiro é o passo zero, que o banco recusa — sem passo,
+a série nunca terminaria e a consulta travaria.</p>
+
+<p>O quarto limite é de portabilidade. <code>generate_series</code> é uma função do PostgreSQL, não do SQL
+padrão. Em banco que não a tem, o caminho é uma tabela de números (uma tabela com uma coluna de 1 a 1.000,
+criada uma vez) ou uma consulta recursiva com <code>with recursive</code>, que gera a série somando um a cada
+passo. Se você só usa PostgreSQL, isso é curiosidade; se o projeto pode trocar de banco, é bom saber qual
+pedaço vai ter de ser reescrito.</p>
+
+<p>Um cuidado de escrita: no <code>FROM</code>, a série precisa de alias quando você quer se referir à coluna
+pelo nome. <code>from generate_series(1, 3) as g</code> batiza a tabela; <code>as t(g)</code> batiza a tabela
+e a coluna. Sem alias, a coluna se chama <code>generate_series</code> — funciona, mas deixa a consulta feia e
+ambígua quando há mais de uma série na mesma consulta, o que acontece em calendário com dias e horas.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório não mostra os dias sem venda</p>
+<p>É o esperado: a consulta só vê o que existe na tabela. Gere a série de dias no <code>FROM</code> e faça
+<code>left join</code> com os dados. Lembre de <code>count(p.id)</code> em vez de <code>count(*)</code> e de
+comparar os dois lados como <code>date</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A série devolveu mais linhas que o esperado</p>
+<p>Confira o passo: <code>generate_series(1, 10)</code> inclui as duas pontas e devolve dez linhas, não nove.
+Com passo, o fim pode não ser alcançado exatamente — <code>generate_series(1, 10, 4)</code> devolve 1, 5, 9 e
+para, sem chegar ao 10. O banco não ajusta o último valor para caber.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A série com datas veio como timestamp</p>
+<p>Com passo de <code>interval</code>, o resultado é <code>timestamptz</code>. Converta com
+<code>::date</code> quando o calendário é de dias, ou use <code>timestamp</code> nos argumentos quando quer
+hora sem fuso. O tipo do argumento decide o tipo da série.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar com pressa</h2>
+
+<p>A primeira tabela é a assinatura da função nas três formas que você vai usar. A segunda junta os usos com
+a forma de escrever cada um.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As formas de chamar generate_series</caption>
+<thead><tr><th>Chamada</th><th>Devolve</th><th>Detalhe</th></tr></thead>
+<tbody>
+<tr><td><code>generate_series(1, 5)</code></td><td>1, 2, 3, 4, 5</td><td>As duas pontas entram; passo 1</td></tr>
+<tr><td><code>generate_series(1, 9, 2)</code></td><td>1, 3, 5, 7, 9</td><td>Passo positivo, pula de dois em dois</td></tr>
+<tr><td><code>generate_series(10, 6, -1)</code></td><td>10, 9, 8, 7, 6</td><td>Passo negativo: começo maior que o fim</td></tr>
+<tr><td><code>generate_series(0, 1, 0.25)</code></td><td>0, 0.25, 0.50, 0.75, 1.00</td><td>Passo decimal: resultado <code>numeric</code></td></tr>
+<tr><td><code>generate_series(date '2026-11-01', date '2026-11-05', interval '1 day')</code></td><td>Cinco instantes, um por dia</td><td>Resultado <code>timestamptz</code>; converta com <code>::date</code></td></tr>
+<tr><td><code>generate_series(timestamp '2026-11-01', timestamp '2026-11-02', interval '12 hours')</code></td><td>Três instantes</td><td>Sem fuso, porque o argumento é <code>timestamp</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Para que serve, na prática</caption>
+<thead><tr><th>Objetivo</th><th>Forma de escrever</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td>Calendário com dias zerados</td><td>Série no <code>FROM</code> + <code>left join</code></td><td><code>count(p.id)</code>, não <code>count(*)</code></td></tr>
+<tr><td>Lista de números para conferir faixa</td><td><code>where id in (select generate_series(1, 100))</code></td><td>Lista grande fica lenta; prefira junção</td></tr>
+<tr><td>Semear tabela de teste</td><td><code>insert … select … from generate_series(0, n) as g</code></td><td>Lotes de 500 a 5.000 linhas</td></tr>
+<tr><td>Preencher horas de um dia</td><td>Série com <code>interval '1 hour'</code></td><td>Fuso do resultado; converta se precisar</td></tr>
+<tr><td>Gerar valores pseudoaleatórios</td><td><code>random()</code> junto com a série</td><td>Muda a cada execução; não serve para teste comparável</td></tr>
+<tr><td>Contar de 1 até o número de linhas</td><td><code>row_number() over ()</code></td><td>Não precisa de série; a janela já numera</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer os meses de um ano para um gráfico: janeiro, abril, julho e outubro — de três em três meses. A
+consulta está pronta; falta o passo. Com passo 3, a série começa em 1 e para antes do 12, porque o banco não
+ajusta o último valor para caber.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select generate_series(1, 12, <input data-answer="3">) as mes;</div>
+<p class="ex-dica">Dica: é o tamanho do salto, sem aspas. Com 3, a saída tem quatro linhas: 1, 4, 7 e 10.</p>
+</div>
+
+<p>Depois de completar, experimente trocar o passo por 4 e por 5 no painel e conte as linhas de cada um. Com
+4, a série para no 9; com 5, para no 11. É a mesma lógica do <code>for</code> de qualquer linguagem: a
+condição é “enquanto não passar do fim”, e o último salto pode deixar o fim de fora. Saber disso evita o
+relatório que “perdeu dezembro”.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p><code>generate_series</code> fabrica linhas e pode ser usada no <code>SELECT</code> (uma coluna) ou no
+<code>FROM</code> (uma tabela com alias). Com números, recebe começo, fim e passo — as duas pontas entram, o
+passo pode ser negativo ou decimal, e o fim pode não ser alcançado. Com datas, o passo é um
+<code>interval</code> e o resultado é <code>timestamptz</code>: converta com <code>::date</code> quando o
+calendário é de dias. O uso que paga o aprendizado é o calendário com <code>left join</code>, contando
+<code>count(p.id)</code> para que o dia vazio dê zero. Junto com <code>INSERT … SELECT</code>, a função semeia
+tabela de teste; para volume grande, valem <code>pgbench</code> e <code>COPY</code>. A função é do
+PostgreSQL: em outro banco, o caminho é tabela de números ou consulta recursiva. Com isso você fecha o bloco
+de funções e dados gerados — e o próximo assunto é sintaxe e erros, começando pelo
+<code>syntax error</code>.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Quantas linhas devolve
+<code>generate_series(1, 10, 4)</code>?</p>
+<label><input type="radio" name="q1"> três: 1, 4 e 7</label>
+<label><input type="radio" name="q1"> três: 1, 5 e 9</label>
+<label><input type="radio" name="q1"> quatro: 1, 4, 7 e 10</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que o calendário com <code>left join</code> usa
+<code>count(p.id)</code> e não <code>count(*)</code>?</p>
+<label><input type="radio" name="q2"> porque <code>count(*)</code> é mais lento em junção</label>
+<label><input type="radio" name="q2"> porque <code>count(p.id)</code> conta os dias, e não os pedidos</label>
+<label><input type="radio" name="q2"> porque a linha do dia sem pedido tem campos nulos, e <code>count(*)</code> contaria essa linha</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual é o tipo do resultado de
+<code>generate_series(date '2026-11-01', date '2026-11-05', interval '1 day')</code>?</p>
+<label><input type="radio" name="q3"> <code>timestamptz</code>, por causa do passo de intervalo</label>
+<label><input type="radio" name="q3"> <code>date</code>, porque os argumentos são datas</label>
+<label><input type="radio" name="q3"> <code>text</code>, porque a série vira texto</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>generate_series</code> é a fábrica de linhas do PostgreSQL: no <code>SELECT</code> devolve uma coluna,
+no <code>FROM</code> vira tabela com alias. Com números, recebe começo, fim e passo (inclusive negativo e
+decimal) e inclui as duas pontas, sem ajustar o fim quando o passo não encaixa. Com datas, o passo é um
+<code>interval</code> e o resultado é <code>timestamptz</code>, que se corta com <code>::date</code>. O uso
+clássico é o calendário com <code>left join</code> para mostrar dias sem venda, contando
+<code>count(p.id)</code> e comparando os dois lados como <code>date</code>. Com <code>INSERT … SELECT</code>,
+a função semeia dados de teste; para volume grande existem <code>pgbench</code> e <code>COPY</code>. A função é
+específica do PostgreSQL, e é isso que fecha o bloco de funções deste nível.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

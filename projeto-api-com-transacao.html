@@ -1,0 +1,638 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API com transação | Guia PostgreSQL</title>
+<meta name="description" content="O fechamento de um pedido em uma transação: BEGIN, INSERT do pedido, itens, baixa no estoque e COMMIT — e o ROLLBACK quando um passo falha, sem deixar pedido pela metade.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>API com <span class="hl">Transação</span></h1>
+<p class="intro">Fechar um pedido na padaria da Ana não é um comando só: é criar o pedido, gravar cada item,
+baixar o estoque de cada produto e calcular o total. Quatro famílias de comando, todas precisando dar certo
+juntas. Se a terceira falhar, as duas primeiras não podem ficar no banco — senão a Ana vende um pedido sem
+itens, ou baixa o estoque de uma venda que não existiu. Neste projeto ela monta o fluxo dentro de uma
+<strong>transação</strong>: começa com <code>begin</code>, faz tudo, e só no fim decide entre
+<code>commit</code> (vale) e <code>rollback</code> (desfaz). E, no caminho, aprende o que fazer quando o
+banco se recusa a continuar depois de um erro.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma transação e por que ela é a diferença entre “quase certo” e “certo”.</li>
+  <li>O que <code>begin</code>, <code>commit</code> e <code>rollback</code> fazem, na prática.</li>
+  <li>Como escrever o fluxo de fechar um pedido: pedido, itens, estoque e total.</li>
+  <li>Por que, depois de um erro, o banco recusa os comandos seguintes.</li>
+  <li>O que é um <code>savepoint</code> e quando ele salva o dia.</li>
+  <li>Como conferir que a transação deixou o banco exatamente como deveria.</li>
+  <li>Onde a aplicação erra: commit esquecido, dois commits, transação aberta para sempre.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>O resultado deste projeto é um bloco de SQL que pode ser chamado de “fechar pedido”. Ele recebe um
+cliente e uma lista de itens e faz sempre a mesma sequência: abre a transação, cria o pedido, grava os
+itens, baixa o estoque, calcula o total e confirma. Se qualquer passo der erro, desfaz tudo.</p>
+
+<p>É o tipo de código que fica escondido no servidor da loja, atrás do botão “Finalizar compra”. Quem
+compra vê uma tela de agradecimento; por baixo existe essa sequência, e a garantia de que ela acontece
+inteira ou não acontece.</p>
+
+<p>A garantia tem nome: <strong>atomicidade</strong> — um conjunto de comandos tratado como um átomo,
+indivisível. Não existe “metade do pedido”: ou tudo entrou, ou nada entrou. O banco faz o trabalho pesado:
+guarda as mudanças em rascunho e só as torna definitivas quando você manda.</p>
+
+<h2>2. O problema da padaria</h2>
+
+<p>A primeira vez que a loja vendeu pelo site, o pedido apareceu na tela do balcão assim: número 5, cliente
+Ana, total zero, nenhum item. O sistema tinha criado o pedido e falhado ao gravar o primeiro item — o
+produto estava com o código errado —, mas o pedido já estava no banco havia dois comandos. A Ana ficou com
+um pedido fantasma, sem saber se apagava ou se cobrava.</p>
+
+<p>Na semana seguinte, o contrário: um cliente desistiu no meio do pagamento, o site avisou “não foi
+possível”, e o estoque de pão caiu dez unidades do mesmo jeito. Venda que não existiu, pão que sumiu do
+sistema. Os dois problemas são o mesmo problema, visto de dois ângulos: comandos que deveriam andar juntos
+foram executados soltos.</p>
+
+<p>A causa não era o SQL estar errado — cada comando estava certinho. Era a falta de uma fronteira dizendo
+“estes comandos são um bloco”. No PostgreSQL, sem transação, cada comando é sua própria transação: ele
+confirma sozinho, na hora, e não tem como voltar atrás. Quem não abre a fronteira, aceita o meio-termo.</p>
+
+<h2>3. Antes de começar</h2>
+
+<p>Uma transação começa com <code>begin</code> e termina de uma de duas formas: <code>commit</code>, que
+confirma tudo o que foi feito desde o começo, ou <code>rollback</code>, que joga tudo fora. Entre um e
+outro, os comandos rodam normalmente e veem uns aos outros — você insere o pedido e já consegue inserir
+itens apontando para ele —, mas ninguém de fora vê nada até o <code>commit</code>.</p>
+
+<p>Essa invisibilidade é a parte que quase ninguém conhece e que explica metade do valor do recurso. Se
+outro atendente consultar os pedidos enquanto a Ana está no meio do fluxo, ele continua vendo o banco de
+antes. Nada de pedido pela metade na tela dele. Só quando a Ana confirma é que o pedido aparece para todo
+mundo, de uma vez.</p>
+
+<dl class="anatomy">
+<dt>begin</dt>
+<dd>Abre a transação. A partir daí, os comandos ficam em rascunho até a confirmação.</dd>
+<dt>commit</dt>
+<dd>Torna definitivo tudo o que foi feito desde o <code>begin</code>. É o “sim” do fluxo.</dd>
+<dt>rollback</dt>
+<dd>Descarta tudo o que foi feito desde o <code>begin</code>. É o “não” do fluxo.</dd>
+<dt>savepoint</dt>
+<dd>Uma marca no meio da transação. Dá para voltar até ela sem descartar o que veio antes.</dd>
+<dt>rollback to savepoint</dt>
+<dd>Volta até a marca, mantendo a transação aberta e o que foi feito antes dela.</dd>
+<dt>transação abortada</dt>
+<dd>O estado em que o banco entra depois de um erro: ele recusa comandos até você dar
+<code>rollback</code> ou voltar a um savepoint.</dd>
+</dl>
+
+<p>O banco da padaria já tem os quatro pedidos de sempre e os quatro produtos. O quinto pedido é o do
+nosso fluxo: cada caixa começa do zero, então o pedido novo sempre recebe o id 5. Guarde esse número, ele
+aparece em todas as conferências deste projeto.</p>
+
+<h2>4. Passo 1 — o fluxo testado e depois confirmado</h2>
+
+<p>A Ana escreveu o fluxo inteiro e, antes de deixar rodar de verdade, fechou com <code>rollback</code>.
+É o que gente experiente faz: monta o fluxo, roda em uma transação, confere os números e descarta. Se algo
+estiver errado, nada ficou no banco. O script abaixo é esse ensaio — e a missão é transformar o ensaio em
+venda.</p>
+
+<div class="trypg" data-goal="texto:COMMIT;;valor:select count(*) from pedidos=5;;valor:select estoque from produtos where id = 1=190">
+  <p class="try-task">O fluxo está completo, mas termina em <code>rollback</code>: o pedido 5 não existe
+  depois que a caixa roda. Troque o encerramento por <code>commit</code> e confira a contagem de pedidos e o
+  estoque do pão.</p>
+<pre class="sql">begin;
+
+insert into pedidos (cliente_id, status, total)
+values (1, 'pago', 0)
+returning id;
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 1, 10, 0.90);
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 2, 2, 6.00);
+
+update produtos set estoque = estoque - 10 where id = 1;
+
+update pedidos set total = 21.00 where id = 5;
+
+rollback;
+
+select count(*) from pedidos;
+select estoque from produtos where id = 1;</pre>
+<pre class="out">
+BEGIN
+id
+--
+ 5
+(1 row)
+INSERT 0 1
+INSERT 0 1
+UPDATE 1
+UPDATE 1
+ROLLBACK
+count
+-----
+    4
+(1 row)
+estoque
+-------
+    200
+(1 row)
+</pre>
+<pre class="solucao">begin;
+
+insert into pedidos (cliente_id, status, total)
+values (1, 'pago', 0)
+returning id;
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 1, 10, 0.90);
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 2, 2, 6.00);
+
+update produtos set estoque = estoque - 10 where id = 1;
+
+update pedidos set total = 21.00 where id = 5;
+
+commit;
+
+select count(*) from pedidos;
+select estoque from produtos where id = 1;</pre>
+</div>
+
+<p>Leia a saída do ensaio (o código inicial, antes de você mexer): cada comando responde com a sua
+etiqueta — <code>BEGIN</code>, o id do pedido novo, <code>INSERT 0 1</code> duas vezes,
+<code>UPDATE 1</code> duas vezes — e no fim, quando chega o <code>rollback</code>, tudo isso é jogado
+fora. As duas consultas finais provam: quatro pedidos (o quinto não existe) e o estoque do pão de volta em
+duzentas unidades.</p>
+
+<p>Com o <code>commit</code>, a mesma sequência deixa marcas: cinco pedidos e o estoque em cento e
+noventa. Os dois números contam a mesma história por caminhos diferentes — o pedido entrou e a baixa de
+estoque entrou junto. Se um tivesse entrado e o outro não, seria sinal de que a fronteira da transação
+estava no lugar errado.</p>
+
+<p>O detalhe do <code>returning id</code> merece um parágrafo. A aplicação não pode adivinhar o número do
+pedido: quem gera é a coluna <code>id</code>, e o <code>returning</code> devolve o valor no mesmo comando,
+o que é essencial dentro de uma transação. O <code>5</code> que aparece no script é o resultado desse
+primeiro passo — na sua aplicação, ele vem da resposta e virá de uma variável, não escrito à mão.</p>
+
+<h2>5. Passo 2 — quando um passo falha</h2>
+
+<p>Agora o caso que estraga o dia: um item aponta para um produto que não existe. A chave estrangeira
+recusa o <code>insert</code>, e o banco avisa em duas linhas — o <code>ERROR</code> e o
+<code>DETAIL</code> dizendo qual chave faltou. O que acontece depois é o coração da aula, e muda tudo
+conforme exista ou não a transação em volta.</p>
+
+<div class="trypg" data-goal="texto:violates foreign key constraint;;valor:select count(*) from pedidos=4;;valor:select count(*) from itens_pedido where pedido_id = 5=0">
+  <p class="try-task">Este é o fluxo sem transação: o erro no segundo item deixa o pedido 5 pela metade no
+  banco. Envolva tudo entre <code>begin</code> e <code>commit</code> e veja o pedido desaparecer por
+  inteiro.</p>
+<pre class="sql">insert into pedidos (cliente_id, status, total)
+values (1, 'pago', 0)
+returning id;
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 1, 10, 0.90);
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 99, 1, 5.00);
+
+update pedidos set total = 9.00 where id = 5;
+
+select count(*) from pedidos;
+select count(*) from itens_pedido where pedido_id = 5;</pre>
+<pre class="out">
+id
+--
+ 5
+(1 row)
+INSERT 0 1
+ERROR:  insert or update on table "itens_pedido" violates foreign key constraint "itens_pedido_produto_id_fkey"
+DETAIL:  Key (produto_id)=(99) is not present in table "produtos".
+UPDATE 1
+count
+-----
+    5
+(1 row)
+count
+-----
+    1
+(1 row)
+</pre>
+<pre class="solucao">begin;
+
+insert into pedidos (cliente_id, status, total)
+values (1, 'pago', 0)
+returning id;
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 1, 10, 0.90);
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 99, 1, 5.00);
+
+update pedidos set total = 9.00 where id = 5;
+
+commit;
+
+select count(*) from pedidos;
+select count(*) from itens_pedido where pedido_id = 5;</pre>
+</div>
+
+<p>No código inicial, o resultado é o pedido fantasma: cinco pedidos, um item, e o total de nove reais
+gravado com um <code>update</code> que rodou depois do erro — porque, sem transação, cada comando é uma
+transação própria e o erro em um não contamina os outros.</p>
+
+<p>Na solução, a resposta mostra outra coisa, e é aí que a aula acontece. Primeiro o
+<code>ERROR</code> da chave estrangeira. Depois, um erro diferente, que assusta quem não conhece:
+<code>current transaction is aborted, commands ignored until end of transaction block</code>. Isso quer
+dizer que o banco colocou a transação em estado abortado e está recusando tudo o que vem depois — o
+<code>update</code> do total, inclusive. E o <code>commit</code> do fim? Ele responde
+<code>ROLLBACK</code>, porque não há o que confirmar: a transação já estava condenada.</p>
+
+<p>Esse comportamento é uma proteção, não uma birra. Depois de um erro no meio do fluxo, o banco não sabe
+se o que você faria em seguida ainda faz sentido — se o pedido não tem o segundo item, o total calculado
+seria mentira. Então ele para tudo e espera você decidir: <code>rollback</code> (joga fora) ou voltar a um
+savepoint (o assunto do próximo passo). As duas consultas finais provam o resultado: quatro pedidos, zero
+itens para o pedido 5.</p>
+
+<p>Este é o símbolo que o <code>psql</code> usa para avisar do estado. O bloco é transcrição de um servidor
+real, e a letra depois do sinal conta a história:</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=*# insert into pedidos (cliente_id, status, total) values (1, 'pago', 0);
+INSERT 0 1
+loja=*# insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+loja-*# values (5, 99, 1, 5.00);
+ERROR:  insert or update on table "itens_pedido" violates foreign key constraint "itens_pedido_produto_id_fkey"
+DETAIL:  Key (produto_id)=(99) is not present in table "produtos".
+loja=!# commit;
+ROLLBACK</pre>
+
+<p>Leia o prompt, não só a mensagem. <code>loja=#</code> é sessão livre; <code>loja=*#</code> é transação
+aberta e saudável; <code>loja=!#</code> é transação abortada, esperando <code>rollback</code>. Ver o
+<code>!</code> aparecer é o atalho mental para “pare de mandar comando e decida o que fazer”.</p>
+
+<h2>6. Passo 3 — a transação abortada e o savepoint</h2>
+
+<p>Nem todo erro deve derrubar o fluxo inteiro. Pense no cupom de desconto: se o código do cupom estiver
+errado, a venda pode continuar sem desconto — o cliente quer o pão, não o cupom. Mas, do jeito que o banco
+funciona, um erro aborta a transação e derruba tudo. A saída é marcar um ponto antes do passo arriscado: o
+<code>savepoint</code>.</p>
+
+<p>Com a marca no lugar, o erro continua acontecendo, mas o <code>rollback to savepoint</code> devolve a
+transação ao estado saudável e o fluxo segue. O que veio antes da marca fica; o que veio depois é descartado;
+o que vem depois do retorno continua valendo.</p>
+
+<div class="trypg" data-goal="texto:violates check constraint;;valor:select count(*) from pedidos=5;;valor:select total from pedidos where id = 5=21.00">
+  <p class="try-task">O passo do status intermediário (<code>'pago_pendente'</code>) é recusado pelo
+  <code>CHECK</code> e derruba a venda inteira. Ponha um <code>savepoint</code> antes dele, volte até a marca
+  depois do erro e confirme a venda: o pedido tem de existir, com total 21.</p>
+<pre class="sql">begin;
+
+insert into pedidos (cliente_id, feito_em, status, total)
+values (1, timestamptz '2026-11-26 10:00-03', 'pago', 0)
+returning id;
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 1, 10, 0.90);
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 2, 2, 6.00);
+
+update pedidos set status = 'pago_pendente' where id = 5;
+
+update pedidos set total = 21.00 where id = 5;
+
+commit;
+
+select count(*) from pedidos;
+select total from pedidos where id = 5;</pre>
+<pre class="out">
+BEGIN
+id
+--
+ 5
+(1 row)
+INSERT 0 1
+INSERT 0 1
+ERROR:  new row for relation "pedidos" violates check constraint "pedidos_status_check"
+DETAIL:  Failing row contains (5, 1, 2026-11-26 10:00:00-03, pago_pendente, 0.00).
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+count
+-----
+    4
+(1 row)
+total
+-----
+(0 rows)
+</pre>
+<pre class="solucao">begin;
+
+insert into pedidos (cliente_id, feito_em, status, total)
+values (1, timestamptz '2026-11-26 10:00-03', 'pago', 0)
+returning id;
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 1, 10, 0.90);
+
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 2, 2, 6.00);
+
+savepoint antes_do_status;
+
+update pedidos set status = 'pago_pendente' where id = 5;
+
+rollback to savepoint antes_do_status;
+
+update pedidos set total = 21.00 where id = 5;
+
+commit;
+
+select count(*) from pedidos;
+select total from pedidos where id = 5;</pre>
+</div>
+
+<p>O erro do <code>CHECK</code> continua aparecendo na saída da solução — e deve continuar: o banco recusou
+o status inválido, como tinha de recusar. A diferença é que, depois do
+<code>rollback to savepoint antes_do_status</code>, a transação volta a aceitar comandos, o
+<code>update</code> do total roda e o <code>commit</code> confirma. O resultado é o que a Ana queria desde
+o começo: cinco pedidos, e o pedido 5 com total 21.</p>
+
+<p>Repare que o pedido e os itens sobreviveram ao erro: eles aconteceram <em>antes</em> da marca, então
+estão do lado de cá dela. Se o savepoint tivesse sido criado no começo da transação, o retorno apagaria o
+pedido também. Savepoint é uma marca no meio, não um escudo em volta de tudo.</p>
+
+<p>Sobre o total: ele foi escrito à mão (21.00) porque o exemplo é didático. O certo é calculá-lo a
+partir dos itens, dentro da mesma transação, com um <code>update</code> e uma subconsulta — assim o número
+não pode discordar do que foi gravado. A conta sai do banco, não da tela.</p>
+
+<h2>7. Conferindo</h2>
+
+<p>Conferir uma transação é conferir três coisas ao mesmo tempo: a contagem, o valor e o efeito colateral.
+No nosso fluxo, a contagem é <code>select count(*) from pedidos</code>, o valor é
+<code>select total from pedidos where id = 5</code> e o efeito colateral é o estoque em
+<code>produtos</code>. Os três juntos contam a história inteira; um sozinho engana.</p>
+
+<p>Vale também conferir o que ficou no banco antes de confirmar. Dentro da transação, você pode rodar
+<code>select</code> à vontade: o que você insere é visível para você mesmo. Esse é o ensaio do Passo 1 — e
+é o hábito que evita pedido fantasma. Se os números estiverem errados, <code>rollback</code>; se estiverem
+certos, <code>commit</code>.</p>
+
+<p>As três conferências que provam que o fluxo terminou bem, com o valor que cada uma mostra no ensaio
+(antes do <code>commit</code>) e depois da confirmação:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As três conferências do fechamento de pedido</caption>
+<thead><tr><th>Conferência</th><th>Consulta</th><th>Ensaio / confirmado</th></tr></thead>
+<tbody>
+<tr><td>O pedido existe</td><td><code>select count(*) from pedidos;</code></td><td>4 / 5</td></tr>
+<tr><td>O total está certo</td><td><code>select total from pedidos where id = 5;</code></td><td>nada / 21.00</td></tr>
+<tr><td>O estoque baixou</td><td><code>select estoque from produtos where id = 1;</code></td><td>200 / 190</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os comandos do fluxo, e o que cada um garante</caption>
+<thead><tr><th>Comando</th><th>O que faz</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>begin</code></td><td>Abre a transação</td><td>No começo do fluxo, antes do primeiro <code>insert</code></td></tr>
+<tr><td><code>commit</code></td><td>Confirma tudo o que foi feito</td><td>Quando todos os passos deram certo</td></tr>
+<tr><td><code>rollback</code></td><td>Descarta tudo o que foi feito</td><td>Quando algum passo falhou</td></tr>
+<tr><td><code>savepoint nome</code></td><td>Marca um ponto de retorno</td><td>Antes de um passo que pode falhar sem derrubar o resto</td></tr>
+<tr><td><code>rollback to savepoint nome</code></td><td>Volta até a marca, sem fechar a transação</td><td>Depois de um erro tolerável</td></tr>
+<tr><td><code>release savepoint nome</code></td><td>Descarta a marca e o que veio antes dela fica</td><td>Quando o passo arriscado deu certo</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um detalhe que confunde no começo: <code>commit</code> e <code>rollback</code> fecham a transação
+inteira, mesmo que você esteja no meio do script. Não existe “commit de metade”. Se você quiser confirmar
+por partes, o caminho é abrir uma transação nova — e é bem provável que a sua aplicação esteja errada se
+ela faz isso no meio de um fluxo só.</p>
+
+<pre class="term">-- sessão 1 (a Ana, fechando o pedido)
+loja=# begin;
+BEGIN
+loja=*# insert into pedidos (cliente_id, status, total) values (1, 'pago', 0);
+INSERT 0 1
+
+-- sessão 2 (o balcão, consultando)
+loja=# select count(*) from pedidos;
+ count
+-------
+     4
+(1 row)
+
+-- de volta à sessão 1
+loja=*# commit;
+COMMIT
+
+-- sessão 2 de novo
+loja=# select count(*) from pedidos;
+ count
+-------
+     5
+(1 row)</pre>
+
+<p>Essa é a transcrição de duas sessões de um servidor real, e ela mostra o que uma única sessão nunca
+mostra: enquanto a Ana não confirma, o pedido existe só para ela. O balcão continua vendo quatro pedidos; o
+quinto aparece no instante do <code>commit</code>. É esse isolamento que impede o cliente de ver a loja no
+meio de uma escrita — e é o motivo pelo qual ninguém deve deixar uma transação aberta “só um pouquinho”.</p>
+
+<h2>8. Quando não funciona</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A aplicação esqueceu o commit</p>
+<p>O fluxo roda, a tela diz “pedido confirmado”, e o pedido não aparece para ninguém. A sessão da aplicação
+ficou com uma transação aberta, e o banco mantém tudo em rascunho. Em <code>pg_stat_activity</code> isso
+aparece como <code>idle in transaction</code> — uma sessão parada, segurando locks. O conserto é
+<code>commit</code> no fim do fluxo e <code>rollback</code> em qualquer saída de erro.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Erro atrás de erro: “commands ignored until end of transaction block”</p>
+<p>É o estado de transação abortada do Passo 2. A aplicação captura o erro, tenta seguir com o próximo
+comando e recebe essa mensagem. Não adianta insistir: é preciso <code>rollback</code> (ou voltar a um
+savepoint) antes de qualquer coisa. O código que só mostra “erro ao salvar” e continua mandando comandos
+vai falhar em todos eles.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Dois commits e o pedido sem itens</p>
+<p>O fluxo original criava o pedido, dava <code>commit</code> e depois gravava os itens em outra transação.
+Quando o segundo passo falhava, o pedido ficava. É o pedido fantasma da seção 2. A regra é simples: a
+fronteira da transação tem de envolver tudo o que precisa acontecer junto — e “junto” é uma decisão de
+negócio, não de código.</p>
+</div>
+
+<p>Dois tropeços menores fecham a lista: <code>commit</code> sem transação aberta (o banco avisa e nada
+muda) e <code>begin</code> duas vezes sem fechar a primeira (o seu código passa a agir em um bloco que não é
+o que você imagina).</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que fazer quando o banco reclama</caption>
+<thead><tr><th>Mensagem</th><th>Causa</th><th>Ação</th></tr></thead>
+<tbody>
+<tr><td><code>current transaction is aborted…</code></td><td>Um comando anterior falhou</td><td><code>rollback</code> ou voltar a um savepoint</td></tr>
+<tr><td><code>violates foreign key constraint</code></td><td>O id referenciado não existe</td><td>Conferir o <code>produto_id</code>; decidir se o erro derruba ou não o fluxo</td></tr>
+<tr><td><code>violates check constraint</code></td><td>Valor fora do permitido (aqui, o status)</td><td>Usar um dos status válidos: aberto, pago, entregue, cancelado</td></tr>
+<tr><td><code>there is no transaction in progress</code></td><td><code>commit</code> sem <code>begin</code></td><td>Conferir o começo do fluxo e o controle de conexão da aplicação</td></tr>
+<tr><td><code>idle in transaction</code> (em <code>pg_stat_activity</code>)</td><td>Transação aberta e esquecida</td><td>Fechar com <code>commit</code>/<code>rollback</code> em todos os caminhos</td></tr>
+</tbody>
+</table>
+</div>
+<pre class="term">loja=# commit;
+WARNING:  there is no transaction in progress
+COMMIT</pre>
+
+<p>O aviso não é erro: o <code>COMMIT</code> do fim aparece mesmo assim, porque o banco considera o comando
+cumprido. Mas o recado é claro — você pediu para confirmar algo que não estava acontecendo, e isso quase
+sempre quer dizer que o <code>begin</code> não rodou, ou que outra parte do código já fechou a transação.
+Vale investigar antes de considerar o fluxo pronto.</p>
+<h2>9. O que ficou de aprendizado</h2>
+
+<p>O fluxo de fechar pedido é o mesmo em qualquer loja: uma transação em volta de um conjunto de comandos
+que dependem uns dos outros. O que muda é a lista de comandos de dentro. A fronteira — onde o
+<code>begin</code> começa e onde o <code>commit</code> termina — é a decisão que você aprendeu a tomar aqui,
+e ela é de negócio: se a baixa de estoque tem de acontecer junto com o pedido, ela está dentro.</p>
+
+<p>Você também viu os três desfechos possíveis: tudo confirmado, tudo desfeito depois de um erro, e o meio
+caminho elegante do savepoint para o passo que pode falhar sozinho. E viu a mensagem que mais assusta quem
+está começando — <code>current transaction is aborted</code> — que não é bug: é o banco pedindo uma
+decisão.</p>
+
+<p>Para continuar sozinho: calcule o total a partir dos itens e confira o resultado; acrescente uma
+checagem de estoque na baixa
+(<code>update produtos set estoque = estoque - 10 where id = 1 and estoque &gt;= 10</code>) e olhe quantas
+linhas o comando atualizou; e rode o Passo 2 com um <code>savepoint</code> antes do item inválido, para ver
+a venda sobreviver ao erro.</p>
+
+<pre class="file" data-file="api/fechar-pedido.js">const cliente = await pool.connect()
+try {
+  await cliente.query('begin')
+  const pedido = await cliente.query(
+    'insert into pedidos (cliente_id, status, total) values ($1, $2, 0) returning id',
+    [clienteId, 'pago']
+  )
+  const id = pedido.rows[0].id
+  for (const item of itens) {
+    await cliente.query(
+      'insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario) values ($1, $2, $3, $4)',
+      [id, item.produtoId, item.quantidade, item.preco]
+    )
+    await cliente.query(
+      'update produtos set estoque = estoque - $1 where id = $2',
+      [item.quantidade, item.produtoId]
+    )
+  }
+  await cliente.query('commit')
+} catch (erro) {
+  await cliente.query('rollback')
+  throw erro
+} finally {
+  cliente.release()
+}</pre>
+
+<p>Esse bloco é o lado da aplicação, e é JavaScript — você não precisa programar para ler o que interessa
+nele. Repare só na ordem: <code>begin</code> primeiro, os comandos no meio, <code>commit</code> no fim do
+<code>try</code> e <code>rollback</code> em qualquer erro do <code>catch</code>. O
+<code>finally</code> devolve a conexão para o pool, dê certo ou errado. É a mesma sequência que você rodou
+no painel, com a diferença de que os valores vêm de variáveis em vez de estarem escritos no SQL.</p>
+
+<dl class="anatomy">
+<dt>pedido</dt>
+<dd>A linha em <code>pedidos</code>, criada com o <code>returning id</code> para saber o número.</dd>
+<dt>itens</dt>
+<dd>Uma linha em <code>itens_pedido</code> por produto, com quantidade e preço do momento da venda.</dd>
+<dt>estoque</dt>
+<dd>A baixa em <code>produtos</code>. É a parte que ninguém vê, e a que mais dói quando fica errada.</dd>
+<dt>total</dt>
+<dd>O valor que o cliente paga. Deve sair do banco, a partir dos itens, não da tela.</dd>
+<dt>fronteira</dt>
+<dd>O que fica entre <code>begin</code> e <code>commit</code>. É decisão de negócio, não de código.</dd>
+<dt>abortada</dt>
+<dd>O estado em que a transação entra depois de um erro. Recusa comandos até uma decisão.</dd>
+</dl>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que o <code>rollback</code> faz?</p>
+<label><input type="radio" name="q1"> confirma os comandos feitos desde o <code>begin</code></label>
+<label><input type="radio" name="q1"> apaga a tabela criada na transação</label>
+<label><input type="radio" name="q1"> descarta tudo o que foi feito desde o <code>begin</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Por que o <code>commit</code> respondeu
+<code>ROLLBACK</code> no Passo 2?</p>
+<label><input type="radio" name="q2"> porque a transação estava abortada por causa do erro anterior</label>
+<label><input type="radio" name="q2"> porque o <code>commit</code> foi escrito com letra minúscula</label>
+<label><input type="radio" name="q2"> porque faltava um <code>analyze</code> antes do commit</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Para que serve o <code>savepoint</code>?</p>
+<label><input type="radio" name="q3"> para deixar a transação mais rápida</label>
+<label><input type="radio" name="q3"> para marcar um ponto de retorno, sem descartar o que veio antes</label>
+<label><input type="radio" name="q3"> para confirmar parte da transação antes do fim</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o fluxo</p>
+<p>O bloco abaixo grava o pedido e os itens. Falta a palavra que confirma tudo — e que, no ensaio, você
+trocaria por <code>rollback</code>:</p>
+<div class="ex-code">begin;
+
+insert into pedidos (cliente_id, status, total) values (1, 'pago', 0);
+insert into itens_pedido (pedido_id, produto_id, quantidade, preco_unitario)
+values (5, 1, 10, 0.90);
+
+<input data-answer="commit" placeholder="...">;</div>
+<p class="ex-dica">Dica: é o “sim” da transação, em inglês e em maiúsculas ou minúsculas — o PostgreSQL
+aceita as duas formas. Sem ele, o pedido não aparece para mais ninguém.</p>
+</div>
+
+
+
+<h2>Resumo</h2>
+
+<p>Uma transação é uma fronteira: tudo o que acontece entre <code>begin</code> e <code>commit</code> vale
+como um bloco único. Fechar um pedido na padaria tem quatro famílias de comando — criar o pedido, gravar os
+itens, baixar o estoque, calcular o total — e todas precisam entrar juntas. Sem transação, cada comando
+confirma sozinho, e é assim que nasce o pedido fantasma: pedido sem itens, ou estoque baixado sem venda.</p>
+
+<p>No ensaio, tudo roda e o <code>rollback</code> descarta: quatro pedidos e o estoque intacto. Com
+<code>commit</code>, cinco pedidos e o pão em cento e noventa. Quando um item aponta para um produto
+inexistente, o erro aborta a transação e o banco passa a recusar comandos
+(<code>current transaction is aborted</code>); o <code>commit</code> responde <code>ROLLBACK</code> e nada
+fica. E quando o erro é tolerável, o <code>savepoint</code> marca o ponto de retorno: o
+<code>rollback to savepoint</code> mantém o que veio antes e devolve a transação ao estado saudável — o que
+salvou a venda do Passo 3, com o pedido 5 existindo e o total 21.</p>
+
+<p>No próximo projeto o assunto muda de lugar: em vez de proteger a escrita, vamos dividir a tabela em
+partes para que a leitura de um mês não precise olhar o histórico inteiro — particionamento, com a poda
+aparecendo no plano.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

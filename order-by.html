@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORDER BY | Guia PostgreSQL</title>
+<meta name="description" content="ORDER BY na prática: crescente e decrescente, várias colunas, empates, onde ficam os NULL, ordenar por expressão, por posição e por apelido — e o custo de ordenar.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>ORDER <span class="hl">BY</span></h1>
+<p class="intro">A Ana imprime a lista de preços e ela sai fora de ordem: pão, café, bolo, suco. O banco devolveu
+as linhas na ordem em que elas estavam no disco, e nada prometeu outra coisa. Nesta aula ela conhece o
+<code>ORDER BY</code> — crescente e decrescente, várias colunas para desempatar, o lugar dos <code>NULL</code> e a
+ordenação por expressão — e descobre que ordenar tem preço, mesmo quando a fatura não vem impressa.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Que sem <code>ORDER BY</code> a ordem das linhas não é garantida.</li>
+  <li>Como ordenar crescente e decrescente, e que o crescente é o padrão.</li>
+  <li>Como usar várias colunas para desempatar.</li>
+  <li>Onde os <code>NULL</code> ficam — e como mandá-los para o fim.</li>
+  <li>Como ordenar por uma conta, por uma posição da lista ou por um apelido.</li>
+  <li>Por que ordenar custa memória e às vezes disco.</li>
+  <li>Como ler o plano de uma consulta ordenada.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a lista que sai fora de ordem</h2>
+
+<p>A Ana rodou <code>select nome, preco from produtos;</code> e a resposta veio na ordem em que os produtos foram
+cadastrados: pão, café, bolo, suco. Para o cartaz, isso é ruim: o freguês procura o mais barato primeiro, e a lista
+parece aleatória. Ela rodou de novo, e veio igual — o que dá a impressão de que aquela é “a” ordem. Não é. É só a
+ordem em que o banco encontrou as linhas.</p>
+
+<p>Essa é a primeira coisa a gravar: <strong>sem <code>ORDER BY</code>, o SQL não promete ordem nenhuma</strong>. O
+banco devolve as linhas na ordem que for mais barata para ele naquele momento, e essa ordem pode mudar depois de um
+<code>UPDATE</code>, de uma importação, de uma limpeza interna ou simplesmente porque a consulta passou a usar um
+índice. A resposta de hoje pode não ser a de amanhã, com os mesmos dados e a mesma consulta.</p>
+
+<p>O <code>ORDER BY</code> é a promessa explícita: “nesta ordem”. Ele vem no fim da consulta, depois do
+<code>WHERE</code>, e aceita uma ou várias colunas, cada uma com uma direção — crescente ou decrescente. Com ele, a
+ordem deixa de ser acidente e passa a ser parte do resultado. E, como toda promessa, tem um preço: ordenar dá
+trabalho ao banco, e a seção 7 mostra quanto.</p>
+
+<h2>2. Como o ORDER BY funciona</h2>
+
+<p>A cláusula tem sempre a mesma forma: <code>order by</code>, a lista de critérios separada por vírgula, e uma
+direção opcional em cada critério — <code>asc</code> para crescente, <code>desc</code> para decrescente. Se você não
+escreve nada, é <code>asc</code>. Para número, crescente é do menor para o maior; para texto, é a ordem alfabética;
+para data, é da mais antiga para a mais nova. Não existe “ordem natural” de outro jeito.</p>
+
+<p>Uma sutileza que confunde: o <code>ORDER BY</code> roda <em>depois</em> do <code>WHERE</code> e depois da lista
+de colunas. Isso significa que ele ordena só o que sobrou do filtro — e que ele enxerga tanto as colunas da tabela
+quanto os apelidos criados no <code>SELECT</code>. É o contrário do <code>WHERE</code>, que não enxerga apelido
+nenhum. Guarde essa diferença: filtro antes, ordem depois.</p>
+
+<p>Outra coisa que o <code>ORDER BY</code> pode e o <code>SELECT</code> não precisa: ordenar por uma coluna que você
+não mostrou. <code>select nome from produtos order by preco</code> é perfeitamente legal — a ordenação usa o preço,
+mas a resposta só mostra o nome. Isso é útil quando a ordem interessa mas a coluna é detalhe interno.</p>
+
+<dl class="anatomy">
+<dt>order by</dt>
+<dd>A cláusula que define a ordem da resposta. Vem depois do <code>WHERE</code> e é a última coisa da consulta
+(antes do <code>LIMIT</code>).</dd>
+<dt>asc</dt>
+<dd>Crescente: do menor para o maior, de A para Z, da data mais antiga para a mais nova. É o padrão quando você não
+escreve nada.</dd>
+<dt>desc</dt>
+<dd>Decrescente: inverte a ordem do critério. Precisa ser escrito — não existe atalho.</dd>
+<dt>nulls first / nulls last</dt>
+<dd>Onde colocar as linhas em que o valor é <code>NULL</code>. Sem isso, o banco usa a regra dele: no crescente, o
+vazio vai para o fim; no decrescente, para o começo.</dd>
+<dt>posição</dt>
+<dd><code>order by 2</code> quer dizer “pela segunda coluna da lista de seleção”. Funciona, mas quebra quando alguém
+muda a lista.</dd>
+</dl>
+
+<h2>3. A caixa: do mais caro para o mais barato</h2>
+
+<p>O editor começa com a ordenação crescente e <code>limit 1</code> — que devolve o produto mais barato. A missão é o
+contrário: o mais caro. Repare que a aula de <code>LIMIT</code> é a próxima; aqui ele aparece só para a resposta caber
+numa linha e a conferência ficar clara.</p>
+
+<div class="trypg" data-goal="texto:Bolo de fubá;;texto:(1 row)">
+  <p class="try-task">A consulta devolve o produto mais barato. Faça a ordenação ir do maior preço para o menor e
+  rode: a resposta tem de trazer o bolo de fubá.</p>
+<pre class="sql">select nome, preco from produtos
+ order by preco
+ limit 1;</pre>
+<pre class="out">
+nome        | preco
+------------+------
+Pão francês |  0.90
+(1 row)
+</pre>
+<pre class="solucao">select nome, preco from produtos
+ order by preco desc
+ limit 1;</pre>
+</div>
+
+<p>Uma palavra mudou tudo. Sem <code>desc</code>, o banco ordena do menor para o maior e o <code>limit 1</code>
+pega o primeiro — o pão de 0.90. Com <code>desc</code>, o maior vem primeiro e o <code>limit 1</code> pega o bolo de
+18.50. É a mesma tabela, o mesmo filtro (nenhum) e a mesma lista de colunas; só a direção mudou.</p>
+
+<p>Vale notar o que o <code>limit 1</code> está fazendo: ele corta a resposta <em>depois</em> da ordenação. Se você
+tirar o <code>limit</code>, a lista vem inteira, na ordem certa, e o rodapé mostra <code>(4 rows)</code>. Ordenar e
+cortar são coisas diferentes, e a ordem em que são escritas importa: <code>order by</code> antes, <code>limit</code>
+depois.</p>
+
+<h2>4. Várias colunas: a segunda desempata</h2>
+
+<p>Quando duas linhas têm o mesmo valor no primeiro critério, o banco olha o segundo, depois o terceiro, e assim por
+diante. É o mesmo princípio da lista telefônica: primeiro o sobrenome, depois o nome. Se você não dá critério
+suficiente para desempatar, o empate é resolvido como o banco quiser — e aí a ordem “certa” volta a ser acidente.</p>
+
+<p>A caixa mostra o caso do catálogo por categoria. A consulta começa ordenando só pelo preço, do mais caro para o
+mais barato, e pega as duas primeiras linhas: bolo e suco, um de cada categoria. A missão é agrupar por categoria e,
+dentro de cada uma, do mais caro para o mais barato — e as duas primeiras linhas passam a ser as duas bebidas.</p>
+
+<div class="trypg" data-goal="texto:Café coado;;texto:(2 rows)">
+  <p class="try-task">Ordene por categoria (crescente) e, dentro de cada categoria, pelo preço decrescente. Rode: as
+  duas primeiras linhas têm de ser as duas bebidas, com o suco antes do café.</p>
+<pre class="sql">select categoria, nome, preco
+  from produtos
+ order by preco desc
+ limit 2;</pre>
+<pre class="out">
+categoria | nome            | preco
+----------+-----------------+------
+padaria   | Bolo de fubá    | 18.50
+bebidas   | Suco de laranja |  9.90
+(2 rows)
+</pre>
+<pre class="solucao">select categoria, nome, preco
+  from produtos
+ order by categoria, preco desc
+ limit 2;</pre>
+</div>
+
+<p>Leia a solução como uma receita em duas etapas: primeiro ponha em ordem de categoria (<code>bebidas</code> antes de
+<code>padaria</code>, porque B vem antes de P); dentro de cada grupo, ordene pelo preço de forma decrescente. O
+<code>desc</code> vale só para o critério em que foi escrito — não para a lista toda. Se você quisesse as duas
+colunas decrescentes, escreveria <code>order by categoria desc, preco desc</code>.</p>
+
+<p>E se ainda houvesse empate? Duas bebidas de mesmo preço, por exemplo. Aí a ordem entre elas volta a ser indefinida.
+A solução profissional é incluir um critério final que nunca empata — o <code>id</code>, por exemplo:
+<code>order by categoria, preco desc, id</code>. Com isso a resposta é sempre a mesma, o que é essencial para
+paginação e para relatório comparável.</p>
+
+<h2>5. Onde ficam os NULL</h2>
+
+<p><code>NULL</code> é a ausência de valor, e ausência não tem posição natural numa fila. O PostgreSQL resolve isso
+com uma regra: no crescente, o vazio vai para o <strong>fim</strong>; no decrescente, para o <strong>começo</strong>.
+Por que? Porque o banco trata <code>NULL</code> como maior que qualquer valor — e no decrescente o maior vem
+primeiro.</p>
+
+<p>A consequência prática é uma surpresa desagradável: a lista “do Z para o A” começa com os clientes que não têm
+cidade. É isso que a caixa mostra. O script prepara o cenário com dois <code>UPDATE</code> — a aula de
+<code>UPDATE</code> vem depois; aqui eles só criam o caso — e a consulta ordena por cidade, decrescente, pegando a
+primeira linha.</p>
+
+<div class="trypg" data-goal="texto:Ana;;texto:(1 row)">
+  <p class="try-task">A lista de cidades, de Z para A, começa com quem está sem cidade. Ponha os vazios no fim e
+  rode: a primeira linha tem de ser a Ana, de São Paulo.</p>
+<pre class="sql">update clientes
+   set cidade = null
+ where id = 2;
+update clientes
+   set cidade = 'Campinas'
+ where id = 3;
+select nome, cidade
+  from clientes
+ order by cidade desc
+ limit 1;</pre>
+<pre class="out">
+UPDATE 1
+UPDATE 1
+nome | cidade
+-----+-------
+Bia  |
+(1 row)
+</pre>
+<pre class="solucao">update clientes
+   set cidade = null
+ where id = 2;
+update clientes
+   set cidade = 'Campinas'
+ where id = 3;
+select nome, cidade
+  from clientes
+ order by cidade desc nulls last
+ limit 1;</pre>
+</div>
+
+<p>Sem <code>nulls last</code>, a resposta é a Bia, com a célula da cidade vazia — o <code>NULL</code> foi tratado
+como o maior valor da coluna. Com <code>nulls last</code>, os vazios vão para o fim e a primeira linha passa a ser a
+Ana. O <code>nulls first</code> faz o contrário e é útil quando o que interessa é justamente o que está faltando:
+<code>order by cidade nulls first</code> é uma boa forma de começar uma lista de pendências.</p>
+
+<h2>6. Ordenar por conta, por posição e por apelido</h2>
+
+<p>O critério de ordenação não precisa ser uma coluna: pode ser uma conta, uma função, o resultado de um
+<code>CASE</code> — qualquer expressão que produza um valor. Isso resolve perguntas de negócio que não têm coluna
+própria. “Qual produto vale mais parado no estoque?” é <code>preco * estoque</code>, e a ordenação usa essa conta
+sem que ela precise aparecer na resposta.</p>
+
+<p>A transcrição abaixo é de um servidor de verdade e mostra as duas formas menos óbvias: ordenar por posição
+(<code>order by 2</code>, a segunda coluna da lista) e ordenar por uma conta. Repare que a conta aparece como coluna
+da resposta porque eu a pedi — se não pedisse, ela só serviria para ordenar.</p>
+
+<pre class="term">loja=# select nome, preco, preco * estoque as total
+loja-#   from produtos
+loja-#  order by 3 desc;
+nome            | preco |  total
+----------------+-------+--------
+Café coado      |  6.00 |  480.00
+Suco de laranja |  9.90 |  396.00
+Bolo de fubá    | 18.50 |  222.00
+Pão francês     |  0.90 |  180.00
+(4 rows)</pre>
+
+<p>Ordenar por posição é tentador e perigoso. <code>order by 3 desc</code> quer dizer “pela terceira coluna da
+lista”, e funciona — até alguém inserir uma coluna no meio da lista e a consulta começar a ordenar por outra coisa,
+sem erro nenhum. Ordenar por apelido (<code>order by total desc</code>) é mais seguro e mais legível: o nome acompanha
+a intenção. O ideal continua sendo a expressão escrita por inteiro, que não depende de nada.</p>
+
+<p>Uma nota sobre texto e acentos: a ordem alfabética depende da configuração de idioma do banco (o
+<em>collation</em>). Num banco em português, “Água” costuma vir junto de “Agua”; num banco configurado em inglês,
+letras acentuadas podem ir para o fim da lista. Se a ordem alfabética for requisito de negócio, teste com os dados
+reais antes de confiar — e saiba que a resposta pode mudar entre servidores com configurações diferentes.</p>
+
+<h2>7. Ordenar custa: memória, disco e tempo</h2>
+
+<p>Ordenar não é de graça. Se a coluna ordenada tem índice, o banco pode ler já na ordem e não precisa ordenar nada —
+é o caso mais rápido. Sem índice, ele precisa separar um espaço de memória (<code>work_mem</code>) para ordenar as
+linhas; se elas não couberem, ele escreve arquivos temporários no disco e junta tudo no fim. O plano da consulta
+conta essa história em duas linhas: <code>Sort Method</code> e <code>Memory</code> ou <code>Disk</code>.</p>
+
+<pre class="term">loja=# set work_mem = '64kB';
+SET
+loja=# explain analyze select n from numeros order by n desc limit 5;
+                                                        QUERY PLAN
+---------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=6078.43..6078.55 rows=5 width=4) (actual time=171.205..171.211 rows=5.00 loops=1)
+   ->  Sort  (cost=6078.43..6578.43 rows=200000 width=4) (actual time=171.199..171.204 rows=5.00 loops=1)
+         Sort Key: n DESC
+         Sort Method: top-N heapsort  Memory: 25kB
+         ->  Seq Scan on numeros  (cost=0.00..3462.00 rows=200000 width=4) (actual time=0.012..74.882 rows=200000.00 loops=1)
+ Planning Time: 0.148 ms
+ Execution Time: 172.004 ms</pre>
+
+<p>Há três métodos que você vai ver. <code>quicksort</code> é a ordenação normal, toda em memória. <code>external
+merge</code> aparece com <code>Disk:</code> no lugar de <code>Memory:</code> — sinal de que a ordenação não coube e
+foi para arquivos temporários, o que costuma ser bem mais lento e é o primeiro suspeito quando uma consulta ordenada
+“do nada” fica pesada. E <code>top-N heapsort</code>, o da transcrição, é o truque para <code>order by ... limit
+pequeno</code>: o banco mantém só as N primeiras linhas na memória em vez de ordenar tudo. É por isso que “o mais
+caro” com <code>limit 1</code> é barato mesmo numa tabela grande.</p>
+
+<p>Fica também a lição de garantia. A ordenação que você vê hoje pode não ser a de amanhã se você não escrever
+<code>ORDER BY</code> — e mesmo escrevendo, empates sem critério de desempate podem trocar de lugar. A transcrição
+seguinte é de um servidor real: a mesma consulta, antes e depois de um <code>UPDATE</code>, devolvendo linhas em
+ordem diferente.</p>
+
+<pre class="term">loja=# select id, nome from produtos;
+ id | nome
+----+----------------
+  1 | Pão francês
+  2 | Café coado
+  3 | Bolo de fubá
+  4 | Suco de laranja
+(4 rows)
+
+loja=# update produtos set estoque = estoque + 1 where id = 1;
+UPDATE 1
+loja=# select id, nome from produtos;
+ id | nome
+----+----------------
+  2 | Café coado
+  3 | Bolo de fubá
+  4 | Suco de laranja
+  1 | Pão francês
+(4 rows)</pre>
+
+<p>Nada mudou nos dados que a consulta mostra — só o estoque do pão. Mas a linha atualizada foi reescrita em outro
+lugar do arquivo, e sem <code>ORDER BY</code> o banco não tem por que trazê-la de volta na posição antiga. Quem
+depende da ordem sem pedir ordem constrói um relatório que muda de resultado sem mudar de dados.</p>
+
+<h2>8. As tabelas de referência</h2>
+
+<p>A primeira tabela resume as formas de escrever o critério de ordenação. A segunda reúne as surpresas: empates,
+<code>NULL</code>, acentos e a diferença entre ordenar e filtrar.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Maneiras de escrever o critério de ordenação</caption>
+<thead><tr><th>Forma</th><th>Exemplo</th><th>Observação</th></tr></thead>
+<tbody>
+<tr><td>por coluna</td><td><code>order by preco desc</code></td><td>o caso comum; <code>asc</code> é o
+padrão</td></tr>
+<tr><td>por várias colunas</td><td><code>order by categoria, preco desc</code></td><td>a segunda desempata a
+primeira</td></tr>
+<tr><td>por expressão</td><td><code>order by preco * estoque desc</code></td><td>pode usar coluna que não aparece na
+resposta</td></tr>
+<tr><td>por posição</td><td><code>order by 2 desc</code></td><td>frágil: quebra se a lista de colunas mudar</td></tr>
+<tr><td>por apelido</td><td><code>order by total desc</code></td><td>vale para apelidos do <code>SELECT</code>,
+diferente do <code>WHERE</code></td></tr>
+<tr><td>com NULL explícito</td><td><code>order by cidade nulls last</code></td><td>o vazio vai para onde você
+mandar</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Surpresas comuns com ordenação</caption>
+<thead><tr><th>O que aconteceu</th><th>Por quê</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td>a lista mudou de ordem sem ninguém mexer na consulta</td><td>não havia <code>ORDER BY</code></td><td>peça a
+ordem explicitamente</td></tr>
+<tr><td>duas linhas de mesmo preço trocam de lugar entre execuções</td><td>empate sem critério de desempate</td><td>acrescente
+<code>, id</code> no fim</td></tr>
+<tr><td>a lista “de Z para A” começa com células vazias</td><td><code>NULL</code> é tratado como o maior
+valor</td><td><code>nulls last</code> (ou <code>nulls first</code>, se for o caso)</td></tr>
+<tr><td>o acento bagunçou a ordem alfabética</td><td>o <em>collation</em> do banco decide</td><td>teste com dados
+reais e ajuste a configuração</td></tr>
+<tr><td>a consulta ficou lenta depois de um <code>order by</code></td><td>ordenar sem índice custa memória e
+disco</td><td>veja o plano; um índice na coluna pode eliminar a ordenação</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório que “mudava sozinho”</p>
+<p>Um relatório mensal mostrava os dez produtos mais vendidos e, de um dia para o outro, trocava a ordem dos que
+empatavam. Ninguém mexia na consulta, e a equipe desconfiou do banco. O <code>ORDER BY</code> existia, mas só pelo
+total — e os empates ficavam na ordem que o plano escolhesse. Acrescentar o <code>id</code> como segundo critério
+tornou o relatório estável e comparável de um mês para o outro.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A primeira página do site com o vazio no topo</p>
+<p>A lista de clientes “mais recentes primeiro” passou a abrir com três linhas em branco. A ordenação era por
+<code>cidade desc</code>, e os clientes sem cidade cadastrada iam para o começo — exatamente como a regra do banco
+manda. O conserto foi <code>nulls last</code>, mais uma decisão de produto: cliente sem cidade não deve aparecer
+primeiro em lista nenhuma.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A ordenação que virou gargalo</p>
+<p>Uma consulta de faturamento ordenava o ano inteiro por valor e ficava 40 segundos na tela. O plano mostrava
+<code>external merge Disk</code>: a ordenação não cabia na memória e ia para o disco toda vez. A solução não foi
+aumentar memória do servidor — foi criar um índice para a ordem usada e rever se a tela precisava do ano inteiro ou
+só do mês corrente. As duas mudanças juntas resolveram.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Sem <code>ORDER BY</code>, qual é a ordem das linhas?</p>
+<label><input type="radio" name="q1"> a ordem de inserção, sempre</label>
+<label><input type="radio" name="q1"> nenhuma garantida: o banco devolve como for mais barato</label>
+<label><input type="radio" name="q1"> a ordem da chave primária, sempre</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Em <code>order by cidade desc</code>, onde ficam os
+<code>NULL</code>?</p>
+<label><input type="radio" name="q2"> no fim, porque vazio é menor que tudo</label>
+<label><input type="radio" name="q2"> no meio, junto com os valores vazios de texto</label>
+<label><input type="radio" name="q2"> no começo, porque o <code>NULL</code> é tratado como o maior valor</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que <code>order by 2 desc</code> faz?</p>
+<label><input type="radio" name="q3"> ordena pela segunda coluna da lista de seleção, de forma
+decrescente</label>
+<label><input type="radio" name="q3"> ordena pela segunda tabela do <code>FROM</code></label>
+<label><input type="radio" name="q3"> ordena duas vezes, sempre crescente</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome, preco from produtos
+ order by preco <input data-answer="desc">
+ limit 3;</div>
+<p class="ex-dica">Dica: é a palavra de três letras que inverte a ordem — a mesma que falta na consulta da primeira
+caixa.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Sem <code>ORDER BY</code> não existe ordem prometida: o banco devolve as linhas como for mais barato, e isso pode
+mudar depois de um <code>UPDATE</code> ou de uma mudança de plano. O <code>ORDER BY</code> vem no fim da consulta,
+aceita uma ou várias colunas, cada uma com <code>asc</code> (o padrão) ou <code>desc</code>, e roda depois do
+<code>WHERE</code> e da lista de colunas — por isso enxerga apelidos.</p>
+
+<p>Várias colunas funcionam como desempate: a segunda decide quando a primeira empata, e um critério final que nunca
+empata (como o <code>id</code>) é o que torna a resposta estável. <code>NULL</code> é tratado como o maior valor, o
+que põe os vazios no fim do crescente e no começo do decrescente; <code>nulls first</code> e <code>nulls last</code>
+mandam o vazio para onde você quiser. O critério pode ser uma expressão, uma posição da lista ou um apelido.</p>
+
+<p>E ordenar custa: memória (<code>work_mem</code>) e, quando não cabe, disco — o plano mostra <code>Sort
+Method</code> e <code>Disk</code> quando isso acontece. Na próxima aula a Ana aprende a cortar a resposta com
+<code>LIMIT</code> e <code>OFFSET</code>, a base de qualquer paginação.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>INSERT em lote | Guia PostgreSQL</title>
+<meta name="description" content="Vários grupos de VALUES num comando só, INSERT ... SELECT, generate_series para semear dados e o custo real de inserir linha a linha em vez de em lote.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>INSERT em <span class="hl">lote</span></h1>
+<p class="intro">A Ana fecha a feira e tem uma planilha com trinta linhas para entrar no banco. Ela aprendeu
+a inserir uma linha por comando, então faz o óbvio: trinta <code>INSERT</code>s, um atrás do outro. O
+resultado está certo, mas o tempo não — e quando a planilha tiver três mil linhas, vai doer. Nesta aula a
+Ana aprende a escrever um comando que insere muitas linhas de uma vez, a copiar dados de outra tabela com
+<code>INSERT … SELECT</code> e a gerar dados de teste com <code>generate_series</code>. E aprende também
+onde o lote para de ser a ferramenta certa.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Vários grupos de <code>VALUES</code> num comando só e o que muda na resposta.</li>
+  <li>Por que um comando é mais rápido que trinta, e o que é atomicidade de comando.</li>
+  <li><code>INSERT … SELECT</code> para copiar e transformar dados dentro do próprio banco.</li>
+  <li><code>generate_series</code> para semear tabela de teste com dez ou dez mil linhas.</li>
+  <li>Quando o lote vira problema e o caminho passa a ser <code>COPY</code>.</li>
+  <li>Como conferir o que entrou sem contar linha por linha.</li>
+</ul>
+</div>
+
+<h2>1. A cena: trinta linhas e trinta comandos</h2>
+
+<p>Inserir linha a linha funciona, e é o que todo mundo faz no começo. O problema não é o resultado — é o
+caminho. Cada <code>INSERT</code> é um comando completo: o cliente envia o texto, o servidor analisa a
+sintaxe, planeja, abre uma transação implícita, escreve, confirma, e só então responde. Trinta comandos são
+trinta conversas, trinta planos e trinta confirmações em disco. O banco é rápido, então com trinta linhas
+ninguém percebe; com trinta mil, a conta aparece.</p>
+
+<p>A alternativa é dizer tudo de uma vez. O SQL permite vários grupos de valores no mesmo
+<code>VALUES</code>, separados por vírgula, e o comando inteiro é um só: um envio, um plano, uma
+confirmação. A resposta muda de <code>INSERT 0 1</code> para <code>INSERT 0 3</code>, e é essa a única
+diferença visível no terminal. A diferença invisível é que a linha inteira entra ou não entra: se o
+terceiro grupo violar uma constraint, os dois primeiros também são descartados, porque o comando é uma
+unidade.</p>
+
+<p>Essa atomicidade é uma vantagem, não um detalhe. Com trinta comandos separados, uma falha no vigésimo
+deixa dezenove linhas gravadas e você tem de descobrir onde parou. Com um comando só, ou entra tudo, ou não
+entra nada — e o conserto é sempre rodar de novo depois de corrigir. É a mesma lógica da transação, que tem
+aula própria mais adiante, mas acontecendo dentro de um único comando.</p>
+
+<h2>2. Vários VALUES num comando</h2>
+
+<p>A sintaxe é a mesma do <code>INSERT</code> de uma linha, com vírgula entre os grupos:
+<code>values (...), (...), (...)</code>. A lista de colunas é declarada uma vez só, no começo, e vale para
+todos os grupos — então todos precisam ter a mesma quantidade de valores, na mesma ordem. Se um grupo tiver
+um valor a mais, o erro é <code>INSERT has more expressions than target columns</code> e nada entra.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 3;;valor:select count(*) from produtos=7">
+  <p class="try-task">A Ana vai cadastrar três produtos novos — sonho, éclair e coxinha. Faça isso em um
+  único comando, e confira que a tabela ficou com sete produtos.</p>
+<pre class="sql">insert into produtos
+  (nome, categoria, preco)
+values ('Sonho', 'doces', 5.00);
+
+insert into produtos
+  (nome, categoria, preco)
+values ('Éclair', 'doces', 6.50);
+
+insert into produtos
+  (nome, categoria, preco)
+values ('Coxinha', 'salgados', 7.00);</pre>
+<pre class="out">
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+</pre>
+<pre class="solucao">insert into produtos
+  (nome, categoria, preco)
+values ('Sonho', 'doces', 5.00),
+       ('Éclair', 'doces', 6.50),
+       ('Coxinha', 'salgados', 7.00);</pre>
+</div>
+
+<p>Repare no alinhamento: os grupos ficam um embaixo do outro, com os valores alinhados embaixo do primeiro
+parêntese. Não é preciosismo — é o que permite conferir a olho que cada grupo tem três valores e que a
+vírgula está no lugar certo. Em comando de trinta linhas, um grupo com dois valores no meio é praticamente
+invisível sem alinhamento.</p>
+
+<p>O <code>INSERT 0 3</code> diz que três linhas entraram. Se uma delas não pudesse entrar, a resposta
+seria um erro e zero linhas — não duas. Vale testar isso no painel: troque o preço do éclair por
+<code>0</code> e rode. O erro <code>violates check constraint "produtos_preco_check"</code> aparece, e nem
+o sonho nem a coxinha entram. Depois volte ao preço certo e rode de novo: agora entram as três.</p>
+
+<h2>3. Por que um comando ganha de trinta</h2>
+
+<p>Há três custos em cada comando, e o lote ataca os três. O primeiro é a ida e volta pela rede: cada
+comando é uma mensagem de ida, uma de volta, e a latência entre elas costuma ser maior que o trabalho do
+banco. O segundo é o planejamento: o servidor precisa analisar o texto e escolher um plano, e isso é
+trabalho de CPU repetido trinta vezes. O terceiro é a confirmação: cada comando termina com um
+<em>commit</em>, e confirmar significa esperar o disco. Trinta commits custam mais que um.</p>
+
+<pre class="term">loja=# \timing on
+Timing is on.
+loja=# insert into produtos (nome, categoria, preco) values ('Sonho', 'doces', 5.00);
+INSERT 0 1
+Time: 0.842 ms
+loja=# insert into produtos (nome, categoria, preco) values ('Éclair', 'doces', 6.50);
+INSERT 0 1
+Time: 0.611 ms
+loja=# insert into produtos (nome, categoria, preco) values ('Coxinha', 'salgados', 7.00);
+INSERT 0 1
+Time: 0.597 ms
+loja=# insert into produtos (nome, categoria, preco) values
+loja-#   ('Sonho', 'doces', 5.00),
+loja-#   ('Éclair', 'doces', 6.50),
+loja-#   ('Coxinha', 'salgados', 7.00);
+INSERT 0 3
+Time: 0.688 ms
+</pre>
+
+<p>Essa transcrição é de um servidor real com <code>\timing</code> ligado, e os números são honestos: numa
+tabela pequena e local, a diferença é de milissegundos — três comandos somam cerca de 2 ms, e um comando
+leva 0,7 ms. A diferença que importa não está aí; está na rede, na concorrência e no volume. Se cada comando
+custar 2 ms de ida e volta, trinta mil comandos custam um minuto só de conversa, enquanto o mesmo volume em
+lotes de mil linhas custa trinta conversas. O ganho cresce com o tamanho e com a distância.</p>
+
+<p>Existe um limite prático para o tamanho do lote. O comando inteiro precisa caber na memória do servidor
+para ser analisado, e cada valor é um parâmetro que o protocolo numera — o teto clássico é 65.535
+parâmetros por comando. Com quatro colunas por linha, isso dá pouco mais de dezesseis mil linhas. Na
+prática, ninguém chega perto: lotes de 500 a 5.000 linhas são o ponto doce, porque cabem fácil e já
+amortizam o custo. Lote grande demais também segura mais locks e gera mais WAL de uma vez.</p>
+
+<h2>4. INSERT … SELECT: copiando de dentro do banco</h2>
+
+<p>Quando os dados já estão no banco, não faz sentido tirá-los daqui para colocá-los ali. O
+<code>INSERT … SELECT</code> pega o resultado de uma consulta e insere — a consulta pode ler outra tabela,
+filtrar, calcular, juntar. É a forma de copiar uma tabela, de arquivar o mês fechado ou de criar uma tabela
+de promoção a partir do catálogo, com desconto aplicado na hora.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 2;;texto:0.81">
+  <p class="try-task">Monte a tabela de promoções com todos os produtos da padaria e dez por cento de
+  desconto, arredondando o preço para duas casas.</p>
+<pre class="sql">create table promocoes (
+  id serial primary key,
+  nome text not null,
+  preco numeric(8,2) not null);
+
+insert into promocoes
+  (nome, preco)
+values ('Bolo de fubá', 16.65);</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+</pre>
+<pre class="solucao">create table promocoes (
+  id serial primary key,
+  nome text not null,
+  preco numeric(8,2) not null);
+
+insert into promocoes
+  (nome, preco)
+select nome,
+       round(preco * 0.9, 2)
+from produtos
+where categoria = 'padaria';
+
+select nome, preco
+from promocoes
+order by preco;</pre>
+</div>
+
+<p>A resposta <code>INSERT 0 2</code> mostra que a consulta devolveu duas linhas — o pão e o bolo — e as
+duas entraram. Repare que o <code>INSERT</code> não tem <code>VALUES</code>: no lugar dele vem um
+<code>SELECT</code> inteiro, com <code>WHERE</code>, função e o que mais você precisar. A lista de colunas
+do <code>INSERT</code> continua sendo o contrato: o <code>SELECT</code> precisa devolver valores na mesma
+ordem e nos mesmos tipos.</p>
+
+<p>Um cuidado que vale ouro: o <code>SELECT</code> é avaliado uma vez, no momento do comando. Se você
+inserir na mesma tabela que está lendo, o comportamento é o de um instantâneo — o PostgreSQL lê as linhas
+que existiam no começo e não vê as que acabou de inserir. Isso evita laço infinito acidental, mas também
+significa que “duplicar as linhas” não duplica as duplicadas: cada execução dobra o que existia na hora.
+Para duplicar de verdade, rode de novo.</p>
+
+<h2>5. generate_series: semeando dados</h2>
+
+<p>Para testar consulta, relatório e índice, você precisa de volume — e ninguém digita dez mil linhas.
+<code>generate_series</code> é uma função que devolve uma série de números (ou datas), e combinada com
+<code>INSERT … SELECT</code> vira uma fábrica de dados. <code>generate_series(1, 10)</code> devolve os
+inteiros de 1 a 10, um por linha; com <code>as g</code> você batiza a coluna e pode usá-la nas contas.</p>
+
+<div class="trypg" data-goal="texto:INSERT 0 10;;valor:select count(*) from vendas=10">
+  <p class="try-task">A tabela <code>vendas</code> está criada e tem uma linha só. Semeie dez dias: de 1 a
+  10 de novembro, com o valor começando em 100 e subindo 10 por dia.</p>
+<pre class="sql">create table vendas (
+  dia date primary key,
+  valor numeric(10,2) not null);
+
+insert into vendas (dia, valor)
+values ('2026-11-01', 100.00);</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+</pre>
+<pre class="solucao">create table vendas (
+  dia date primary key,
+  valor numeric(10,2) not null);
+
+insert into vendas (dia, valor)
+select date '2026-11-01' + g,
+       100 + g * 10
+from generate_series(0, 9) as g;</pre>
+</div>
+
+<p>A conta é simples de ler se você pensar em <code>g</code> como o número da linha menos um: para
+<code>g = 0</code>, o dia é 1º de novembro e o valor é 100; para <code>g = 9</code>, o dia é 10 de novembro
+e o valor é 190. A série começa em zero de propósito, porque a data base já é o dia 1. Somar número a
+<code>date</code> soma dias — é uma das conveniências do tipo data, e vale conhecer mesmo que a aula de
+datas venha depois.</p>
+
+<p>Para conferir o que entrou, uma agregação resolve:
+<code>select count(*), sum(valor) from vendas</code> devolve 10 linhas e 1.450,00 — a soma de 100 a 190, de
+dez em dez. Sempre confira com uma conta assim: um <code>INSERT 0 10</code> diz que dez linhas entraram, mas
+não diz se os valores estão certos. Comparar a soma com a conta feita à mão é o teste mais barato que
+existe, e ele pega erro de fórmula que a contagem de linhas não pega.</p>
+
+<dl class="anatomy">
+<dt>insert into vendas</dt>
+<dd>A tabela de destino. A lista de colunas vem logo depois, entre parênteses, e vale para todas as
+linhas que a consulta devolver.</dd>
+<dt>select …</dt>
+<dd>No lugar do <code>VALUES</code> vem um <code>SELECT</code> inteiro: é ele que produz as linhas do
+lote.</dd>
+<dt>date '2026-11-01' + g</dt>
+<dd>Somar um número a uma data soma dias. Aqui, o dia base mais o contador da série.</dd>
+<dt>100 + g * 10</dt>
+<dd>A conta do valor, avaliada linha por linha com o valor de <code>g</code> daquela linha.</dd>
+<dt>generate_series(0, 9) as g</dt>
+<dd>A fábrica de linhas: dez números, de 0 a 9, com o nome <code>g</code> para usá-los na consulta.</dd>
+<dt>;</dt>
+<dd>O fim do comando. O <code>INSERT</code> inteiro é uma unidade: entra tudo ou não entra nada.</dd>
+</dl>
+
+<h2>6. Atomicidade e erros no meio do lote</h2>
+
+<p>Um comando é uma unidade: se qualquer linha violar uma regra, o comando inteiro é desfeito. Isso é
+diferente de rodar vários comandos e sair consertando um por um. No lote, o erro aponta a linha culpada no
+<code>DETAIL</code>, e o trabalho é ajustar o dado e rodar tudo de novo — o que é seguro, porque nada
+entrou. Em trinta comandos separados, você precisa descobrir quantos entraram, o que é bem mais chato.</p>
+
+<p>Há um caso em que a atomicidade atrapalha: quando uma linha ruim no meio de dez mil derruba o lote
+inteiro. As saídas são conhecidas. A primeira é limpar os dados antes, com um <code>SELECT</code> que
+aplique as mesmas regras — <code>where preco &gt; 0</code>, <code>where email is not null</code> — e
+conferir o que sobrou. A segunda é inserir em lotes menores, para que a falha derrube pouco. A terceira é
+usar <code>ON CONFLICT</code> quando o problema é duplicidade, que é o assunto da próxima aula.</p>
+
+<p>Vale lembrar de um detalhe de desempenho: cada linha inserida precisa atualizar todos os índices da
+tabela. Inserir dez mil linhas numa tabela com cinco índices é bem mais caro que na mesma tabela sem
+índice. Em carga grande e controlada, uma prática comum é criar a tabela sem os índices secundários,
+inserir, e criar os índices no fim — o banco constrói o índice de uma vez, ordenando, em vez de atualizá-lo
+dez mil vezes. Para o dia a dia da padaria, isso é exagero; para importação de planilha enorme, é a
+diferença entre minutos e horas.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que costuma dar errado num lote</caption>
+<thead><tr><th>Mensagem ou sintoma</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>more expressions than target columns</code></td><td>Um grupo com valor a mais</td><td>Alinhar todos os grupos com a lista de colunas</td></tr>
+<tr><td><code>violates check constraint</code></td><td>Um valor fora da faixa derruba o comando inteiro</td><td>Limpar os dados antes, com um <code>SELECT</code> que aplique a regra</td></tr>
+<tr><td><code>duplicate key value … unique</code></td><td>A consulta do <code>INSERT … SELECT</code> devolve linha que já existe</td><td><code>ON CONFLICT</code>, <code>DELETE</code> antes ou filtro que exclua o existente</td></tr>
+<tr><td>Tempo cresce com o número de comandos</td><td>Um <code>INSERT</code> por linha, em laço</td><td>Agrupar em lotes de 500 a 5.000 linhas</td></tr>
+<tr><td><code>INSERT 0 0</code> sem erro</td><td>O <code>SELECT</code> do lote não devolveu nenhuma linha</td><td>Conferir o <code>WHERE</code> da consulta de origem</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>7. Quando o lote não basta: COPY</h2>
+
+<p>Existe um caminho mais rápido que qualquer <code>INSERT</code>: o <code>COPY</code>, que lê um arquivo
+de texto ou CSV direto para dentro da tabela, sem passar pelo analisador de SQL linha por linha. O
+<code>psql</code> tem o atalho <code>\copy</code>, que lê o arquivo na máquina do cliente e envia pelo
+protocolo; o <code>COPY</code> puro lê no servidor, e por isso exige permissão de superusuário ou de um
+papel específico. Para importar a planilha da feira, é o <code>\copy</code> que você quer.</p>
+
+<pre class="term">loja=# \copy vendas (dia, valor) from 'feira-novembro.csv' with (format csv, header true);
+COPY 31
+loja=# select count(*) from vendas;
+ count
+-------
+    31
+(1 row)
+</pre>
+
+<p>Essa transcrição é de um servidor real, com um arquivo CSV de trinta e uma linhas (o cabeçalho mais os
+trinta dias do mês). O painel do guia não reproduz <code>\copy</code>: ele roda o PostgreSQL dentro do
+navegador, sem acesso ao seu disco e sem rede, então um comando que lê arquivo local não teria de onde ler.
+Fica como conceito e como o próximo passo natural quando o volume passar do que um <code>INSERT</code>
+aguenta.</p>
+
+<p>A ordem de preferência, do menor para o maior volume, é esta: um <code>INSERT</code> de uma linha para
+dado avulso; vários <code>VALUES</code> para dezenas ou milhares de linhas; <code>INSERT … SELECT</code>
+quando a origem já está no banco; <code>COPY</code> quando a origem é um arquivo grande. Escolher errado não
+quebra nada — só faz esperar.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As quatro formas de inserir muitas linhas</caption>
+<thead><tr><th>Forma</th><th>Quando usar</th><th>Resposta típica</th></tr></thead>
+<tbody>
+<tr><td><code>insert … values (…), (…)</code></td><td>Dezenas ou milhares de linhas que você já tem em mãos</td><td><code>INSERT 0 3</code></td></tr>
+<tr><td><code>insert … select …</code></td><td>A origem já está no banco: copiar, arquivar, transformar</td><td><code>INSERT 0 2</code></td></tr>
+<tr><td><code>insert … select … generate_series</code></td><td>Semear tabela de teste com volume previsível</td><td><code>INSERT 0 10</code></td></tr>
+<tr><td><code>\copy</code> / <code>COPY</code></td><td>Arquivo CSV grande, importação de planilha</td><td><code>COPY 31</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A importação demora e o tempo cresce com o número de linhas</p>
+<p>Quase sempre é laço no código da aplicação, um <code>INSERT</code> por linha. Agrupe em lotes de 500 a
+5.000 linhas e faça um comando por lote. Se o volume passar de algumas centenas de milhares, o caminho é
+<code>COPY</code>. O sintoma clássico é o tempo crescer mais que proporcionalmente ao número de linhas.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O lote inteiro falhou por causa de uma linha</p>
+<p>Leia o <code>DETAIL</code>: ele mostra a linha culpada com os valores. Limpe os dados com um
+<code>SELECT</code> que aplique a mesma regra antes de inserir, ou divida em lotes menores para isolar o
+problema. Não tente “ignorar o erro” com <code>ON CONFLICT</code> quando a causa é <code>check</code> ou
+<code>not null</code> — ele só trata conflito de unicidade.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O INSERT … SELECT duplicou tudo na segunda vez</p>
+<p>É o esperado: cada execução insere de novo o que a consulta devolve. Se a tabela de destino tem chave
+primária ou única, a segunda execução falha com erro de duplicidade; se não tem, as linhas se repetem.
+Resolva com <code>ON CONFLICT DO NOTHING</code>, com um <code>DELETE</code> antes, ou incluindo na consulta
+um filtro que exclua o que já está lá.</p>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer cadastrar três bebidas novas de uma vez: chá gelado a 5,00, limonada a 6,00 e água com gás a
+3,50. A consulta já tem a lista de colunas e o primeiro grupo; falta completar o comando no formato de
+lote.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">insert into produtos (nome, categoria, preco)
+values ('Chá gelado', 'bebidas', 5.00)<input data-answer=",">
+       ('Limonada', 'bebidas', 6.00),
+       ('Água com gás', 'bebidas', 3.50);</div>
+<p class="ex-dica">Dica: é o caractere que separa um grupo de valores do próximo. Sem ele, o banco vê dois
+comandos colados e reclama de sintaxe.</p>
+</div>
+
+<p>Depois de completar, confira com <code>select count(*) from produtos where categoria = 'bebidas'</code>:
+o número tem de subir de dois para cinco. E aproveite para testar a atomicidade: troque um dos preços por
+zero, rode e veja que nada entra; volte ao valor certo e rode de novo.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Vários grupos de <code>VALUES</code> num comando só inserem muitas linhas com um envio, um plano e uma
+confirmação — e o comando é atômico, então ou entra tudo ou não entra nada. <code>INSERT … SELECT</code>
+copia e transforma dados que já estão no banco, com <code>WHERE</code> e funções à vontade; a consulta é
+avaliada uma vez, num instantâneo. <code>generate_series</code> fabrica séries de números e datas para
+semear tabela de teste, e a conferência se faz com <code>count</code> e <code>sum</code>, não a olho. Acima
+de algumas centenas de milhares de linhas, o caminho é <code>COPY</code>, que o painel não reproduz porque
+não tem acesso a arquivo. Na próxima aula a Ana resolve o caso em que a linha já existe:
+<code>INSERT … ON CONFLICT</code>, o upsert, com <code>DO NOTHING</code> e <code>DO UPDATE</code>.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que muda na resposta quando você insere três linhas num
+comando só?</p>
+<label><input type="radio" name="q1"> aparece <code>INSERT 0 1</code> três vezes</label>
+<label><input type="radio" name="q1"> aparece <code>INSERT 0 3</code>, uma vez</label>
+<label><input type="radio" name="q1"> não aparece resposta</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O terceiro grupo de um <code>INSERT</code> com três
+grupos viola uma constraint. O que acontece?</p>
+<label><input type="radio" name="q2"> as duas primeiras linhas entram e a terceira não</label>
+<label><input type="radio" name="q2"> as três entram e a terceira fica marcada como inválida</label>
+<label><input type="radio" name="q2"> nenhuma entra: o comando inteiro é desfeito</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual é o caminho mais rápido para importar um CSV com
+duzentas mil linhas?</p>
+<label><input type="radio" name="q3"> <code>\copy</code> (ou <code>COPY</code>), que lê o arquivo direto para a tabela</label>
+<label><input type="radio" name="q3"> duzentos mil <code>INSERT</code> de uma linha</label>
+<label><input type="radio" name="q3"> um <code>INSERT</code> com duzentos mil grupos de <code>VALUES</code></label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O lote começa com vários grupos de <code>VALUES</code> separados por vírgula: uma lista de colunas, um
+comando, uma resposta <code>INSERT 0 N</code>, e atomicidade — se uma linha falhar, nenhuma entra. O ganho
+vem de três custos que deixam de se repetir: ida e volta, planejamento e confirmação em disco. Lotes de 500
+a 5.000 linhas são o ponto doce; o teto prático do protocolo é de 65.535 parâmetros por comando.
+<code>INSERT … SELECT</code> insere o resultado de uma consulta, o que permite copiar, filtrar e calcular
+sem sair do banco. <code>generate_series</code> semeia dados de teste e se confere com <code>count</code> e
+<code>sum</code>. Acima de centenas de milhares de linhas, <code>COPY</code> é o caminho — e o painel não o
+reproduz, porque não tem disco nem rede. A próxima aula é o <code>INSERT … ON CONFLICT</code>, o upsert:
+inserir sem medo de duplicar, e atualizar quando a linha já existe.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

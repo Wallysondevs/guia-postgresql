@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Funções de texto | Guia PostgreSQL</title>
+<meta name="description" content="As funções de texto do PostgreSQL na prática: upper, lower, trim, length, substring, replace, split_part e position, com o banco da padaria respondendo.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Funções de <span class="hl">texto</span></h1>
+<p class="intro">A planilha que o fornecedor manda toda semana é uma bagunça: “&nbsp;PÃO FRANCÊS&nbsp;” com
+espaços nas pontas, “Bolo de fuba” sem acento, e-mails com maiúsculas no meio. A Ana já sabe guardar e
+consultar texto; agora ela precisa <em>arrumar</em> texto — mudar a caixa, aparar as pontas, recortar um
+pedaço, trocar um caractere e separar o que está antes do arroba. Tudo isso são funções de texto, e o
+PostgreSQL tem uma para cada tarefa. Nesta aula a Ana conhece as oito que resolvem quase tudo.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Como ler uma chamada de função: o nome, os argumentos e o resultado.</li>
+  <li><code>upper</code> e <code>lower</code> — e por que acento importa nessa história.</li>
+  <li><code>length</code> e a diferença entre caractere e byte.</li>
+  <li><code>trim</code>, <code>ltrim</code> e <code>rtrim</code>: as pontas do texto.</li>
+  <li><code>substring</code>, <code>replace</code>, <code>split_part</code> e <code>position</code>.</li>
+  <li>Como combinar funções para limpar um dado de verdade.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a planilha que chega torta</h2>
+
+<p>O arquivo vem do sistema do fornecedor, e o sistema do fornecedor tem vinte anos. Os nomes chegam em
+maiúsculas, algumas linhas têm espaço sobrando no começo e no fim, o acento de “fubá” virou “fuba” em metade
+delas, e o e-mail do contato vem com um espaço depois do arroba. Nada disso quebra o banco: o
+<code>varchar</code> aceita qualquer sequência de caracteres, inclusive espaços e letras maiúsculas.</p>
+
+<p>O problema aparece depois, na hora de comparar. <code>'PÃO FRANCÊS'</code> e <code>'Pão francês'</code> são
+textos diferentes para o banco, mesmo sendo o mesmo pão. Uma busca por igualdade não acha; um relatório conta
+dois produtos; uma junção entre tabelas perde linha. Quem trabalha com dados aprende cedo que metade da
+limpeza é de texto.</p>
+
+<p>A boa notícia é que essa limpeza não precisa ser feita à mão, linha por linha, em planilha. O SQL tem
+funções que transformam texto — e elas podem ser usadas no <code>SELECT</code>, no <code>WHERE</code>, no
+<code>UPDATE</code> e em qualquer lugar onde um valor caiba. É o mesmo raciocínio da conta
+<code>preco * 1.1</code>: em vez de calcular por fora, você pede ao banco para calcular na hora.</p>
+
+<h2>2. Função é verbo: como ler uma chamada</h2>
+
+<p>Uma função no SQL é uma palavra que faz alguma coisa com o que vem entre parênteses. O que vem entre
+parênteses se chama <em>argumento</em>; o resultado é um valor, do tipo que a função devolve. Ler
+<code>upper(nome)</code> é ler “pegue o valor de <code>nome</code> e devolva em maiúsculas”. O nome da função
+é o verbo; o argumento é o objeto da frase.</p>
+
+<p>A analogia da cozinha ajuda. A Ana tem utensílios: um que fatia, um que rala, um que aperta. Cada utensílio
+recebe um ingrediente e devolve outro. As funções de texto são assim: <code>trim</code> apara as pontas,
+<code>replace</code> troca um pedaço, <code>split_part</code> separa em pedaços. O ingrediente original não
+muda — o que muda é o que sai do utensílio, na hora.</p>
+
+<dl class="anatomy">
+<dt>upper</dt>
+<dd>O nome da função: transforma o texto em maiúsculas.</dd>
+<dt>(nome)</dt>
+<dd>O argumento: o valor que ela recebe. Pode ser uma coluna, um literal ou outra função.</dd>
+<dt>as grito</dt>
+<dd>O apelido do resultado. Sem ele, a coluna da resposta ganha o nome da função.</dd>
+<dt>'Pão'</dt>
+<dd>Um literal de texto: sempre entre aspas simples. Aspas duplas são para nomes de objeto.</dd>
+<dt>1</dt>
+<dd>Muitas funções contam a partir de 1 (e não de 0, como em linguagens de programação).</dd>
+<dt>null</dt>
+<dd>Se o argumento é nulo, quase toda função de texto devolve nulo. Nulo entra, nulo sai.</dd>
+</dl>
+
+<p>Repare que as funções podem ser aninhadas: <code>upper(trim(nome))</code> apara e depois sobe a caixa, na
+ordem de dentro para fora. E podem aparecer em qualquer lugar onde um valor caiba: na lista do
+<code>SELECT</code>, na condição do <code>WHERE</code>, no <code>SET</code> de um
+<code>UPDATE</code>. Isso é o que torna a limpeza poderosa — você descreve a transformação uma vez e ela vale
+para todas as linhas.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As oito funções desta aula</caption>
+<thead><tr><th>Função</th><th>O que devolve</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td><code>upper</code></td><td>o texto em maiúsculas</td><td><code>upper('pão')</code> → <code>PÃO</code></td></tr>
+<tr><td><code>lower</code></td><td>o texto em minúsculas</td><td><code>lower('PÃO')</code> → <code>pão</code></td></tr>
+<tr><td><code>trim</code></td><td>o texto sem espaços nas pontas</td><td><code>trim('  pão  ')</code> → <code>pão</code></td></tr>
+<tr><td><code>length</code></td><td>o número de caracteres</td><td><code>length('Pão')</code> → <code>3</code></td></tr>
+<tr><td><code>substring</code></td><td>um pedaço do texto</td><td><code>substring('Pão francês', 1, 3)</code> → <code>Pão</code></td></tr>
+<tr><td><code>replace</code></td><td>o texto com um pedaço trocado</td><td><code>replace('a b', ' ', '_')</code> → <code>a_b</code></td></tr>
+<tr><td><code>split_part</code></td><td>um pedaço entre separadores</td><td><code>split_part('ana@loja.test', '@', 1)</code> → <code>ana</code></td></tr>
+<tr><td><code>position</code></td><td>a posição de um trecho (0 se não achar)</td><td><code>position('@' in 'ana@loja.test')</code> → <code>4</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>3. upper e lower: a caixa da letra</h2>
+
+<p><code>upper</code> sobe a caixa, <code>lower</code> desce. Parece bobo, e é uma das funções mais usadas do
+SQL — porque é a maneira mais simples de comparar textos que deveriam ser iguais mas foram digitados com
+maiúsculas diferentes. O banco compara caractere por caractere: <code>'Pão'</code> e <code>'pão'</code> não
+são o mesmo valor, e nenhuma configuração muda isso.</p>
+
+<p>Com acento, a função continua funcionando: <code>upper('pão francês')</code> devolve
+<code>PÃO FRANCÊS</code>, com o <code>Ã</code> e o <code>Ê</code> certos. O PostgreSQL usa a configuração de
+idioma do banco (o <em>collation</em>) para saber o que é maiúscula em cada alfabeto — por isso é bom criar o
+banco com o locale certo. Em banco configurado errado, o acento pode não subir; é raro, mas é o tipo de coisa
+que faz você duvidar da própria consulta.</p>
+
+<p>A caixa abaixo mostra o problema na prática. A busca procura o pão em maiúsculas, e a tabela guarda em
+minúsculas com inicial maiúscula. Rode, veja que não volta nada, e conserte a comparação.</p>
+
+<div class="trypg" data-goal="texto:Pão francês">
+  <p class="try-task">Faça a consulta achar o pão, sem mudar o dado gravado: compare os dois lados em
+  maiúsculas. O painel tem de mostrar a linha <code>Pão francês</code>.</p>
+<pre class="sql">select nome from produtos
+where nome = 'PÃO FRANCÊS';</pre>
+<pre class="out">
+nome
+----
+(0 rows)
+</pre>
+<pre class="solucao">select nome from produtos
+where upper(nome) = upper('pão francês');</pre>
+</div>
+
+<p>A primeira versão devolve zero linhas. A segunda devolve uma: <code>Pão francês</code>. O que mudou não foi
+o dado, foi a comparação — os dois lados passaram pela mesma transformação antes de serem comparados, então a
+diferença de caixa deixou de importar.</p>
+
+<p>Para busca em texto livre, existe uma ferramenta específica: o <code>ILIKE</code>, que compara sem
+diferenciar maiúsculas e aceita curingas. Ele é o assunto da aula de <code>LIKE</code> e
+<code>ILIKE</code>. O <code>upper</code> continua útil quando você precisa <em>gravar</em> ou
+<em>devolver</em> o texto normalizado — em etiqueta, em relatório, em chave de comparação. Um aviso que fica
+para a aula de índices: envolver a coluna em <code>upper()</code> no <code>WHERE</code> costuma impedir o uso
+do índice comum; a solução é criar um índice de expressão, que é exatamente para isso que ele existe.</p>
+
+<h2>4. length e octet_length: letras e bytes</h2>
+
+<p><code>length</code> conta caracteres. <code>octet_length</code> conta bytes. Em texto sem acento, os dois
+números são iguais; com acento, não — porque cada letra acentuada ocupa mais de um byte na codificação UTF-8,
+que é a que o PostgreSQL usa por padrão.</p>
+
+<pre class="term">loja=# select length('Pão francês') as letras, octet_length('Pão francês') as bytes;
+letras | bytes
+-------+------
+    11 |    13
+(1 row)</pre>
+
+<p>Onze letras e treze bytes: o <code>ã</code> e o <code>ê</code> ocupam dois bytes cada. Isso importa por dois
+motivos. O primeiro é o limite de tamanho: um <code>varchar(10)</code> aceita dez <em>caracteres</em>, não dez
+bytes, então “Pão francês” cabe em <code>varchar(11)</code> e ocupa 13 bytes no disco. O segundo é a validação
+de formulário: quem conta bytes e promete “até vinte caracteres” corta o nome de metade dos clientes.</p>
+
+<p>Também existe <code>length</code> aplicado a <code>trim</code>, e aí a conta muda: <code>length(trim('  pão
+  '))</code> devolve 3, porque os espaços das pontas saíram antes da contagem. A ordem das funções é a ordem
+dos parênteses, de dentro para fora — e a diferença entre <code>length(trim(x))</code> e
+<code>trim(length(x))</code> é o tipo de erro que o banco recusa na hora, porque um espera texto e o outro
+espera número.</p>
+
+<h2>5. trim: a sujeira nas pontas</h2>
+
+<p>Quem cola dado de planilha conhece: espaço antes, espaço depois, espaço invisível que ninguém vê na tela.
+O <code>trim</code> remove esses espaços das duas pontas — e só das pontas, nunca do meio. “Pão de queijo” com
+espaços nas pontas vira “Pão de queijo”; o espaço entre as palavras continua lá, porque ele é parte do
+nome.</p>
+
+<p>Existem três formas. <code>trim(texto)</code> apara os dois lados. <code>ltrim(texto)</code> apara só a
+esquerda (<em>left</em>), e <code>rtrim(texto)</code> só a direita. E existe a forma completa,
+<code>trim(both 'x' from texto)</code>, que apara um caractere escolhido em vez de espaço — útil quando o
+sistema antigo preenche com zero ou com ponto.</p>
+
+<p>O <code>trim</code> é uma das poucas funções desta aula que vale a pena usar na <em>gravação</em>, e não
+só na leitura. Cada consulta que compara nome precisa lembrar de aparar; se o dado já está aparado no banco, a
+comparação fica simples e o índice funciona. Em carga de planilha, a receita é
+<code>insert … values (trim($1), …)</code> — apara na entrada, uma vez, em vez de aparar em toda leitura, para
+sempre. O mesmo raciocínio vale para a caixa: normalizar na entrada evita <code>upper</code> em cada
+<code>where</code>.</p>
+
+<p>Um detalhe que confunde: o <code>trim</code> não remove tabulação nem quebra de linha por padrão; ele remove
+o espaço comum. Se o dado vier com <code>\t</code> ou <code>\n</code>, é preciso dizer isso à função ou
+limpar com <code>replace</code>. E, como toda função de texto, <code>trim(null)</code> é
+<code>null</code>: nulo entra, nulo sai, sem erro.</p>
+
+<h2>6. substring: recortando pedaços</h2>
+
+<p><code>substring</code> devolve um pedaço do texto. Ela recebe três informações: o texto, a posição inicial e
+quantos caracteres pegar. A posição começa em 1 — a primeira letra é a posição 1, não 0. Quem vem de
+linguagem de programação erra isso na primeira vez.</p>
+
+<p>Há duas sintaxes equivalentes. A forma com <code>from</code> e <code>for</code> é a mais legível:
+<code>substring(nome from 1 for 3)</code> lê “do caractere 1, por 3 caracteres”. A forma com vírgulas faz o
+mesmo: <code>substring(nome, 1, 3)</code>. As duas devolvem “Pão” para “Pão francês”. Se você omitir o
+“quantos”, a função pega do ponto inicial até o fim.</p>
+
+<p>Uma aplicação comum na padaria: mostrar o nome curto na etiqueta da prateleira. O nome inteiro não cabe,
+então a etiqueta usa <code>substring(nome, 1, 12)</code> e, se o nome for maior que isso, acrescenta reticências
+com um <code>case when</code> — que é assunto de outra aula. O importante é que o recorte é calculado na hora
+da consulta, sem coluna extra na tabela e sem dado duplicado.</p>
+
+<p>Três comportamentos que valem saber. Posição negativa conta a partir do fim do texto (raro, mas existe).
+Pedir mais caracteres do que existem devolve o que existe, sem erro. E o resultado de
+<code>substring('Pão francês', 1, 4)</code> é <code>Pão&nbsp;</code> — quatro caracteres, incluindo o espaço.
+Esse espaço costuma aparecer em relatório e ninguém entende de onde veio.</p>
+
+<h2>7. replace: trocando pedaços</h2>
+
+<p><code>replace(texto, de, para)</code> troca <em>todas</em> as ocorrências do trecho “de” pelo trecho “para”.
+Para “Pão de queijo”, <code>replace(nome, ' ', '_')</code> devolve <code>Pão_de_queijo</code>: os dois espaços
+foram trocados, não só o primeiro. Se o trecho procurado não existir, o texto volta igual — sem erro e sem
+aviso.</p>
+
+<p>É a função da faxina. Trocar espaço por sublinhado para virar nome de arquivo. Trocar aspas por nada.
+Trocar “&nbsp;” (espaço especial colado da web) por espaço comum. Trocar um caractere acentuado por outro
+quando o sistema de destino não aceita acento — embora, nesse caso, seja melhor resolver o acento na origem do
+que sair trocando letra por letra.</p>
+
+<div class="trypg" data-goal="texto:Bolo De Fubá;;texto:Bolo_de_fubá">
+  <p class="try-task">Mostre o nome do bolo de três jeitos: aparado, com iniciais maiúsculas
+  (<code>initcap</code>) e com sublinhado no lugar do espaço. O painel tem de mostrar
+  <code>Bolo De Fubá</code> e <code>Bolo_de_fubá</code>.</p>
+<pre class="sql">select nome from produtos
+where id = 3;</pre>
+<pre class="out">
+nome
+------------
+Bolo de fubá
+(1 row)
+</pre>
+<pre class="solucao">select nome,
+  trim(nome) as limpo,
+  initcap(nome) as bonito,
+  replace(nome, ' ', '_') as arquivo
+from produtos where id = 3;</pre>
+</div>
+
+<p>O resultado tem quatro colunas e uma linha só. <code>trim</code> não muda nada (o nome já está limpo),
+<code>initcap</code> sobe a inicial de cada palavra — e é aí que aparece a diferença entre limpar e enfeitar:
+“Bolo De Fubá” fica estranho para quem escreve em português, porque preposição não vai em maiúscula. E
+<code>replace</code> produz o nome de arquivo.</p>
+
+<p>Repare que <code>initcap</code> não estava na lista das oito funções e apareceu de brinde. Ela é prima do
+<code>upper</code> e do <code>lower</code> e serve para nome próprio. Só não use em texto que já está certo:
+“Pão de queijo” viraria “Pão De Queijo”, e a padaria vende “pão de queijo”, com minúscula.</p>
+
+<h2>8. split_part e position: separando e localizando</h2>
+
+<p><code>split_part(texto, separador, posição)</code> corta o texto pelo separador e devolve o pedaço da
+posição pedida. É a função do e-mail: separando por <code>@</code>, o pedaço 1 é o usuário e o pedaço 2 é o
+domínio. Ela também serve para data escrita como texto, para código de produto com hífen, para qualquer coisa
+que tenha um separador claro.</p>
+
+<p><code>position(trecho in texto)</code> devolve a posição do trecho dentro do texto, contando a partir de 1.
+Se o trecho não existir, devolve 0 — não devolve nulo, o que é uma diferença importante para quem usa o
+resultado em condição. Ela responde “o arroba está na posição 4”; combinada com <code>substring</code>, dá
+para recortar do arroba até o fim.</p>
+
+<div class="trypg" data-goal="texto:usuario;;texto:ana;;texto:loja.test">
+  <p class="try-task">Separe o e-mail dos clientes em usuário (antes do <code>@</code>) e domínio (depois).
+  O painel tem de mostrar as colunas <code>usuario</code> e <code>dominio</code>, com <code>ana</code> e
+  <code>loja.test</code>.</p>
+<pre class="sql">select email from clientes
+order by id;</pre>
+<pre class="out">
+email
+--------------
+ana@loja.test
+bia@loja.test
+caio@loja.test
+(3 rows)
+</pre>
+<pre class="solucao">select
+  split_part(email, '@', 1)
+    as usuario,
+  split_part(email, '@', 2)
+    as dominio
+from clientes order by id;</pre>
+</div>
+
+<p>Três linhas, duas colunas novas, e nada foi gravado: a separação acontece só na hora da consulta. Isso é
+proposital — o e-mail continua inteiro na tabela, porque ele é o dado de contato; usuário e domínio são
+leituras que você faz quando precisa.</p>
+
+<p>Os casos de borda são onde a função mostra o que é. Pedir a posição 9 de um e-mail que só tem dois pedaços
+devolve texto vazio, não erro; procurar um trecho que não existe devolve 0. É o que a sessão abaixo mostra,
+junto com as duas funções de caixa trabalhando em literal:</p>
+
+<pre class="term">loja=# select split_part('ana@loja.test', '@', 9) as nono, position('xyz' in 'ana@loja.test') as achou, upper('pão') as grito, initcap('pão de queijo') as bonito;
+nono | achou | grito | bonito
+-----+-------+-------+--------------
+     |     0 | PÃO   | Pão De Queijo
+(1 row)</pre>
+
+<p>Guarde a diferença entre vazio e nulo, porque ela volta na próxima aula. A posição 9 devolveu texto vazio
+(<code>''</code>), que é diferente de <code>null</code>: vazio é um valor de comprimento zero; nulo é a
+ausência de valor. Em <code>where</code>, os dois se comportam de maneiras diferentes — e é aí que a
+concatenação e o <code>coalesce</code> entram.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A carga que duplicou o catálogo</p>
+<p>A planilha trouxe “PÃO FRANCÊS” e o banco já tinha “Pão francês”. A carga inseriu sem comparar, e a padaria
+passou a ter dois produtos iguais com preços diferentes. A correção não é só limpar: é comparar com
+<code>upper(trim(nome))</code> dos dois lados e, antes de inserir, verificar se já existe. Limpeza de dado
+sem comparação normalizada é meia limpeza.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório com espaço no fim</p>
+<p>Um relatório em CSV saiu com uma coluna desalinhada: o nome do produto tinha um espaço no fim, herdado da
+carga antiga. O importador do outro sistema cortava a última letra de cada linha. O conserto foi um
+<code>update produtos set nome = trim(nome)</code> — e, dali em diante, <code>trim</code> na entrada, antes de
+gravar. Aparar na gravação é mais barato que aparar em cada leitura.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O código de produto que virou três colunas</p>
+<p>O fornecedor manda o código como <code>PAD-001-2026</code>: categoria, número e ano. Em vez de guardar três
+colunas, a Ana guarda o código inteiro e separa quando precisa, com
+<code>split_part(codigo, '-', 2)</code>. Funciona enquanto o formato não mudar — e o dia em que mudar, é o
+<code>split_part</code> que denuncia, devolvendo pedaço vazio ou torto. Formato em texto é promessa, não
+garantia.</p>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada função devolve nos casos de borda</caption>
+<thead><tr><th>Situação</th><th>Resultado</th><th>Consequência</th></tr></thead>
+<tbody>
+<tr><td><code>trim(null)</code></td><td><code>null</code></td><td>não é erro; o nulo atravessa a função</td></tr>
+<tr><td><code>substring(x, 1, 99)</code></td><td>o texto inteiro</td><td>pedir demais não quebra nada</td></tr>
+<tr><td><code>split_part(x, '@', 9)</code></td><td>texto vazio</td><td>vazio não é nulo; cuidado nas comparações</td></tr>
+<tr><td><code>position('x' in y)</code> sem achar</td><td><code>0</code></td><td>serve de teste; não devolve nulo</td></tr>
+<tr><td><code>replace(x, 'z', 'y')</code> sem achar</td><td>o texto igual</td><td>troca silenciosa, sem aviso</td></tr>
+<tr><td><code>length('')</code></td><td><code>0</code></td><td>texto vazio tem comprimento zero, e não nulo</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual é a diferença entre <code>length</code> e
+<code>octet_length</code>?</p>
+<label><input type="radio" name="q1"> nenhuma; são apelidos da mesma função</label>
+<label><input type="radio" name="q1"> <code>length</code> conta caracteres; <code>octet_length</code> conta
+bytes</label>
+<label><input type="radio" name="q1"> <code>length</code> conta letras; <code>octet_length</code> conta
+palavras</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>split_part('ana@loja.test', '@', 2)</code>
+devolve?</p>
+<label><input type="radio" name="q2"> <code>ana</code></label>
+<label><input type="radio" name="q2"> o número 2</label>
+<label><input type="radio" name="q2"> <code>loja.test</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que <code>substring('Pão francês', 1, 4)</code> devolve
+“Pão” com um espaço no fim?</p>
+<label><input type="radio" name="q3"> porque o quarto caractere é o espaço entre as palavras</label>
+<label><input type="radio" name="q3"> porque a função sempre acrescenta um espaço</label>
+<label><input type="radio" name="q3"> porque o acento ocupa duas posições</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select nome from produtos
+where <input data-answer="upper">(nome) =
+  upper('pão francês');</div>
+<p class="ex-dica">Dica: é a função que sobe a caixa das letras, usada nos dois lados para a comparação não
+depender de maiúscula e minúscula.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Função de texto recebe um valor e devolve outro: <code>upper</code> e <code>lower</code> mudam a caixa,
+<code>trim</code> e as variantes aparam as pontas, <code>length</code> conta caracteres (e
+<code>octet_length</code>, bytes), <code>substring</code> recorta, <code>replace</code> troca todas as
+ocorrências, <code>split_part</code> separa por um delimitador e <code>position</code> localiza um trecho.</p>
+
+<p>As funções podem ser aninhadas e usadas em qualquer lugar onde um valor caiba — no <code>SELECT</code>, no
+<code>WHERE</code>, no <code>SET</code>. Elas não mudam o dado gravado: transformam o resultado da consulta. Se
+a limpeza precisa ser permanente, é um <code>UPDATE</code> com a função no <code>SET</code>.</p>
+
+<p>Os casos de borda são a parte prática: nulo atravessa, pedir demais devolve o que existe, posição que não
+existe devolve 0, separador inexistente devolve vazio. Vazio e nulo são coisas diferentes — e essa diferença é
+o começo da próxima aula, sobre concatenação e <code>coalesce</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

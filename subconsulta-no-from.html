@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subconsulta no FROM | Guia PostgreSQL</title>
+<meta name="description" content="Subconsulta no FROM no PostgreSQL: a tabela derivada, o alias, como agregar antes de filtrar e quando vale materializar a conta antes de juntar.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Subconsulta no <span class="hl">FROM</span></h1>
+<p class="intro">A Ana precisa do número de pedidos por cliente e, junto, o nome de cada um. O número está numa
+tabela, o nome está em outra, e a conta precisa acontecer antes da junção — senão o agrupamento se perde. A
+solução é a <strong>subconsulta no <code>from</code></strong>: uma consulta inteira que, para a consulta de fora,
+é uma tabela como qualquer outra. Nesta aula a Ana aprende a dar nome a essa tabela, a qualificar as colunas e a
+decidir quando vale a pena fazer a conta antes.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma tabela derivada e por que ela existe.</li>
+  <li>Por que dar alias — e o que muda quando as colunas se repetem.</li>
+  <li>Agregar dentro e filtrar fora: a ordem que resolve.</li>
+  <li>Juntar a derivada com a tabela principal pela chave certa.</li>
+  <li>O que fazer quando a mesma derivada é necessária duas vezes.</li>
+  <li>O que o planejador faz com ela e quando a conta custa caro.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a conta que vem antes</h2>
+
+<p>O relatório que a Ana quer tem duas colunas: o nome do cliente e quantos pedidos ele fez. Contar pedidos é
+fácil — <code>select cliente_id, count(*) from pedidos group by cliente_id</code>. Trazer o nome também é fácil
+— <code>select nome from clientes</code>. O problema é juntar as duas coisas sem estragar a contagem.</p>
+
+<p>Se ela juntar primeiro e agrupar depois, a conta muda de sentido: o <code>join</code> multiplica as linhas de
+<code>clientes</code> pelos pedidos, e o <code>count(*)</code> passa a contar linhas da junção, não pedidos. Se
+ela agrupar primeiro e juntar depois, cada linha de <code>clientes</code> encontra uma linha só do resultado
+agrupado — e a conta fica certa.</p>
+
+<p>“Agrupar primeiro” é exatamente o que a subconsulta no <code>from</code> faz. Ela é uma consulta completa,
+entre parênteses, no lugar onde iria o nome de uma tabela. O banco executa essa consulta, guarda o resultado como
+se fosse uma tabela temporária e usa essa tabela na consulta de fora.</p>
+
+<p>A analogia: a Ana não pede ao padeiro “me dá a lista de clientes e, para cada um, conte os pedidos” — ela
+pede primeiro o resumo do caderno (quantos pedidos por cliente), depois cruza esse resumo com a lista de nomes.
+A tabela derivada é esse resumo, escrito na hora e usado só naquela consulta.</p>
+
+<h2>2. O que é uma tabela derivada</h2>
+
+<p>Tabela derivada é o nome técnico da subconsulta no <code>from</code>. Ela funciona como uma tabela de
+verdade: tem colunas, tem linhas, pode ser juntada, filtrada e ordenada. A diferença é que ela não existe no
+banco — é o resultado de uma consulta, calculado na hora e descartado no fim.</p>
+
+<p>A forma é simples: parênteses, a consulta, e um nome depois. O nome é o <em>alias</em>, e é por ele que a
+consulta de fora se refere às colunas:</p>
+
+<pre class="file" data-file="resumo.sql">select c.nome, t.qtd
+from clientes c
+join (select cliente_id, count(*) as qtd
+      from pedidos
+      group by cliente_id) t
+  on t.cliente_id = c.id
+order by c.id;</pre>
+
+<p>Leia de dentro para fora. A subconsulta conta os pedidos por cliente e devolve duas colunas:
+<code>cliente_id</code> e <code>qtd</code>. O nome <code>t</code> transforma esse resultado numa tabela
+temporária. A consulta de fora junta <code>clientes c</code> com <code>t</code> pela coluna
+<code>cliente_id</code> — e o resultado são três linhas, com 2, 1 e 1 pedidos.</p>
+
+<p>Três coisas importantes sobre esse desenho. Primeiro: a subconsulta é avaliada como um todo; ela não
+“conversa” com a consulta de fora. Segundo: as colunas que ela devolve são as únicas que existem em
+<code>t</code> — pedir <code>t.nome</code> dá erro se <code>nome</code> não estava na lista de dentro. Terceiro:
+o alias não é decoração; sem ele, você não tem como escrever <code>t.qtd</code>.</p>
+
+<dl class="anatomy">
+<dt>tabela derivada</dt>
+<dd>O nome técnico da subconsulta no <code>from</code>: uma consulta completa que, para a consulta de fora,
+funciona como uma tabela temporária, criada e descartada na mesma execução.</dd>
+<dt>alias</dt>
+<dd>O nome que vem depois do parênteses (<code>) t</code>). É o endereço da tabela derivada: sem ele você não
+escreve <code>t.coluna</code>, e as colunas repetidas viram ambíguas.</dd>
+<dt>colunas</dt>
+<dd>As únicas que a subconsulta devolveu. Pedir <code>t.nome</code> quando o <code>select</code> de dentro não
+tem <code>nome</code> dá <code>column "nome" does not exist</code>.</dd>
+<dt><code>group by</code> dentro</dt>
+<dd>O agrupamento acontece na subconsulta, antes da junção. É isso que faz a conta ficar certa: uma linha por
+cliente, e não uma linha por pedido.</dd>
+<dt><code>on</code> da junção</dt>
+<dd>A condição que liga a derivada à tabela de fora (<code>on t.cliente_id = c.id</code>). Sem ela — ou com
+<code>on true</code> — o resultado multiplica linhas.</dd>
+<dt>materialização</dt>
+<dd>Quando o planejador calcula a derivada uma vez e guarda o resultado, em vez de desmontá-la na consulta de
+fora. Aparece no <code>explain</code> como um nó separado.</dd>
+</dl>
+
+<h2>3. O alias, e a mensagem que ele evita</h2>
+
+<p>No PostgreSQL 19, uma subconsulta no <code>from</code> pode ficar sem alias — o servidor aceita e usa um
+nome interno. Em versões mais antigas, a mesma consulta é recusada com
+<code>ERROR: subquery in FROM must have an alias</code>. Mas o motivo de dar nome não é só compatibilidade:
+sem alias, você não consegue qualificar as colunas, e é aí que aparecem os erros difíceis.</p>
+
+<pre class="term">loja=# select nome from (select nome from clientes) a,
+loja-#                  (select nome from produtos) b;
+ERROR:  column reference "nome" is ambiguous
+LINE 1: select nome from (select nome from clientes) a,
+               ^</pre>
+
+<p>“Referência à coluna nome é ambígua” quer dizer que o banco encontrou duas colunas com esse nome e não tem
+como escolher. A solução é dizer de qual tabela você está falando: <code>a.nome</code> ou <code>b.nome</code>.
+Com alias, isso é fácil; sem alias, seria impossível — e o erro seria o mesmo, só que sem saída.</p>
+
+<div class="trypg" data-goal="texto:(12 rows);;texto:produto">
+  <p class="try-task">A consulta falha porque as duas tabelas têm uma coluna <code>nome</code>. Qualifique as
+  duas e dê o apelido <code>produto</code> para a segunda.</p>
+<pre class="sql">select nome
+from clientes c
+join (select nome from produtos) t
+  on true
+order by nome;</pre>
+<pre class="out">
+ERROR:  column reference "nome" is ambiguous
+LINE 1: select nome
+               ^
+</pre>
+  <pre class="solucao">select c.nome, t.nome as produto
+from clientes c
+join (select nome from produtos) t
+  on true
+order by c.nome, t.nome;</pre>
+</div>
+
+<p>O resultado tem doze linhas — três clientes vezes quatro produtos —, porque a junção é com <code>on
+true</code>, sem condição. Isso é o que se chama de produto cartesiano, e aqui ele é só um exemplo de leitura:
+na prática, você quase nunca quer <code>on true</code>; quer uma condição que ligue as duas tabelas por uma
+chave.</p>
+
+<p>Repare que a coluna calculada ganhou o nome de fora, <code>produto</code>, por causa do <code>as</code>. Sem
+ele, a coluna se chamaria <code>nome</code> de novo, e o cabeçalho teria duas colunas iguais — legal para o
+banco, confuso para quem lê.</p>
+
+<h2>4. Agregar dentro, filtrar fora</h2>
+
+<p>Uma das vantagens da tabela derivada é poder filtrar pelo resultado de uma agregação. O
+<code>where</code> não aceita <code>sum()</code> nem <code>count()</code> — ele roda antes do agrupamento —, e é
+por isso que existe o <code>having</code>. Mas há casos em que o filtro precisa acontecer depois de a conta
+estar pronta e pronta para ser usada por outra consulta; aí a derivada é o lugar.</p>
+
+<div class="trypg" data-goal="texto:212;;texto:(1 row)">
+  <p class="try-task">A lista mostra as duas categorias. Filtre, na consulta de fora, só as que passam de 150
+  unidades em estoque.</p>
+<pre class="sql">select categoria, unidades
+from (select categoria,
+             sum(estoque) as unidades
+      from produtos
+      group by categoria) t
+order by categoria;</pre>
+<pre class="out">
+categoria | unidades
+----------+---------
+bebidas   |      120
+padaria   |      212
+(2 rows)
+</pre>
+  <pre class="solucao">select categoria, unidades
+from (select categoria,
+             sum(estoque) as unidades
+      from produtos
+      group by categoria) t
+where t.unidades &gt; 150
+order by categoria;</pre>
+</div>
+
+<p>O filtro virou <code>where t.unidades &gt; 150</code>, na consulta de fora. Se ele fosse escrito dentro, como
+<code>where sum(estoque) &gt; 150</code>, o banco recusaria: agregação não entra no <code>where</code>. A
+alternativa clássica é o <code>having</code>, que faz a mesma coisa quando o agrupamento é o da consulta
+principal. A derivada ganha quando o resultado agregado precisa ser juntado com outra tabela ou reutilizado.</p>
+
+<p>Vale notar a diferença de nomes: dentro da subconsulta a coluna se chama <code>unidades</code> por causa do
+<code>as</code>; fora, ela é <code>t.unidades</code>. O alias da tabela e o alias da coluna trabalham juntos —
+um dá o endereço, o outro dá o nome.</p>
+
+<h2>5. Juntar a derivada com a tabela principal</h2>
+
+<p>Agora o caso que a Ana realmente precisa: contar pedidos por cliente e mostrar o nome. A derivada faz a
+conta; a junção traz o nome. O segredo é a condição de junção — ela tem de ligar a chave da derivada à chave da
+tabela principal, e não pode ser <code>on true</code>.</p>
+
+<div class="trypg" data-goal="texto:Ana;;texto:(1 row)">
+  <p class="try-task">A junção não tem condição e todo cliente aparece com 4 pedidos. Ligue a derivada à tabela
+  de clientes pela chave e mostre só quem tem mais de um pedido.</p>
+<pre class="sql">select c.nome, t.qtd
+from clientes c
+join (select count(*) as qtd
+      from pedidos) t on true
+order by c.id;</pre>
+<pre class="out">
+nome | qtd
+-----+----
+Ana  |   4
+Bia  |   4
+Caio |   4
+(3 rows)
+</pre>
+  <pre class="solucao">select c.nome, t.qtd
+from clientes c
+join (select cliente_id,
+             count(*) as qtd
+      from pedidos
+      group by cliente_id) t
+  on t.cliente_id = c.id
+where t.qtd &gt; 1
+order by c.id;</pre>
+</div>
+
+<p>Sem o <code>group by</code> dentro, a derivada devolve uma linha só (o total de pedidos do banco) e a junção
+com <code>on true</code> repete esse total para cada cliente. Com o agrupamento e a condição certa, cada cliente
+encontra a sua linha — e o filtro <code>t.qtd &gt; 1</code> deixa só a Ana, que é a única com dois pedidos.</p>
+
+<p>Essa é a diferença entre “o total de pedidos” e “o total de pedidos por cliente”. A palavra
+<code>group by</code> é o que transforma um no outro, e ela precisa estar <em>dentro</em> da derivada, porque é
+o resultado agrupado que a consulta de fora consome. Colocar o <code>group by</code> fora, na consulta
+principal, mudaria a granularidade do resultado inteiro.</p>
+
+<h2>6. Quando a derivada precisa ser repetida</h2>
+
+<p>A tabela derivada vive só naquele <code>from</code>. Se a mesma conta for necessária duas vezes na mesma
+consulta — por exemplo, para comparar cada cliente com o maior gasto —, você tem duas opções: repetir a
+subconsulta inteira ou dar um nome à conta.</p>
+
+<p>Repetir funciona, mas custa leitura e manutenção: são dois blocos iguais, e no dia em que a regra mudar,
+alguém vai esquecer de mudar um deles. É para isso que existe a CTE, que dá nome a uma consulta no começo do
+comando e permite usá-la quantas vezes quiser. A sintaxe muda pouco, e a diferença de legibilidade é grande.</p>
+
+<pre class="file" data-file="duas_vezes.sql">-- com a derivada repetida
+select c.nome, t.total
+from clientes c
+join (select cliente_id, sum(total) as total
+      from pedidos group by cliente_id) t
+  on t.cliente_id = c.id
+where t.total = (select max(total)
+                 from (select cliente_id, sum(total) as total
+                       from pedidos group by cliente_id) x);</pre>
+
+<p>A consulta acima compara cada total com o maior total de todos os clientes. Funciona, mas a mesma conta
+aparece duas vezes, com dois apelidos diferentes (<code>t</code> e <code>x</code>). Na aula de CTE, a Ana
+reescreve isso com <code>with</code> e a consulta cai pela metade.</p>
+
+<p>Há também o caso do alias repetido, que o banco recusa na hora. Dois <code>from</code> com o mesmo nome, no
+mesmo nível, produzem <code>ERROR: table name "p" specified more than once</code>. O conserto é dar nomes
+diferentes — e é mais um motivo para escolher aliases com cuidado: nomes genéricos como <code>t</code> e
+<code>x</code> ajudam enquanto são poucos; quando a consulta cresce, vale nomear pelo conteúdo
+(<code>gastos</code>, <code>contagem</code>).</p>
+
+<h2>7. O que o planejador faz com ela</h2>
+
+<p>Uma dúvida comum: a subconsulta no <code>from</code> é executada uma vez só? A resposta é “depende do plano”.
+Em geral, o PostgreSQL <em>desmonta</em> a derivada e junta as duas consultas num plano só — é o que se chama de
+<em>pull-up</em>. Quando isso acontece, a tabela derivada não custa nada além da consulta equivalente escrita
+com <code>join</code> direto.</p>
+
+<p>Há casos em que o planejador <strong>materializa</strong> a derivada: quando ela tem agregação, <code>limit</code>
+ou <code>distinct</code>, ou quando ele estima que vale a pena calcular o resultado uma vez e reusar. É aí que a
+conta é feita de verdade, guardada em memória e consumida depois. Para saber o que aconteceu na sua consulta, o
+caminho é o <code>explain</code>: se você vê um nó separado com <code>Subquery Scan</code> ou um
+<code>Aggregate</code> abaixo da junção, a derivada foi mantida; se vê só as tabelas juntas, ela foi
+desmontada.</p>
+
+<p>Um erro de alias que aparece no meio disso é fácil de reconhecer. Quando dois <code>from</code> do mesmo
+nível usam o mesmo nome, o banco não sabe a qual você se refere e para:</p>
+
+<pre class="term">loja=# select * from (select id from pedidos) p,
+loja-#                  (select id from pedidos) p;
+ERROR:  table name "p" specified more than once</pre>
+
+<p>A mensagem é curta e literal: “nome de tabela p especificado mais de uma vez”. O conserto é dar nomes
+diferentes — e, de preferência, nomes que digam alguma coisa.</p>
+
+<p>A consequência prática é tranquilizadora: escrever com derivada não é “mais lento” por definição. O custo
+está na conta que você pediu — agrupar, ordenar, calcular —, não no parênteses. E o ganho é de clareza: a conta
+fica num lugar só, com nome, em vez de espalhada pelo <code>select</code>.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A contagem que dava 4 para todo mundo</p>
+<p>O relatório de pedidos por cliente mostrava o mesmo número em todas as linhas. A derivada contava a tabela
+inteira, sem <code>group by</code>, e a junção usava <code>on true</code>. O conserto foi agrupar dentro e
+juntar pela chave. O sintoma é sempre o mesmo: número repetido é sinal de conta feita no lugar errado.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A coluna ambígua que travou o deploy</p>
+<p>Duas tabelas com <code>nome</code> e uma consulta sem qualificação produziram
+<code>column reference "nome" is ambiguous</code>. Como a consulta estava dentro de uma view, o erro só apareceu
+quando alguém a consultou em produção. Qualificar sempre — e dar alias a toda derivada — é o hábito que evita o
+problema.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O filtro no lugar errado</p>
+<p>A Ana tentou filtrar o total agregado no <code>where</code> e recebeu
+<code>aggregate functions are not allowed in WHERE</code>. A saída foi filtrar fora, na consulta que lê a
+derivada. O <code>having</code> também resolveria, mas a derivada era necessária de qualquer forma para juntar
+com a tabela de clientes.</p>
+</div>
+
+<h2>9. As duas tabelas de referência</h2>
+
+<p>A primeira compara a derivada com as outras formas de guardar uma consulta. A segunda reúne as mensagens que
+aparecem quando algo dá errado.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde guardar uma consulta</caption>
+<thead><tr><th>Forma</th><th>Vive</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td>subconsulta escalar</td><td>dentro de uma expressão</td><td>um valor por linha</td></tr>
+<tr><td>tabela derivada</td><td>no <code>from</code> da consulta</td><td>uma conta que vira tabela para juntar ou filtrar</td></tr>
+<tr><td>CTE (<code>with</code>)</td><td>no começo do comando</td><td>a mesma conta usada duas vezes, ou consulta longa</td></tr>
+<tr><td>view</td><td>no banco, com nome</td><td>consulta reaproveitada por várias pessoas e comandos</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros comuns com derivadas</caption>
+<thead><tr><th>Mensagem</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>column reference "nome" is ambiguous</code></td><td>duas tabelas do <code>from</code> com a mesma coluna</td><td>qualificar: <code>a.nome</code></td></tr>
+<tr><td><code>table name "p" specified more than once</code></td><td>dois aliases iguais no mesmo nível</td><td>renomear um deles</td></tr>
+<tr><td><code>column "qtd" does not exist</code></td><td>a derivada não devolveu essa coluna</td><td>acrescentar a coluna (ou o <code>as</code>) dentro</td></tr>
+<tr><td><code>aggregate functions are not allowed in WHERE</code></td><td>filtro por <code>sum</code>/<code>count</code> no <code>where</code></td><td>usar <code>having</code> ou filtrar fora da derivada</td></tr>
+<tr><td><code>subquery in FROM must have an alias</code></td><td>servidor antigo e derivada sem nome</td><td>dar alias sempre</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A terceira linha é a mais traiçoeira, porque o erro aparece na consulta de fora e a causa está na de dentro.
+Quando o banco disser que uma coluna não existe, confira a lista de colunas da subconsulta antes de qualquer
+outra coisa — inclusive o <code>as</code>, que às vezes fica de fora e deixa a coluna com o nome da função.</p>
+
+<h2>10. Um exercício de verdade</h2>
+
+<p>A Ana quer, agora, o total gasto por cliente, com o nome ao lado. A conta é
+<code>sum(total)</code> agrupada por <code>cliente_id</code>; o nome vem da junção. É o mesmo desenho da seção
+5, com uma agregação diferente — e é assim que a tabela derivada se paga: o desenho serve para qualquer
+conta.</p>
+
+<p>Vale escrever a derivada sozinha primeiro, rodar, conferir os números e só depois colar dentro do
+<code>from</code>. Depurar uma consulta de duas camadas de uma vez é bem mais difícil do que depurar cada uma
+no seu turno.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select c.nome, t.gasto
+from clientes c
+join (select cliente_id,
+             sum(total) as gasto
+      from pedidos
+      group by <input data-answer="cliente_id">) t
+  on t.cliente_id = c.id
+order by t.gasto desc;</div>
+<p class="ex-dica">Dica: é a coluna que identifica o cliente dentro de <code>pedidos</code> — a mesma que a
+junção usa do lado de fora.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que é uma tabela derivada?</p>
+<label><input type="radio" name="q1"> uma tabela criada com <code>create table … as select</code></label>
+<label><input type="radio" name="q1"> uma subconsulta no <code>from</code>, usada como tabela temporária naquela
+consulta</label>
+<label><input type="radio" name="q1"> uma view salva no banco com nome próprio</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Onde fica o <code>group by</code> quando a conta precisa
+estar pronta antes da junção?</p>
+<label><input type="radio" name="q2"> na consulta de fora, depois do <code>join</code></label>
+<label><input type="radio" name="q2"> no <code>where</code> da consulta de fora</label>
+<label><input type="radio" name="q2"> dentro da subconsulta, que devolve uma linha por grupo</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que qualificar as colunas com o alias?</p>
+<label><input type="radio" name="q3"> porque, sem isso, colunas de mesmo nome ficam ambíguas e a consulta
+falha</label>
+<label><input type="radio" name="q3"> porque o PostgreSQL exige qualificação em todo <code>select</code></label>
+<label><input type="radio" name="q3"> porque assim a consulta usa índice</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Subconsulta no <code>from</code> é a tabela derivada: uma consulta completa que, para a consulta de fora,
+funciona como tabela temporária. Serve para fazer a conta antes da junção — agrupar dentro, filtrar e juntar
+fora — e para transformar um resultado agregado em algo que se pode comparar com outra tabela.</p>
+
+<p>Dê sempre um alias: ele é o que permite escrever <code>t.coluna</code> e evita o
+<code>column reference … is ambiguous</code> quando as duas tabelas têm colunas com o mesmo nome. As colunas da
+derivada são só as que a subconsulta devolve; pedir outra dá <code>column … does not exist</code>.</p>
+
+<p>O planejador costuma desmontar a derivada e juntar tudo num plano só; quando mantém, é porque a conta vale a
+pena ser materializada. O custo está na conta, não nos parênteses. E quando a mesma derivada for necessária duas
+vezes, é hora de dar um nome a ela de verdade: é o assunto da próxima aula, a CTE.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CTE recursiva | Guia PostgreSQL</title>
+<meta name="description" content="CTE recursiva no PostgreSQL: with recursive, âncora e passo, gerar sequência, percorrer hierarquia com caminho e profundidade, e como parar a recursão.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>CTE <span class="hl">recursiva</span></h1>
+<p class="intro">A Ana organizou o catálogo em categorias e subcategorias: Bebidas tem Cafés, que tem Coados;
+Padaria tem Pães e Doces. Agora ela quer a lista completa, com o caminho de cada uma — e não sabe quantos
+níveis existem. Uma consulta normal não resolve isso, porque ela não sabe se repetir. A CTE recursiva sabe: ela
+tem um ponto de partida e um passo que se repete até acabar. Nesta aula a Ana aprende as duas partes, o papel do
+<code>union all</code> e o que fazer para a recursão não virar loop.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que <code>with recursive</code> muda em relação à CTE comum.</li>
+  <li>As duas partes de toda recursão: a âncora e o passo.</li>
+  <li>Gerar uma sequência de números sem tabela nenhuma.</li>
+  <li>Percorrer uma hierarquia pai e filho, com profundidade e caminho.</li>
+  <li>Por que <code>union all</code> é o padrão e quando <code>union</code> ajuda.</li>
+  <li>Como a recursão para — e o que acontece quando ela não para.</li>
+</ul>
+</div>
+
+<h2>1. A cena: uma árvore, não uma lista</h2>
+
+<p>Até agora, todas as consultas da Ana liam tabelas “chatas”: uma linha por cliente, uma linha por pedido. A
+tabela de categorias é diferente — ela aponta para si mesma. Cada categoria tem um <code>pai_id</code> que
+aponta para outra categoria, e as raízes têm <code>null</code> ali. É uma árvore, guardada em formato de
+tabela.</p>
+
+<p>O problema de árvore é que a profundidade não é fixa. Se fossem dois níveis, dois <code>join</code>
+resolveriam. Se fossem três, três. Mas a Ana não quer escrever uma consulta por profundidade, e nem sabe qual é
+o máximo. Ela quer uma consulta que se repita sozinha até acabarem os filhos.</p>
+
+<p>É exatamente o que a CTE recursiva faz. Ela é uma CTE com duas partes: a <strong>âncora</strong>, que dá o
+ponto de partida (as raízes), e o <strong>passo</strong>, que se refere à própria CTE para descer um nível. O
+banco executa a âncora, depois o passo sobre o resultado, depois o passo sobre o novo resultado, e assim por
+diante até o passo não devolver mais nada.</p>
+
+<p>A analogia: a Ana está no balcão com a lista das categorias-mãe. Ela pergunta “quem são os filhos destas?”,
+anota, e repete a pergunta para os filhos que acabou de anotar. Quando a pergunta volta vazia, acabou. O
+resultado é a árvore inteira, na ordem em que foi descoberta.</p>
+
+<h2>2. As duas partes</h2>
+
+<p>Toda CTE recursiva tem a mesma forma: <code>with recursive</code>, o nome com a lista de colunas, a âncora,
+<code>union all</code> e o passo. A lista de colunas é obrigatória aqui — sem ela, o banco não sabe quais nomes
+usar na segunda parte.</p>
+
+<dl class="anatomy">
+<dt><code>with recursive</code></dt>
+<dd>A palavra que autoriza a CTE a citar a si mesma. Sem <code>recursive</code>, a referência ao próprio nome é
+tratada como tabela inexistente e a consulta falha.</dd>
+<dt>lista de colunas</dt>
+<dd>Os nomes das colunas da CTE, entre parênteses depois do nome: <code>arvore (id, nome, nivel)</code>. É
+obrigatória porque as duas partes precisam devolver as mesmas colunas, na mesma ordem e com os mesmos
+tipos.</dd>
+<dt>âncora</dt>
+<dd>A primeira consulta, que <em>não</em> cita a CTE. É o ponto de partida: as raízes (<code>where pai_id is
+null</code>), o número 1, a data inicial.</dd>
+<dt>passo</dt>
+<dd>A segunda consulta, que cita a CTE e a usa como se fosse uma tabela. É o que desce um nível, soma um ao
+número, avança um dia.</dd>
+<dt><code>union all</code></dt>
+<dd>A ligação entre as duas partes. <code>all</code> mantém linhas repetidas; sem ele (<code>union</code>), o
+banco elimina duplicatas a cada rodada — o que custa mais e às vezes é o que você quer.</dd>
+<dt>condição de parada</dt>
+<dd>O <code>where</code> do passo (<code>where n &lt; 5</code>) ou a ausência de filhos. Sem ela, a recursão não
+termina sozinha: o banco continua até estourar memória ou tempo.</dd>
+</dl>
+
+<p>O detalhe que mais confunde é que a CTE aparece duas vezes no texto — uma na âncora (não pode) e outra no
+passo (deve). A regra é: <strong>a âncora nunca cita a CTE; o passo sempre cita</strong>. Se você inverter,
+o banco recusa com uma mensagem específica, e a mensagem está na seção 6.</p>
+
+<h2>3. A sequência mínima</h2>
+
+<p>O exemplo mais curto de recursão não usa tabela nenhuma: gerar números de 1 a 5. A âncora é o número 1; o
+passo soma 1 ao número anterior, enquanto ele for menor que 5. É o “olá, mundo” da CTE recursiva.</p>
+
+<div class="trypg" data-goal="texto:(5 rows);;texto:5">
+  <p class="try-task">A CTE cita a si mesma, mas o comando não autoriza a recursão. Acrescente a palavra que
+  falta no <code>with</code>.</p>
+<pre class="sql">with nums (n) as (
+  select 1
+  union all
+  select n + 1 from nums
+  where n &lt; 5
+)
+select * from nums;</pre>
+<pre class="out">
+ERROR:  relation "nums" does not exist
+DETAIL:  There is a WITH item named "nums", but it cannot be referenced from this part of the query.
+HINT:  Use WITH RECURSIVE, or re-order the WITH items to remove forward references.
+LINE 4:   select n + 1 from nums
+                            ^
+</pre>
+  <pre class="solucao">with recursive nums (n) as (
+  select 1
+  union all
+  select n + 1 from nums
+  where n &lt; 5
+)
+select * from nums;</pre>
+</div>
+
+<p>O resultado são cinco linhas, de 1 a 5. Vale acompanhar a execução: a âncora produz <code>1</code>; o passo
+lê a CTE (que tem <code>1</code>), calcula <code>2</code> e verifica <code>1 &lt; 5</code>; na rodada seguinte
+lê o <code>2</code>, calcula <code>3</code>, e assim por diante. Quando o passo lê o <code>5</code>, a condição
+<code>5 &lt; 5</code> é falsa e ele não devolve nada — a recursão acaba.</p>
+
+<p>Repare que o <code>where</code> está no passo, não na âncora. Se ele estivesse na âncora
+(<code>select 1 where 1 &lt; 5</code>), a primeira rodada já viria vazia e o resultado seria uma linha só. A
+condição de parada é responsabilidade do passo, porque é ele que decide se continua descendo.</p>
+
+<p>Esse exemplo é mais útil do que parece: gerar sequência serve para preencher calendário, numerar posições,
+criar dados de teste. E a forma é sempre a mesma — muda só o que a âncora devolve e o que o passo faz com
+ela.</p>
+
+<h2>4. A hierarquia</h2>
+
+<p>Agora o caso da Ana. A tabela <code>categorias</code> tem <code>id</code>, <code>nome</code> e
+<code>pai_id</code>. A âncora pega as raízes (<code>pai_id is null</code>); o passo junta cada categoria ao seu
+pai, que já está na CTE. A junção é o coração da consulta: <code>c.pai_id = a.id</code>, ou seja, “a categoria
+cujo pai é uma das que eu já conheço”.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:(6 rows);;texto:Coados">
+  <p class="try-task">A junção do passo está invertida e a consulta só devolve as raízes. Corrija para descer um
+  nível a cada rodada.</p>
+<pre class="sql">create table categorias (
+  id int primary key,
+  nome text not null,
+  pai_id int references categorias (id)
+);
+insert into categorias values
+  (1, 'Bebidas', null),
+  (2, 'Cafés', 1),
+  (3, 'Coados', 2),
+  (4, 'Padaria', null),
+  (5, 'Pães', 4),
+  (6, 'Doces', 4);
+
+with recursive arvore (id, nome) as (
+  select id, nome from categorias
+  where pai_id is null
+  union all
+  select c.id, c.nome
+  from categorias c
+  join arvore a on c.id = a.pai_id
+)
+select * from arvore order by id;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 6
+ERROR:  column a.pai_id does not exist
+HINT:  Perhaps you meant to reference the column "c.pai_id".
+LINE 7:   join arvore a on c.id = a.pai_id
+                                  ^
+</pre>
+  <pre class="solucao">create table categorias (
+  id int primary key,
+  nome text not null,
+  pai_id int references categorias (id)
+);
+insert into categorias values
+  (1, 'Bebidas', null),
+  (2, 'Cafés', 1),
+  (3, 'Coados', 2),
+  (4, 'Padaria', null),
+  (5, 'Pães', 4),
+  (6, 'Doces', 4);
+
+with recursive arvore (id, nome) as (
+  select id, nome from categorias
+  where pai_id is null
+  union all
+  select c.id, c.nome
+  from categorias c
+  join arvore a on c.pai_id = a.id
+)
+select * from arvore order by id;</pre>
+</div>
+
+<p>Com a condição certa, a consulta devolve as seis categorias. Com a condição invertida, devolve só as duas
+raízes — porque o passo pergunta “qual categoria tem id igual ao pai de uma que eu já tenho?”, e nenhuma tem.
+É o erro de direção mais comum: a chave estrangeira mora no filho, então a comparação é
+<code>filho.pai_id = pai.id</code>.</p>
+
+<p>Vale escrever a âncora sozinha e rodar antes de montar o passo. Ela deve devolver exatamente as raízes —
+duas linhas, no exemplo. Se devolver tudo, falta o <code>where pai_id is null</code>; se devolver nada, a coluna
+de ligação tem outro nome ou os dados não estão como você imagina.</p>
+
+<h2>5. Parar: <code>union all</code>, ciclo e tempo</h2>
+
+<p>A recursão para quando o passo devolve zero linhas. Isso acontece naturalmente numa árvore bem formada: as
+folhas não têm filhos. Mas nada garante que a árvore seja bem formada. Um ciclo — A é pai de B, B é pai de A —
+faz o passo devolver linha para sempre, e a consulta cresce até estourar.</p>
+
+<pre class="term">loja=# with recursive t (n) as (
+loja(#   select 1
+loja(#   union all select n || 'x' from t where n &lt; 3
+loja(# ) select * from t;
+ERROR:  UNION types integer and text cannot be matched
+LINE 3:   union all select n || 'x' from t where n &lt; 3
+                           ^</pre>
+
+<p>Esse erro é o mais chato da recursão, e não tem nada a ver com a parada: as duas partes do
+<code>union</code> precisam devolver o mesmo tipo. A âncora devolve inteiro, o passo devolve texto, e o banco
+recusa a combinação. O conserto é um <code>cast</code> em uma das pontas.</p>
+
+<p>O PostgreSQL não detecta o ciclo sozinho: ele só para quando o passo devolve zero linhas, quando a memória
+acaba ou quando alguém cancela. Num servidor de verdade, o <code>statement_timeout</code> é a rede de segurança
+— o comando <code>set statement_timeout = '2s'</code> faz a consulta morrer em dois segundos em vez de derrubar o
+servidor. O painel desta aula não aplica esse limite: se você escrever uma recursão sem parada, recarregue a
+página.</p>
+
+<p>O <code>union</code> (sem <code>all</code>) é a outra defesa: ele elimina linhas duplicadas a cada rodada. Num
+ciclo em que as linhas se repetem, o passo passa a devolver zero e a recursão termina. O preço é o trabalho de
+comparar tudo o que já saiu — por isso o padrão é <code>union all</code>, e o <code>union</code> entra quando você
+suspeita de dado repetido.</p>
+
+<p>Há ainda a defesa explícita: uma coluna de profundidade com <code>where nivel &lt; 10</code> no passo. É o
+mesmo papel da condição <code>n &lt; 5</code> da sequência. Serve para limitar o estrago quando o dado está
+errado e para deixar a intenção escrita no código.</p>
+
+<h2>6. Caminho e profundidade</h2>
+
+<p>Saber que “Coados” existe não ajuda muito; saber que ele está em “Bebidas &gt; Cafés &gt; Coados” ajuda. O
+caminho é construído no passo, concatenando o caminho do pai com o nome do filho. A profundidade é um contador
+que soma 1 a cada nível.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:Bebidas &gt; Cafés &gt; Coados;;texto:(6 rows)">
+  <p class="try-task">A consulta já desce a árvore, mas não monta o caminho. Acrescente a coluna
+  <code>caminho</code>, começando pelo nome da raiz e crescendo com <code> &gt; </code> entre os níveis.</p>
+<pre class="sql">create table categorias (
+  id int primary key,
+  nome text not null,
+  pai_id int references categorias (id)
+);
+insert into categorias values
+  (1, 'Bebidas', null),
+  (2, 'Cafés', 1),
+  (3, 'Coados', 2),
+  (4, 'Padaria', null),
+  (5, 'Pães', 4),
+  (6, 'Doces', 4);
+
+with recursive arvore (id, nome, nivel) as (
+  select id, nome, 1 from categorias
+  where pai_id is null
+  union all
+  select c.id, c.nome, a.nivel + 1
+  from categorias c
+  join arvore a on c.pai_id = a.id
+)
+select id, nome, nivel from arvore
+order by id;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 6
+id | nome    | nivel
+---+---------+------
+ 1 | Bebidas |     1
+ 2 | Cafés   |     2
+ 3 | Coados  |     3
+ 4 | Padaria |     1
+ 5 | Pães    |     2
+ 6 | Doces   |     2
+(6 rows)
+</pre>
+  <pre class="solucao">create table categorias (
+  id int primary key,
+  nome text not null,
+  pai_id int references categorias (id)
+);
+insert into categorias values
+  (1, 'Bebidas', null),
+  (2, 'Cafés', 1),
+  (3, 'Coados', 2),
+  (4, 'Padaria', null),
+  (5, 'Pães', 4),
+  (6, 'Doces', 4);
+
+with recursive arvore (id, nome, nivel, caminho) as (
+  select id, nome, 1, nome from categorias
+  where pai_id is null
+  union all
+  select c.id, c.nome, a.nivel + 1,
+         a.caminho || ' &gt; ' || c.nome
+  from categorias c
+  join arvore a on c.pai_id = a.id
+)
+select id, nome, nivel, caminho
+from arvore
+order by caminho;</pre>
+</div>
+
+<p>O resultado tem seis linhas, com <code>Coados</code> no nível 3 e o caminho completo. O segredo está em duas
+expressões: <code>a.nivel + 1</code> no passo seguinte e <code>a.caminho || ' &gt; ' || c.nome</code> na
+concatenação. Cada linha carrega a história do caminho até ela — e é isso que transforma uma árvore numa lista
+legível.</p>
+
+<p>A ordem de saída merece atenção. Ordenar por <code>id</code> devolve a árvore “achatada” na ordem de criação;
+ordenar por <code>caminho</code> devolve na ordem em que um humano leria, com os filhos logo abaixo do pai. Para
+relatório, a segunda é quase sempre a que se quer.</p>
+
+<p>E há um erro que aparece quando a âncora cita a própria CTE. O banco recusa com uma mensagem específica:</p>
+
+<pre class="term">loja=# with recursive t (n) as (
+loja(#   select n from t
+loja(#   union all select n + 1 from t where n &lt; 5
+loja(# ) select * from t;
+ERROR:  recursive reference to query "t" must not appear within its non-recursive term</pre>
+
+<p>“Referência recursiva à consulta t não pode aparecer no seu termo não recursivo”, ou seja: a âncora não pode
+citar a CTE. O conserto é trocar a âncora por um valor concreto (<code>select 1</code>) ou por uma consulta à
+tabela de verdade, e deixar a citação da CTE só no passo.</p>
+
+<h2>7. Custo e quando não usar</h2>
+
+<p>Recursão é uma ferramenta poderosa e cara. Cada rodada é uma consulta: se a sua árvore tem mil níveis (ou se
+o passo devolve muitas linhas por rodada), o custo cresce rápido. Em árvore de categorias, com dezenas de
+linhas, é instantâneo; em grafo de milhões de arestas, é o tipo de consulta que derruba o banco.</p>
+
+<p>Três cuidados que valem desde o começo. Primeiro: índice na coluna de ligação
+(<code>categorias (pai_id)</code>) — sem ele, cada rodada varre a tabela inteira para achar os filhos. Segundo:
+condição de parada explícita quando o dado não é confiável, mesmo que a árvore pareça bem formada. Terceiro:
+não use recursão para o que uma janela resolve; ranking e soma acumulada têm função própria, e são mais
+rápidas.</p>
+
+<p>Também vale saber quando a recursão é a resposta errada. Se a profundidade é fixa e conhecida, dois ou três
+<code>join</code> deixam a consulta mais clara. Se a árvore muda toda hora e é lida muitas vezes, materializar o
+caminho numa coluna (com <code>update</code> na escrita) evita a recursão na leitura. E se o problema é
+“descendentes de um nó só”, a âncora pode começar por ele em vez das raízes — a recursão continua igual, mas
+percorre menos.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O menu que perdia a terceira categoria</p>
+<p>O site montava o menu com dois <code>join</code>, porque “categoria não tem mais de dois níveis”. Um dia teve.
+A terceira categoria simplesmente não aparecia, e ninguém notou até uma cliente reclamar. A consulta recursiva
+substituiu os joins e passou a funcionar para qualquer profundidade.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A recursão que não parava</p>
+<p>Uma importação criou uma categoria cujo pai era ela mesma (<code>pai_id = id</code>). A consulta do menu
+passou a rodar para sempre, e o servidor só parou porque alguém derrubou a conexão. Depois do susto, a consulta
+ganhou <code>where nivel &lt; 10</code> e um <code>statement_timeout</code> no servidor.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O caminho que veio com o pai errado</p>
+<p>O caminho concatenava o nome do pai em vez do caminho do pai, e o resultado era sempre “Bebidas &gt; Cafés”
+sem o terceiro nível. A diferença é sutil no texto — <code>a.nome</code> em vez de <code>a.caminho</code> — e
+o resultado parece quase certo. Conferir a última linha da árvore é o teste que pega esse erro.</p>
+</div>
+
+<h2>9. As duas tabelas de referência</h2>
+
+<p>A primeira é a das duas partes, com o que cada uma faz. A segunda é a dos erros, com a mensagem e o
+conserto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Âncora e passo, lado a lado</caption>
+<thead><tr><th>Parte</th><th>O que faz</th><th>Exemplo</th></tr></thead>
+<tbody>
+<tr><td>âncora</td><td>dá o ponto de partida; não cita a CTE</td><td><code>select id, nome from categorias where pai_id is null</code></td></tr>
+<tr><td><code>union all</code></td><td>liga as duas partes, mantendo repetidas</td><td><code>union all</code></td></tr>
+<tr><td>passo</td><td>cita a CTE e desce um nível</td><td><code>join arvore a on c.pai_id = a.id</code></td></tr>
+<tr><td>parada</td><td>o passo devolve zero linhas, ou o <code>where</code> corta</td><td><code>where n &lt; 5</code></td></tr>
+<tr><td>profundidade</td><td>contador que soma 1 por nível</td><td><code>a.nivel + 1</code></td></tr>
+<tr><td>caminho</td><td>texto que cresce a cada nível</td><td><code>a.caminho || ' &gt; ' || c.nome</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros comuns na CTE recursiva</caption>
+<thead><tr><th>Mensagem</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>relation "nums" does not exist</code></td><td>faltou <code>recursive</code> no <code>with</code></td><td><code>with recursive</code></td></tr>
+<tr><td><code>recursive reference to query "t" must not appear within its non-recursive term</code></td><td>a âncora cita a CTE</td><td>trocar a âncora por valor ou tabela</td></tr>
+<tr><td><code>column "nivel" does not exist</code></td><td>a lista de colunas não tem esse nome</td><td>acrescentar a coluna na lista e nas duas partes</td></tr>
+<tr><td><code>UNION types integer and text cannot be matched</code></td><td>âncora e passo devolvem tipos diferentes</td><td>alinhar com <code>cast</code> na âncora</td></tr>
+<tr><td><em>nenhuma</em>: a consulta não termina</td><td>falta condição de parada no passo (ou há ciclo)</td><td><code>where n &lt; limite</code>, <code>union</code> e <code>statement_timeout</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A penúltima linha é a que mais escapa em consulta de verdade: a âncora devolve <code>1</code> (inteiro) e
+o passo devolve <code>nivel + 1.0</code> (numérico), e o banco reclama. O conserto é o <code>cast</code>
+explícito na âncora, para as duas partes combinarem desde a primeira rodada. A última linha não tem mensagem
+nenhuma: quando a recursão não para, você não vê erro — vê a consulta rodando para sempre, e a lição é escrever
+a condição de parada antes de rodar.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>CTE recursiva tem duas partes e uma ligação: a âncora dá o ponto de partida, o <code>union all</code> liga, e
+o passo cita a própria CTE para descer um nível. A lista de colunas é obrigatória, e as duas partes precisam
+devolver as mesmas colunas, na mesma ordem e com os mesmos tipos.</p>
+
+<p>A recursão para quando o passo devolve zero linhas. Sem isso, ela cresce até estourar — e o PostgreSQL não
+detecta ciclo sozinho. As defesas são <code>union</code> em vez de <code>union all</code>, uma coluna de
+profundidade com limite e um <code>statement_timeout</code> no servidor.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">with recursive nums (n) as (
+  select 1
+  union all
+  select n + 1 from nums
+  where n &lt; <input data-answer="5">
+)
+select * from nums;</div>
+<p class="ex-dica">Dica: é o último número que aparece na saída — o passo para de somar quando chega nele.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que a âncora faz?</p>
+<label><input type="radio" name="q1"> cita a CTE e desce um nível</label>
+<label><input type="radio" name="q1"> dá o ponto de partida e não cita a CTE</label>
+<label><input type="radio" name="q1"> define a ordem de saída</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Quando a recursão termina?</p>
+<label><input type="radio" name="q2"> depois de dez rodadas, por padrão</label>
+<label><input type="radio" name="q2"> quando o banco encontra uma chave primária</label>
+<label><input type="radio" name="q2"> quando o passo devolve zero linhas</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Por que a lista de colunas é obrigatória?</p>
+<label><input type="radio" name="q3"> porque a segunda parte precisa de nomes para as colunas que devolve</label>
+<label><input type="radio" name="q3"> porque o <code>union all</code> exige nomes</label>
+<label><input type="radio" name="q3"> porque sem ela o banco não acha a tabela</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>with recursive nome (colunas) as (âncora union all passo)</code> é a forma. A âncora não cita a CTE e
+define o começo; o passo cita a CTE e define como avançar; o <code>union all</code> junta as duas. A lista de
+colunas é obrigatória e as duas partes devolvem as mesmas colunas, com os mesmos tipos.</p>
+
+<p>Para sequência, a âncora é <code>select 1</code> e o passo soma 1 com <code>where n &lt; limite</code>. Para
+hierarquia, a âncora são as raízes (<code>pai_id is null</code>) e o passo junta <code>c.pai_id = a.id</code>,
+somando profundidade e concatenando caminho. A direção da comparação é o erro mais comum.</p>
+
+<p>A recursão termina quando o passo não devolve linha. Ciclo não é detectado sozinho: use
+<code>union</code> em vez de <code>union all</code>, limite de profundidade e <code>statement_timeout</code>. E
+índice na coluna de ligação, senão cada rodada varre a tabela inteira. Na próxima aula, o assunto é o
+<code>lateral</code>: o join que consegue olhar para a linha da esquerda.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

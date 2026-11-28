@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>string_agg | Guia PostgreSQL</title>
+<meta name="description" content="Juntar textos por grupo no PostgreSQL com string_agg: separador, ordem dentro da agregação, o cast que o erro pede, o NULL do grupo vazio e o array_agg.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">string_agg</span></h1>
+<p class="intro">A sócia quer a lista de pedidos de cada cliente numa célula só: “1, 2” para a Ana, “3” para
+a Bia. Somar números o guia já sabe; juntar <em>textos</em> é outro tipo de agregação, feita pelo
+<code>string_agg</code>. Ele tem três detalhes que pegam todo mundo: o tipo do argumento, a ordem dos pedaços
+e o que acontece quando o grupo não tem nada para juntar.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que <code>string_agg</code> faz e por que ele pede texto, não número.</li>
+  <li>Como escolher e mudar o separador entre os pedaços.</li>
+  <li>Ordenar <em>dentro</em> da agregação com <code>order by</code>.</li>
+  <li>Por que o grupo sem linhas devolve <code>NULL</code> e como exibir um texto no lugar.</li>
+  <li>Juntar rótulos compostos com <code>||</code> e o <code>distinct</code> dentro da agregação.</li>
+  <li>Quando usar <code>array_agg</code> em vez de texto.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a lista numa célula só</h2>
+
+<p>O relatório de clientes está quase pronto: nome de um lado, contagem de pedidos do outro. A sócia quer
+mais: o número de cada pedido, na mesma linha, para conferir sem abrir outra tela. É o tipo de pedido que
+parece trivial e esbarra numa limitação do SQL: uma consulta agrupada devolve uma linha por grupo, e não uma
+lista de linhas.</p>
+
+<p>A saída é transformar as várias linhas do grupo em um único texto. Isso é agregação como
+<code>sum</code> e <code>count</code> — a diferença é que, em vez de somar ou contar, o
+<code>string_agg</code> cola os valores em sequência, com um separador entre eles. O resultado é uma string
+como <code>1, 2</code>, e ela cabe numa célula.</p>
+
+<p>O nome é literal: <em>string</em> (texto) + <em>agg</em> (agregação). A assinatura é
+<code>string_agg(valor, separador)</code>, e há um terceiro pedaço opcional, o <code>order by</code> dentro
+dos parênteses, que decide a ordem dos pedaços. Os três detalhes desta aula saem daí.</p>
+
+<p>Vale diferenciar de dois vizinhos que confundem. O <code>concat</code> e o <code>||</code> colam valores da
+<em>mesma linha</em>: <code>nome || ' — ' || cidade</code> monta um rótulo por linha. O
+<code>string_agg</code> cola valores de <em>várias linhas</em> do mesmo grupo — e só existe porque há
+agrupamento. Sem <code>group by</code>, ele junta a tabela toda em um texto, o que raramente é o que se quer.
+Se a sua consulta não agrupa e você quer juntar colunas da mesma linha, o operador certo é o
+<code>||</code>.</p>
+
+<h2>2. Agregar texto é juntar pedaços</h2>
+
+<p>Pense no que o banco tem em mãos: para cada grupo, uma pilha de linhas. As agregações numéricas resumem a
+pilha num número; o <code>string_agg</code> percorre a pilha e vai montando um texto — primeiro valor,
+separador, segundo valor, separador, terceiro valor. No fim, um único texto representa a pilha inteira.</p>
+
+<p>Duas consequências imediatas. A primeira: o separador é escolha sua, e ele aparece <em>entre</em> os
+valores, nunca no começo nem no fim. Com vírgula e espaço, três pedidos viram <code>1, 2, 3</code>. A
+segunda: como é uma agregação, ela respeita o agrupamento — cada cliente tem a sua lista, e a lista de um não
+se mistura com a do outro.</p>
+
+<p>E aí vem a limitação que gera o primeiro erro: o <code>string_agg</code> só cola texto. O número do
+pedido é inteiro, o total é numérico, a data é data. Nenhum deles entra direto: é preciso converter para
+texto antes. O banco não faz essa conversão sozinho porque adivinhar formato é receita de saída errada —
+<code>24.90</code> com ponto ou com vírgula, por exemplo.</p>
+
+<h2>3. Passo 1 — o texto que o banco não adivinha</h2>
+
+<p>Rode a consulta do jeito mais natural: agrupar por cliente e juntar os números dos pedidos com vírgula.
+A mensagem de erro é uma das mais completas do PostgreSQL — ela diz o que faltou e como resolver. Depois
+acrescente a conversão <code>::text</code> no valor e rode de novo.</p>
+
+<div class="trypg" data-goal="texto:1, 2;;texto:(3 rows)">
+  <p class="try-task">Rode e leia o erro: o banco não encontra <code>string_agg</code> para inteiro. Escreva
+  <code>p.id::text</code> no lugar de <code>p.id</code> e rode de novo: três linhas, com a Ana em
+  “1, 2”.</p>
+<pre class="sql">select c.nome,
+       string_agg(p.id, ', ')
+         as pedidos
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+group by c.nome
+order by 1;</pre>
+<pre class="out">
+ERROR:  function string_agg(integer, unknown) does not exist
+DETAIL:  No function of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 2:        string_agg(p.id, ', ')
+               ^
+</pre>
+  <pre class="solucao">select c.nome,
+       string_agg(p.id::text,
+         ', ') as pedidos
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+group by c.nome
+order by 1;</pre>
+</div>
+
+<p>Três linhas: Ana com <code>1, 2</code>, Bia com <code>3</code>, Caio com <code>4</code>. Note que a Bia e
+o Caio têm lista de um item só — o separador não aparece, porque não há segundo valor para separar. Isso é
+comportamento correto e às vezes surpreende quem espera uma vírgula sobrando no fim.</p>
+
+<p>O <code>::text</code> é a forma curta do <code>cast</code>: converte o valor para texto usando o formato
+padrão do PostgreSQL. Funciona para número, data, booleano e até para o resultado de outra expressão. Se você
+prefere a forma por extenso, <code>cast(p.id as text)</code> faz o mesmo; o guia usa a curta porque ela cabe
+melhor na linha.</p>
+
+<h2>4. Passo 2 — a ordem dentro da agregação</h2>
+
+<p>A lista da Ana saiu <code>1, 2</code> porque os pedidos foram inseridos nessa ordem — mas isso é sorte, não
+garantia. Sem uma ordem declarada, o banco junta os pedaços na ordem em que eles chegam, e essa ordem pode
+mudar com um índice novo, uma atualização de estatística ou uma versão diferente do planejador. Para uma
+lista que as pessoas vão ler, ordem declarada é obrigatório.</p>
+
+<div class="trypg" data-goal="texto:1, 2">
+  <p class="try-task">Rode: a lista da Ana sai “2, 1”, porque o <code>order by p.id desc</code> está dentro
+  da agregação. Tire o <code>desc</code> e rode de novo: os pedaços passam a sair em ordem crescente.</p>
+<pre class="sql">select c.nome,
+       string_agg(p.id::text,
+         ', ' order by p.id desc)
+         as pedidos
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+group by c.nome
+order by 1;</pre>
+<pre class="out">
+nome | pedidos
+-----+--------
+Ana  | 2, 1
+Bia  | 3
+Caio | 4
+(3 rows)
+</pre>
+  <pre class="solucao">select c.nome,
+       string_agg(p.id::text,
+         ', ' order by p.id)
+         as pedidos
+from pedidos p
+join clientes c
+  on c.id = p.cliente_id
+group by c.nome
+order by 1;</pre>
+</div>
+
+<p>Repare na posição: o <code>order by</code> fica <em>dentro</em> dos parênteses da agregação, depois do
+separador. Ele não ordena as linhas do resultado — para isso existe o <code>order by</code> do fim da
+consulta, que aqui ordena os nomes. São dois <code>order by</code> na mesma consulta, com papéis
+diferentes.</p>
+
+<p>Essa ordem interna também vale para <code>array_agg</code>, e é o que permite montar listas previsíveis:
+“os pedidos do mais recente para o mais antigo”, “os produtos em ordem alfabética”. Sem ela, a lista pode
+mudar de uma execução para outra, e um relatório que muda sozinho perde a confiança de quem lê.</p>
+
+<p>Quando dois valores empatam no critério de ordem — dois pedidos com a mesma data, por exemplo —, a ordem
+entre eles volta a ser indefinida. A solução é desempatar dentro do próprio <code>order by</code>, listando
+uma segunda coluna: <code>order by p.feito_em, p.id</code>. Assim, mesmo com datas iguais, a lista sai sempre
+na mesma sequência, e a comparação entre duas execuções do relatório deixa de acusar diferença onde não
+houve.</p>
+
+<h2>5. Passo 3 — o grupo sem nada para juntar</h2>
+
+<p>Agora junte as duas ideias: <code>left join</code> para manter todo cliente, filtro de pedidos entregues
+no <code>on</code> — e a lista do lado. Quem não tem pedido entregue fica com a célula vazia, porque
+<code>string_agg</code> de zero valores devolve <code>NULL</code>, e não texto vazio. Célula vazia num
+relatório é ambígua: parece dado faltando, não ausência de pedido.</p>
+
+<div class="trypg" data-goal="texto:(nenhum);;texto:(3 rows)">
+  <p class="try-task">Rode: a linha do Caio fica com a lista em branco. Envolva a agregação num
+  <code>coalesce</code> com <code>'(nenhum)'</code> e rode de novo — as três linhas continuam, e o Caio passa
+  a dizer “(nenhum)”.</p>
+<pre class="sql">select c.nome,
+       string_agg(p.id::text,
+         ', ') as lista
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+ and p.status = 'entregue'
+group by c.nome
+order by 1;</pre>
+<pre class="out">
+nome | lista
+-----+------
+Ana  | 1
+Bia  | 3
+Caio |
+(3 rows)
+</pre>
+  <pre class="solucao">select c.nome,
+       coalesce(string_agg(
+         p.id::text, ', '),
+         '(nenhum)') as lista
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+ and p.status = 'entregue'
+group by c.nome
+order by 1;</pre>
+</div>
+
+<p>Três linhas, com o Caio em <code>(nenhum)</code>. O <code>coalesce</code> devolve o primeiro argumento que
+não é nulo: se a agregação produziu texto, mostra o texto; se produziu <code>NULL</code>, mostra o recado. É
+o mesmo <code>coalesce</code> que você viu nas aulas de nulos, agora aplicado a uma agregação inteira.</p>
+
+<p>Vale saber a diferença entre “nenhum valor” e “valor vazio”: <code>string_agg</code> de zero linhas é
+<code>NULL</code>; de uma linha com texto vazio é texto vazio. Os dois aparecem em branco na tela e são
+coisas diferentes no banco. Se o relatório precisa distinguir “não tem pedido” de “tem pedido sem número”,
+essa distinção tem de estar na consulta, não no olho de quem lê.</p>
+
+<p>Se o que você quer é uma lista que sempre exista, há dois caminhos honestos: <code>coalesce</code> com um
+texto, como na caixa, ou <code>coalesce</code> com string vazia, quando o consumidor do relatório aguenta
+célula em branco sem se confundir. O primeiro é melhor para gente; o segundo, para programa que espera texto.
+O que não dá é deixar o <code>NULL</code> vazar sem decisão: ele se propaga por <code>||</code> e por funções
+de texto, e uma linha inofensiva vira uma célula vazia no meio do relatório.</p>
+
+<h2>6. Separador, rótulo composto e array_agg</h2>
+
+<p>O separador é livre: vírgula, barra vertical, quebra de linha. O que ele <em>não</em> pode ser é algo que
+apareça dentro dos valores, senão a lista fica ambígua — juntar nomes de produtos com vírgula funciona;
+juntar endereços com vírgula não. Com um separador mais forte, a leitura melhora e a ambiguidade some:</p>
+
+<pre class="term">loja=# select categoria, string_agg(nome, ' | ' order by nome)
+loja-# from produtos group by categoria order by 1;
+categoria | produtos
+----------+-----------------------------
+bebidas   | Café coado | Suco de laranja
+padaria   | Bolo de fubá | Pão francês
+(2 rows)</pre>
+
+<p>Muitas vezes o pedaço não é uma coluna só, e sim um rótulo montado com <code>||</code>. O operador cola
+textos e aceita qualquer coisa que seja texto — daí a conversão. O resultado é uma lista que já explica o que
+cada número significa:</p>
+
+<pre class="term">loja=# select c.nome, string_agg(
+loja-#   p.id::text || ' (' || p.total::text || ')',
+loja-#   ', ' order by p.id) as pedidos
+loja-# from pedidos p
+loja-# join clientes c on c.id = p.cliente_id
+loja-# group by c.nome order by 1;
+nome | pedidos
+-----+---------------------
+Ana  | 1 (24.90), 2 (12.00)
+Bia  | 3 (37.00)
+Caio | 4 (9.90)
+(3 rows)</pre>
+
+<p>E quando o destino é programa, não gente, o texto atrapalha: alguém vai ter de quebrar a string no
+separador, e um valor que contenha vírgula estraga a conta. Para esse caso existe o
+<code>array_agg</code>, que devolve um array de verdade — a mesma informação, sem depender de separador:</p>
+
+<pre class="term">loja=# select categoria, array_agg(nome order by nome)
+loja-# from produtos group by categoria order by 1;
+categoria | array_agg
+----------+---------------------------------
+bebidas   | {"Café coado","Suco de laranja"}
+padaria   | {"Bolo de fubá","Pão francês"}
+(2 rows)</pre>
+
+<dl class="anatomy">
+<dt>string_agg(</dt>
+<dd>A função de agregação que cola textos. Ela trabalha dentro de cada grupo, como
+<code>count</code>.</dd>
+<dt>p.id::text</dt>
+<dd>O valor que será colado, já convertido para texto. Sem a conversão, o banco recusa a
+consulta.</dd>
+<dt>', '</dt>
+<dd>O separador entre os pedaços: vírgula seguida de espaço. Aparece só entre valores, nunca no fim.</dd>
+<dt>order by p.id</dt>
+<dd>A ordem dos pedaços dentro da lista. Sem isso, a ordem é a que o banco produzir — e pode
+mudar.</dd>
+<dt>) as pedidos</dt>
+<dd>O apelido da coluna. Sem ele, o cabeçalho sai como <code>string_agg</code>, que não ajuda quem
+lê.</dd>
+<dt>coalesce(…, '(nenhum)')</dt>
+<dd>O texto que aparece quando o grupo não tem nenhum valor para juntar, em vez de célula
+vazia.</dd>
+</dl>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A lista que mudava de ordem sozinha</p>
+<p>Um relatório de etiquetas montava a lista de pedidos com <code>string_agg</code> e sem <code>order
+by</code>. Em alguns dias a lista saía crescente, em outros embaralhada, depois de uma manutenção no banco.
+Ninguém tinha mexido na consulta. O conserto foi declarar a ordem dentro da agregação: sem
+<code>order by</code>, a sequência não é promessa do banco.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório com células em branco</p>
+<p>A lista de compras por cliente saía com um vazio para quem não tinha pedido no período. O leitor entendia
+como erro de carregamento e pedia para “atualizar a página”. O conserto foi <code>coalesce</code> com
+<code>'(nenhum)'</code>: o vazio virou informação. Em relatório, toda célula vazia precisa de uma explicação
+— e a explicação é mais clara dentro da consulta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O texto que virou lista de programa</p>
+<p>Outro sistema consumia a lista separada por vírgula e quebrava quando um nome tinha vírgula dentro. O
+conserto foi trocar <code>string_agg</code> por <code>array_agg</code> e deixar o programa receber um array.
+Texto separado é formato para gente ler; para máquina, array. Escolher o formato certo evita uma classe
+inteira de bugs de parsing.</p>
+</div>
+
+<h2>8. As tabelas de referência</h2>
+
+<p>A primeira compara as duas agregações de lista; a segunda reúne os tropeços que aparecem nesta aula com a
+causa e o conserto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>string_agg e array_agg</caption>
+<thead><tr><th></th><th><code>string_agg</code></th><th><code>array_agg</code></th></tr></thead>
+<tbody>
+<tr><td>Devolve</td><td>um texto com separador</td><td>um array de valores</td></tr>
+<tr><td>Aceita número direto</td><td>não, precisa de <code>::text</code></td><td>sim, de qualquer
+tipo</td></tr>
+<tr><td>Separador</td><td>obrigatório</td><td>não existe</td></tr>
+<tr><td>Ideal para</td><td>relatório para leitura</td><td>consumo por programa</td></tr>
+<tr><td>Exemplo</td><td><code>1, 2</code></td><td><code>{24.90,12.00}</code></td></tr>
+<tr><td>Grupo vazio</td><td><code>NULL</code></td><td><code>NULL</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Tropeços da lista</caption>
+<thead><tr><th>O que aparece</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td><code>function string_agg(integer, unknown) does not exist</code></td><td>valor numérico sem
+conversão</td><td>usar <code>::text</code> no primeiro argumento</td></tr>
+<tr><td>lista em ordem estranha, que muda</td><td>sem <code>order by</code> dentro da agregação</td><td>declarar
+a ordem depois do separador</td></tr>
+<tr><td>célula vazia no relatório</td><td>grupo sem linhas: agregação devolve <code>NULL</code></td><td>envolver
+em <code>coalesce</code></td></tr>
+<tr><td>vírgula sobrando no fim da lista</td><td>não acontece: o separador fica só entre valores</td><td>conferir
+se o texto vem de outra concatenação</td></tr>
+<tr><td>lista cortada ao consumir em programa</td><td>valor com o separador dentro</td><td>trocar por
+<code>array_agg</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A sócia quer a lista de produtos de cada categoria, em ordem alfabética e separada por barra vertical, para
+caber no rodapé do cardápio. A consulta agrupa <code>produtos</code> por categoria; a agregação recebe o nome
+já como texto (não precisa de conversão, é texto por natureza); o separador é <code>' | '</code>; e a ordem é
+declarada dentro da agregação.</p>
+
+<p>Com os dados de hoje, o resultado tem duas linhas: bebidas com “Café coado | Suco de laranja” e padaria com
+“Bolo de fubá | Pão francês”. Repare que a ordem alfabética dentro da lista não é a ordem dos códigos: o bolo
+vem antes do pão, o café antes do suco.</p>
+
+<p>Se a categoria tivesse um produto só, a lista teria um item e o separador não apareceria — outro caso em
+que o resultado parece “incompleto” e está certo. E se a categoria não tivesse produto nenhum, a linha nem
+existiria no resultado: como a consulta não usa <code>left join</code>, só entra em grupo quem tem linha. As
+duas situações são comuns em relatório de catálogo e ambas se resolvem com as ideias desta aula, não com
+<code>if</code> no código.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a agregação</p>
+<div class="ex-code">select categoria,
+       string_agg(nome, ' | '
+         <input data-answer="order by"> nome) as produtos
+from produtos
+group by categoria
+order by 1;</div>
+<p class="ex-dica">Dica: a ordem dos pedaços vai dentro dos parênteses da agregação, depois do separador. Não
+confunda com o <code>order by</code> do fim da consulta, que ordena as linhas do resultado.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p><code>string_agg</code> cola os valores de um grupo num texto, com separador escolhido por você. Ele pede
+texto: número, data e booleano precisam de <code>::text</code>, e a mensagem de erro já sugere a conversão.
+A ordem dos pedaços vem do <code>order by</code> dentro dos parênteses — sem ele, não há promessa de
+sequência.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Por que <code>string_agg(p.id, ', ')</code> é
+recusado?</p>
+<label><input type="radio" name="q1"> porque falta o <code>order by</code></label>
+<label><input type="radio" name="q1"> porque <code>p.id</code> é inteiro e a função espera texto</label>
+<label><input type="radio" name="q1"> porque o separador precisa ser vírgula</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Onde fica o <code>order by</code> que define a ordem dos
+pedaços da lista?</p>
+<label><input type="radio" name="q2"> no fim da consulta, depois do <code>group by</code></label>
+<label><input type="radio" name="q2"> dentro do <code>select</code>, antes da agregação</label>
+<label><input type="radio" name="q2"> dentro dos parênteses da agregação, depois do
+separador</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O grupo não tem nenhum valor para juntar. O que
+<code>string_agg</code> devolve?</p>
+<label><input type="radio" name="q3"> <code>NULL</code>, que aparece como célula vazia</label>
+<label><input type="radio" name="q3"> uma string vazia</label>
+<label><input type="radio" name="q3"> o separador sozinho</label>
+</div>
+
+<p>Com listas no repertório, a Ana consegue montar relatórios que caibam numa célula sem perder informação.
+As próximas aulas seguem para mudar o dado, não só resumi-lo.</p>
+
+<p>Um resumo prático para levar: sempre que a saída precisar de vários valores numa célula, pergunte quem vai
+ler. Se for gente, <code>string_agg</code> com separador legível, ordem declarada e <code>coalesce</code>
+para o vazio. Se for programa, <code>array_agg</code>, que não depende de adivinhar separador. As duas
+funções aceitam <code>order by</code> interno e devolvem <code>NULL</code> para grupo vazio — as três
+armadilhas são as mesmas nas duas.</p>
+
+<h2>Resumo</h2>
+
+<p><code>string_agg(valor, separador)</code> transforma as linhas de um grupo num texto. O valor precisa ser
+texto: use <code>::text</code> em números e datas, e leia a mensagem de erro — ela diz que falta conversão
+explícita.</p>
+
+<p>A ordem dos pedaços é declarada dentro da agregação, depois do separador:
+<code>string_agg(p.id::text, ', ' order by p.id)</code>. Sem isso, a sequência é a que o banco produzir e pode
+mudar. O <code>order by</code> do fim da consulta ordena as linhas do resultado, não os pedaços da lista.</p>
+
+<p>Grupo sem linhas devolve <code>NULL</code>: envolva em <code>coalesce</code> para exibir um recado. Para
+montar rótulos compostos, <code>||</code> cola textos e aceita o resultado da conversão. E quando quem lê for
+programa, prefira <code>array_agg</code>: array de verdade, sem depender de separador.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

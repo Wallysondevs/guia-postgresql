@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transação na aplicação | Guia PostgreSQL</title>
+<meta name="description" content="Transação na aplicação: onde fica o commit, por que a transação tem de ser curta, o que fazer com efeitos externos e como escrever o retry do erro de serialização.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Transação na <span class="hl">aplicação</span></h1>
+<p class="intro">A Ana mandou o site da padaria gravar um pedido: primeiro o pedido, depois os itens, depois a
+baixa do estoque, depois o e-mail de confirmação. O programador pôs um <code>commit</code> depois de cada passo —
+parecia mais seguro, “assim não perco nada”. Na terceira venda do dia, o item foi recusado e o pedido ficou
+gravado, sem item, com o estoque baixado e sem e-mail. Nada disso é problema do banco: é do lugar onde o
+<code>commit</code> foi escrito. Nesta aula o assunto deixa de ser o banco e passa a ser o código em volta dele —
+onde a transação começa, onde termina, e o que fazer quando o banco devolve um erro que pede repetição.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma unidade de trabalho e por que ela é a fronteira da transação.</li>
+  <li>Onde o <code>commit</code> deve ficar — e por que no meio nunca é o lugar.</li>
+  <li>Por que a transação curta importa, mesmo quando “funciona”.</li>
+  <li>O que fazer com e-mail, pagamento e fila, que não voltam atrás.</li>
+  <li>Quais erros merecem retry e quais não merecem.</li>
+  <li>Como repetir uma transação sem duplicar dados.</li>
+  <li>O que o <code>idle in transaction</code> faz com a padaria.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o pedido que ficou pela metade</h2>
+
+<p>Uma venda no site da padaria tem quatro passos: gravar o pedido, gravar os itens, baixar o estoque e avisar
+o cliente. Se os quatro acontecem, tudo bem. Se um falha, o certo é que nada fique gravado — o cliente não
+recebe um pedido que a padaria não conhece, e o estoque não baixa por uma venda que não existiu. É exatamente
+isso que uma transação garante, e é por isso que a fronteira dela tem de coincidir com a fronteira do
+<em>caso de uso</em>: a venda inteira, não cada passo.</p>
+
+<p>O erro mais comum não é esquecer o <code>begin</code>. É colocar o <code>commit</code> cedo demais, achando
+que está sendo cuidadoso. Cada <code>commit</code> é uma promessa irrevogável: a partir dele, aquele dado é
+verdade para todo mundo, inclusive para os backups. Um <code>commit</code> no meio do caso de uso transforma
+uma operação atômica em duas ou três operações independentes — e, quando a seguinte falha, o banco fica num
+estado que nenhuma regra de negócio previu.</p>
+
+<p>Do outro lado está o código de aplicação, que tem particularidades que o <code>psql</code> não tem: conexões
+vindas de um pool, que podem ser reaproveitadas com estado sujo; camadas que abrem transação sozinhas, como
+ORMs; exceções que sobem e são capturadas longe do <code>begin</code>; e chamadas a serviços externos que não
+participam da transação. A aula é sobre esses quatro perigos.</p>
+
+<h2>2. A unidade de trabalho</h2>
+
+<p>A fronteira da transação deve ser a <em>unidade de trabalho</em>: o conjunto de mudanças que só faz sentido
+juntas. Se o usuário pode ver metade, são duas unidades. Se metade quebra a regra de negócio, é uma unidade só.
+“Gravar o pedido e os itens” é uma unidade. “Gravar o pedido e atualizar o relatório do mês” também pode ser —
+se o relatório for derivado e a consistência importar. “Gravar o pedido e mandar o e-mail” já não é: e-mail não
+volta atrás.</p>
+
+<dl class="anatomy">
+<dt>unidade de trabalho</dt>
+<dd>O conjunto de mudanças que precisa ser confirmado ou descartado junto. É a fronteira natural da transação.</dd>
+<dt>commit no fim</dt>
+<dd>A regra de ouro: abrir no começo do caso de uso, confirmar no fim, quando todos os passos deram certo.</dd>
+<dt>autocommit</dt>
+<dd>Fora de uma transação explícita, cada comando é confirmado sozinho. Bom para <code>psql</code>, perigoso no código.</dd>
+<dt>transação implícita</dt>
+<dd>A transação de um comando só. Todo <code>insert</code> solto é assim: atômico, mas sozinho.</dd>
+<dt>transação curta</dt>
+<dd>Transação que dura milissegundos, não segundos. Segura locks e impede a limpeza do banco enquanto está aberta.</dd>
+<dt>idle in transaction</dt>
+<dd>Estado de sessão com transação aberta e nada acontecendo. Ocupa conexão, segura locks e atrasa o vacuum.</dd>
+<dt>pool de conexões</dt>
+<dd>Conjunto de conexões reaproveitadas. Se uma volta com transação aberta, a próxima requisição herda o problema.</dd>
+<dt>efeito externo</dt>
+<dd>Algo fora do banco: e-mail, cobrança, fila, arquivo. Não participa da transação e não pode ser desfeito.</dd>
+<dt>outbox</dt>
+<dd>Padrão que grava o “aviso a enviar” na mesma transação e deixa o envio para um processo separado.</dd>
+<dt>retry</dt>
+<dd>Repetir a transação inteira depois de um erro que o banco sinalizou como temporário.</dd>
+<dt>backoff</dt>
+<dd>Esperar um pouco mais a cada tentativa, com um sorteio no intervalo, para as transações não se encontrarem de novo.</dd>
+<dt>idempotência</dt>
+<dd>Propriedade de uma operação que pode ser repetida sem mudar o resultado. É o que torna o retry seguro.</dd>
+<dt>SQLSTATE</dt>
+<dd>O código de cinco caracteres do erro. <code>40001</code> e <code>40P01</code> são os que pedem retry.</dd>
+</dl>
+
+<p>Note que a unidade de trabalho é uma decisão de negócio, não técnica. Quem sabe se “baixar estoque” e
+“gravar pedido” são inseparáveis é a Ana, não o programador. O programador traduz essa decisão para o
+<code>begin</code> e o <code>commit</code> — e, quando traduz errado, o banco obedece.</p>
+
+<h2>3. O commit no lugar certo</h2>
+
+<p>O caso abaixo é o do começo da aula, reduzido ao osso: gravar o pedido, confirmar, gravar o item. O item
+falha porque a quantidade é zero, e a regra <code>quantidade &gt; 0</code> recusa. O pedido já foi confirmado,
+então ele fica — vazio, sem item, com total <code>21.00</code>, esperando um relatório para descobrir que não
+devia existir.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pedidos=4;;valor:select count(*) from itens_pedido=6">
+  <p class="try-task">O <code>commit</code> no meio confirmou o pedido antes de ele ter item. Tire o
+  <code>commit</code> daquele ponto, deixe a transação cobrir os dois passos e feche com <code>rollback</code>
+  quando o erro acontecer. O Verificar cobra os quatro pedidos originais e os seis itens.</p>
+<pre class="sql">begin;
+
+insert into pedidos
+  (id, cliente_id, total)
+values (5, 1, 21.00);
+
+commit;
+
+insert into itens_pedido
+  (pedido_id, produto_id,
+   quantidade, preco_unitario)
+values (5, 3, 0, 18.50);</pre>
+<pre class="out">
+BEGIN
+INSERT 0 1
+COMMIT
+ERROR:  new row for relation "itens_pedido" violates check constraint "itens_pedido_quantidade_check"
+DETAIL:  Failing row contains (5, 3, 0, 18.50).
+</pre>
+<pre class="solucao">begin;
+
+insert into pedidos
+  (id, cliente_id, total)
+values (5, 1, 21.00);
+
+insert into itens_pedido
+  (pedido_id, produto_id,
+   quantidade, preco_unitario)
+values (5, 3, 0, 18.50);
+
+rollback;</pre>
+</div>
+
+<p>Na primeira versão, o banco fica com cinco pedidos e seis itens: um pedido fantasma. Na segunda, o erro
+derruba a transação inteira e o <code>rollback</code> fecha a conta — quatro pedidos, seis itens, nada perdido e
+nada inventado. Repare que a diferença entre as duas versões é uma linha de três palavras no lugar errado.</p>
+
+<p>Na aplicação, o desenho é o mesmo, com três cuidados que o terminal não mostra. Primeiro, o
+<code>begin</code> e o <code>commit</code> ficam na mesma camada — se uma função abre e outra fecha, alguém vai
+fechar duas vezes. Segundo, todo caminho de saída precisa fechar a transação: erro capturado, retorno antecipado,
+exceção que sobe, <em>timeout</em> de requisição. Terceiro, a conexão precisa voltar limpa para o pool — um
+<code>rollback</code> no bloco <code>finally</code> é a rede de segurança mais barata que existe.</p>
+
+<h2>4. Transação curta: o tempo é do banco, não seu</h2>
+
+<p>Transação curta não é elegância: é requisito. Enquanto uma transação está aberta, ela segura locks, mantém um
+retrato do banco vivo e impede que o <code>vacuum</code> remova versões antigas de linhas que ela ainda pode
+precisar ver. Uma transação de dez minutos numa tabela movimentada vira bloat, fila e, no limite, disco cheio.
+E o pior caso não é a transação longa: é a transação <em>parada</em>.</p>
+
+<pre class="term">loja=# select pid, state, xact_start, query
+loja-#   from pg_stat_activity
+loja-#  where state &lt;&gt; 'idle';
+ pid  |        state        |          xact_start          | query
+------+---------------------+------------------------------+----------------------
+ 4211 | idle in transaction | 2026-11-28 09:41:02.114-03  | update produtos set
+      |                     |                              | estoque = 199 ...
+(1 row)</pre>
+
+<p>Transcrição de um servidor real. Esse estado, <code>idle in transaction</code>, é o que aparece quando a
+aplicação abriu a transação, fez um <code>update</code> e foi fazer outra coisa — esperar o usuário clicar,
+chamar uma API, dormir. O banco está segurando <code>RowExclusiveLock</code> na tabela de produtos e um retrato
+vivo, e ninguém está usando nada disso. Com <code>idle_in_transaction_session_timeout</code> configurado, o
+servidor corta a sessão sozinho; sem, ela fica até alguém reiniciar.</p>
+
+<div class="trypg" data-goal="valor:select count(distinct t) from marcas=1">
+  <p class="try-task">A rotina abaixo grava duas marcas de tempo de transação e conta quantas transações
+  diferentes apareceram. Do jeito que está, são duas — cada comando é uma transação própria. Abra uma transação
+  em volta dos dois <code>insert</code> e rode de novo: as duas marcas têm de sair da mesma transação.</p>
+<pre class="sql">create table marcas (t bigint);
+
+insert into marcas
+select txid_current();
+
+insert into marcas
+select txid_current();
+
+select count(distinct t)
+  as transacoes
+from marcas;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+transacoes
+----------
+         2
+(1 row)
+</pre>
+<pre class="solucao">begin;
+
+create table marcas (t bigint);
+
+insert into marcas
+select txid_current();
+
+insert into marcas
+select txid_current();
+
+select count(distinct t)
+  as transacoes
+from marcas;
+
+commit;</pre>
+</div>
+
+<p>O número <code>2</code> da primeira versão é o retrato de um mal-entendido comum: “o banco junta tudo
+sozinho”. Não junta. Fora de uma transação explícita, cada comando é confirmado no instante em que termina — é
+o modo autocommit, ótimo no <code>psql</code> e traiçoeiro no código. Dentro do <code>begin</code>, os dois
+comandos compartilham a mesma transação e o mesmo identificador.</p>
+
+<p>Na prática, transação curta significa três coisas: não espere nada dentro dela (nem usuário, nem rede), não
+faça trabalho pesado nela (relatório grande fica fora, ou em transação <code>read only</code>) e não a mantenha
+enquanto o código conversa com outro sistema. Se o caso de uso precisa de duas etapas separadas por uma conversa
+com o mundo, ele são duas unidades de trabalho — e o dado intermediário precisa de um estado explícito, como
+“aguardando pagamento”.</p>
+
+<h2>5. Os efeitos externos: e-mail, pagamento, fila</h2>
+
+<p>Nada fora do banco participa da transação. Se o código manda o e-mail e depois o <code>commit</code> falha,
+o cliente recebe a confirmação de um pedido que não existe. Se o <code>commit</code> vem antes e o e-mail falha,
+o pedido existe e o cliente não sabe. Não existe ordem mágica: existem duas escolhas, e as duas pedem um plano.</p>
+
+<p>A primeira é o padrão <em>outbox</em>: na mesma transação em que grava o pedido, a aplicação grava uma linha
+numa tabela de avisos (“pedido 5 confirmado, avisar por e-mail”). Um processo separado lê essa tabela e envia.
+Se o envio falhar, a linha continua lá e é tentada de novo; se o <code>commit</code> falhar, o aviso não existe.
+Nada é enviado sem que o dado esteja confirmado, e nada é perdido por causa de um envio que não deu certo.</p>
+
+<p>A segunda é aceitar o “pelo menos uma vez”: enviar depois do <code>commit</code>, com retry, e assumir que
+em caso de falha o cliente pode receber o e-mail duas vezes. Para isso funcionar, o efeito precisa ser
+idempotente — um segundo e-mail igual não cobra duas vezes, uma segunda baixa de estoque cobra. Sem
+idempotência, o retry é uma fonte de erro maior que o problema que ele resolve.</p>
+
+<p>Pagamento é o caso extremo: a cobrança acontece fora, e o banco só registra o resultado. O desenho que
+sobrevive a falhas é sempre o mesmo — gravar a intenção antes (com um identificador único da operação), chamar o
+serviço externo, gravar o resultado depois. Se o processo morrer no meio, a intenção fica registrada e um
+processo de conciliação descobre o que aconteceu. O que não se faz é deixar a transação aberta esperando a
+resposta da operadora de cartão.</p>
+
+<h2>6. Retry: a parte que ninguém escreve</h2>
+
+<p>As aulas de isolamento e de deadlock mostraram os dois erros que o banco usa para dizer “tente de novo”:
+<code>40001</code> (<code>could not serialize access</code>) e <code>40P01</code>
+(<code>deadlock detected</code>). Os dois são temporários por natureza: a mesma transação, repetida do começo,
+costuma dar certo. O que não se repete é o comando que falhou — é a transação inteira, com as leituras
+incluídas.</p>
+
+<pre class="term">loja=# begin isolation level serializable;
+BEGIN
+loja=# update produtos set estoque = estoque - 1 where id = 3;
+ERROR:  could not serialize access due to concurrent update
+loja=# rollback;
+ROLLBACK
+loja=# begin isolation level serializable;
+BEGIN
+loja=# update produtos set estoque = estoque - 1 where id = 3;
+UPDATE 1
+loja=# commit;
+COMMIT</pre>
+
+<p>Transcrição de servidor real: a primeira tentativa falha, a segunda — idêntica, refeita do começo — passa.
+O retry bem escrito tem cinco peças. Primeiro, identificar o erro pelo <strong>SQLSTATE</strong>, não pelo texto
+da mensagem: o texto muda de idioma e de versão, o código não. Segundo, repetir a transação <em>inteira</em>,
+numa função que começa do zero. Terceiro, limitar o número de tentativas — três é um padrão comum — para não
+transformar um problema em laço infinito. Quarto, esperar entre tentativas, com espera crescente e um sorteio:
+dois clientes que repetem no mesmo milissegundo colidem de novo. Quinto, se todas as tentativas falharem,
+devolver um erro claro para o usuário, em vez de fingir sucesso.</p>
+
+<p>Erro de <code>unique</code> (<code>23505</code>) <em>não</em> é caso de retry cego: repetir vai falhar
+igual. Erro de sintaxe, de permissão ou de <code>check</code> também não — são definitivos e apontam bug ou dado
+inválido. Retry serve para falhas transitórias: conflito de concorrência, conexão perdida, servidor reiniciando.
+E, em todos os casos, o retry só é seguro se a operação for idempotente.</p>
+
+<h2>7. Idempotência: repetir sem duplicar</h2>
+
+<p>Idempotência é a propriedade de repetir uma operação sem mudar o resultado. É o que permite ao retry ser
+seguro: se a primeira tentativa chegou a gravar e o erro veio depois, a segunda não pode duplicar. No banco, a
+ferramenta é <code>on conflict</code> — e o pré-requisito é uma chave que identifique a operação, não uma
+sequência qualquer.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from cupons=1;;texto:INSERT 0 0">
+  <p class="try-task">O cupom de boas-vindas está sendo criado duas vezes — e a segunda tentativa explode com
+  chave duplicada, que é justamente o que não pode acontecer no meio de um retry. Faça a segunda gravação ser
+  ignorada em silêncio e rode de novo.</p>
+<pre class="sql">create table cupons (
+  codigo text primary key,
+  desconto int not null
+);
+
+insert into cupons
+  (codigo, desconto)
+values ('BEMVINDO', 10);
+
+insert into cupons
+  (codigo, desconto)
+values ('BEMVINDO', 10);</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "cupons_pkey"
+DETAIL:  Key (codigo)=(BEMVINDO) already exists.
+</pre>
+<pre class="solucao">create table cupons (
+  codigo text primary key,
+  desconto int not null
+);
+
+insert into cupons
+  (codigo, desconto)
+values ('BEMVINDO', 10);
+
+insert into cupons
+  (codigo, desconto)
+values ('BEMVINDO', 10)
+on conflict (codigo) do nothing;</pre>
+</div>
+
+<p>A segunda gravação passa a responder <code>INSERT 0 0</code> — zero linha inserida, nenhum erro. A tabela
+tem um cupom, como devia. É a diferença entre “já existe, então quebra” e “já existe, então tudo bem”: num retry,
+a primeira reação derruba a transação inteira por um problema que não existe mais.</p>
+
+<p>Quando a operação não cabe num <code>unique</code> — uma cobrança, por exemplo — a chave de idempotência é
+explícita: a aplicação gera um identificador único por tentativa de negócio (não por requisição HTTP), grava na
+tabela com <code>unique</code> e usa o mesmo identificador ao repetir. Assim, a segunda tentativa encontra o
+registro da primeira e sabe que o trabalho já foi feito, em vez de refazê-lo.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O commit a cada linha do lote</p>
+<p>Uma importação de preços gravava cada produto com <code>commit</code> próprio. No produto 340, um preço
+inválido estourou a regra e o lote parou no meio: metade dos preços novos, metade dos velhos, e ninguém sabia
+onde estava a fronteira. A correção foi uma transação por arquivo, com <code>rollback</code> em caso de erro e
+recusa do lote inteiro.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A conexão do pool que voltou suja</p>
+<p>Um <code>return</code> antecipado saiu da função sem <code>commit</code> nem <code>rollback</code>. A conexão
+voltou para o pool com transação aberta, e a requisição seguinte — de outro cliente — herdou o estado. O sintoma
+foi bizarro: um pedido apareceu com dados da venda anterior. O conserto foi um <code>rollback</code> garantido
+no <code>finally</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O retry sem sorteio</p>
+<p>Três instâncias repetindo a mesma transação com espera fixa de 100 milissegundos colidiam sempre no mesmo
+instante e falhavam juntas, três vezes, até desistir. O conserto foi espera crescente com sorteio: 100ms, 200ms,
+400ms, cada uma com um ruído aleatório. O volume de erros caiu sem tocar em índice nenhum.</p>
+</div>
+
+<h2>9. Duas tabelas para consultar depois</h2>
+
+<p>A primeira resume onde abrir e fechar a transação em cada situação típica. A segunda responde a pergunta que
+aparece no meio do incidente: este erro merece retry ou é bug?</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde fica o commit, por situação</caption>
+<thead><tr><th>Situação</th><th>Fronteira da transação</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td>requisição HTTP</td><td>uma transação por requisição, do começo ao fim do caso de
+uso</td><td>não espere o usuário nem a rede dentro dela</td></tr>
+<tr><td>job em lote</td><td>uma por arquivo, ou por lote pequeno</td><td>lote grande segura locks e atrasa o
+<code>vacuum</code></td></tr>
+<tr><td>chamada a serviço externo</td><td>fora da transação, com intenção gravada antes</td><td>use
+<code>outbox</code> ou idempotência</td></tr>
+<tr><td>relatório longo</td><td>transação <code>read only</code>, de preferência
+<code>repeatable read</code></td><td>não misture com escrita no mesmo caso de uso</td></tr>
+<tr><td>migração de esquema</td><td>uma transação por migração, com <code>lock_timeout</code></td><td>em tabela
+quente, planeje janela</td></tr>
+<tr><td>fila / consumidor</td><td>uma por mensagem, confirmando depois do <code>commit</code></td><td>mensagem
+repetida exige operação idempotente</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros: repetir ou corrigir?</caption>
+<thead><tr><th>SQLSTATE</th><th>Erro</th><th>Retry?</th></tr></thead>
+<tbody>
+<tr><td><code>40001</code></td><td>conflito de serialização</td><td>sim, a transação inteira, com
+backoff</td></tr>
+<tr><td><code>40P01</code></td><td>deadlock detected</td><td>sim, a transação inteira, com backoff</td></tr>
+<tr><td><code>23505</code></td><td>violação de <code>unique</code></td><td>não: trate com
+<code>on conflict</code> ou corrija o dado</td></tr>
+<tr><td><code>23514</code></td><td>violação de <code>check</code></td><td>não: o dado não passa na regra de
+negócio</td></tr>
+<tr><td><code>57014</code></td><td>comando cancelado por <em>timeout</em></td><td>só depois de entender por que
+demorou</td></tr>
+<tr><td><code>08006</code></td><td>falha de conexão</td><td>sim, mas confirme antes se a transação foi confirmada
+(depois, idempotência)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Guarde a linha do <code>08006</code>: conexão que cai no meio do <code>commit</code> é o caso em que nem o
+banco nem a aplicação sabem se a transação valeu. É por isso que a idempotência não é preciosismo de arquiteto —
+é o que permite repetir sem medo quando não se sabe o resultado da tentativa anterior.</p>
+
+<h2>10. Um exercício e três perguntas</h2>
+
+<p>A tradução, como sempre. “Esses passos são uma coisa só” é <code>begin</code> antes do primeiro e
+<code>commit</code> depois do último. “Isso não volta atrás” é efeito externo: fica fora ou vira
+<code>outbox</code>. “O banco pediu para repetir” é retry da transação inteira, com backoff e limite. “Repetir
+não pode duplicar” é <code>on conflict</code> e chave de idempotência. O exercício pede a cláusula que faz a
+segunda gravação ser ignorada.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Repita sem quebrar</p>
+<div class="ex-code">begin;
+
+insert into cupons
+  (codigo, desconto)
+values ('BEMVINDO', 10)
+on <input data-answer="conflict"> (codigo) do nothing;
+
+commit;</div>
+<p class="ex-dica">Dica: é a palavra que completa <code>on ... do nothing</code> e exige um índice ou chave
+primária na coluna citada entre parênteses. Sem ela, o retry morre com <code>23505</code>.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Onde deve ficar o <code>commit</code> de uma venda com
+pedido, itens e baixa de estoque?</p>
+<label><input type="radio" name="q1"> depois de cada passo, para não perder nada se o próximo falhar</label>
+<label><input type="radio" name="q1"> no fim, quando todos os passos deram certo</label>
+<label><input type="radio" name="q1"> antes de começar, para liberar os locks mais rápido</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que a transação precisa ser curta?</p>
+<label><input type="radio" name="q2"> porque o PostgreSQL cancela transações com mais de cinco minutos</label>
+<label><input type="radio" name="q2"> porque cada <code>commit</code> é caro e o disco enche</label>
+<label><input type="radio" name="q2"> porque ela segura locks e impede que o <code>vacuum</code> limpe as versões
+antigas</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Quais erros merecem retry da transação inteira?</p>
+<label><input type="radio" name="q3"> <code>40001</code> e <code>40P01</code></label>
+<label><input type="radio" name="q3"> <code>23505</code> e <code>23514</code></label>
+<label><input type="radio" name="q3"> qualquer erro, desde que se espere um segundo</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>A transação pertence ao caso de uso, não ao comando: abre no começo da unidade de trabalho e fecha no fim,
+com <code>commit</code> quando tudo deu certo e <code>rollback</code> em qualquer outro caminho de saída. Um
+<code>commit</code> no meio é uma promessa irrevogável sobre um trabalho inacabado, e é a origem dos registros
+órfãos que aparecem nos relatórios.</p>
+
+<p>Fora de uma transação explícita, cada comando é confirmado sozinho: dois <code>insert</code> soltos são duas
+transações, com dois identificadores. Transação curta é requisito — ela segura locks, mantém retrato vivo e
+atrasa o <code>vacuum</code>, e o estado <code>idle in transaction</code> é o pior deles, porque nem trabalha nem
+solta. Efeitos externos ficam fora: <code>outbox</code> ou idempotência, nunca espera de rede dentro do
+<code>begin</code>.</p>
+
+<p>Retry é para <code>40001</code> e <code>40P01</code>: repetir a transação inteira, identificar o erro pelo
+SQLSTATE, limitar tentativas e esperar com backoff mais sorteio. Para que repetir não duplique, a operação
+precisa ser idempotente — <code>on conflict</code> com uma chave de negócio, ou uma chave de idempotência
+explícita. Com isso, o nível 2 fecha: transações, isolamento, locks e concorrência estão no lugar, e a partir
+daqui o guia entra em produção de verdade — backup, réplica e monitoramento.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

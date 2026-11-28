@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anti-join | Guia PostgreSQL</title>
+<meta name="description" content="Quem não tem pedido: anti-join com left join e is null, not exists e not in — e a armadilha do NULL que faz a lista voltar vazia sem erro nenhum.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Anti-join</span></h1>
+<p class="intro">A Ana quer mandar um cupom de retorno para quem se cadastrou e nunca comprou. Parece a
+consulta mais fácil do mundo — “me dá os clientes sem pedido” — e é uma das que mais enganam quem está
+começando. Nesta aula ela aprende as três formas de perguntar pela <em>ausência</em>, vê a que devolve lista
+vazia sem nenhum erro e entende por que o <code>NULL</code> é o culpado.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um anti-join: procurar justamente quem <em>não</em> tem par.</li>
+  <li>Por que <code>join</code> comum com <code>where ... is null</code> nunca devolve nada.</li>
+  <li>A forma clássica: <code>left join</code> mais <code>is null</code>.</li>
+  <li>A forma que se lê como uma frase: <code>not exists</code>.</li>
+  <li><code>not in</code> e o buraco do <code>NULL</code>: a lista vazia que parece “ninguém”.</li>
+  <li>Como escrever a mesma pergunta de três jeitos e conferir que os três concordam.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o cupom para quem nunca voltou</h2>
+
+<p>A padaria tem uma promoção de retorno: dez por cento na próxima compra para quem se cadastrou no site e
+ainda não pediu nada. A Ana precisa da lista. No papel seria fácil: pegue a lista de clientes, risque quem
+aparece na lista de pedidos, o que sobrar é o público do cupom.</p>
+
+<p>O problema é que o SQL não tem “risque”. Ele tem junções, que combinam linhas, e funções de agregação, que
+resumem linhas — nenhuma das duas diz “me mostre o que não está lá”. A pergunta pela ausência precisa ser
+traduzida: em vez de “quem não tem pedido”, você pede “quem ficou com o lado do pedido vazio na junção”. É o
+mesmo resultado, com outra lógica.</p>
+
+<p>Compare com a lista de presença da escola. Para saber quem faltou, você não procura o nome de cada
+aluno na lista de presentes e anota “achei” — você procura e anota quando <em>não</em> acha. O SQL faz igual,
+só que de um jeito menos intuitivo: primeiro ele monta a lista com todo mundo, depois marca quem não tem
+presença. Quem está na lista de clientes e não aparece com pedido é quem faltou à compra.</p>
+
+<p>Esse tipo de consulta tem nome: <strong>anti-join</strong>. O prefixo “anti” não é de rebeldia — é de
+conjunto: ela devolve o complemento. E aparece em toda parte: produtos que nunca foram vendidos, pedidos sem
+item, alunos sem matrícula, notas fiscais sem pagamento. Quem aprende as três formas de escrever sai do
+sufoco em qualquer banco.</p>
+
+<h2>2. A pergunta do avesso: procurar o buraco</h2>
+
+<p>A ideia que destrava é olhar a junção como uma tabela de duas colunas: de um lado o cliente, do outro o
+pedido. Quando o cliente tem pedido, a linha vem cheia. Quando não tem, o lado do pedido fica vazio — e
+“vazio”, no banco, tem nome: <code>NULL</code>. O anti-join é a consulta que procura justamente essas linhas
+com buraco.</p>
+
+<p>Um jeito de ver o buraco antes de filtrar é rodar a junção sem filtro nenhum e olhar a coluna do pedido. A
+Ana fez isso depois de cadastrar a Dora, a cliente nova que ainda não comprou:</p>
+
+<pre class="term">loja=# select c.nome, p.id as pedido
+loja-# from clientes c
+loja-# left join pedidos p on p.cliente_id = c.id
+loja-# order by c.nome;
+nome | pedido
+-----+-------
+Ana  |      1
+Ana  |      2
+Bia  |      3
+Caio |      4
+Dora |
+(5 rows)</pre>
+
+<p>Cinco linhas: a Ana aparece duas vezes porque tem dois pedidos, e a Dora aparece com a coluna do pedido em
+branco. Esse branco é o <code>NULL</code> que a próxima seção vai filtrar. Repare que a linha da Dora
+<em>existe</em> — é isso que o <code>left join</code> garante: todo mundo da tabela da esquerda aparece, tenha
+par ou não.</p>
+
+<p>Aqui vale um aviso que vale para a aula inteira: o <code>is null</code> só funciona em cima de uma coluna
+que é sempre preenchida quando há par. Por isso se usa <code>p.id</code> — a chave primária do pedido, que
+nunca é nula em um pedido de verdade. Se você filtrar por uma coluna opcional (<code>p.status</code>, por
+exemplo), o buraco se confunde com dado faltando e a resposta vem errada.</p>
+
+<h2>3. As três formas de perguntar a mesma coisa</h2>
+
+<p>O SQL tem três construções que respondem “quem não tem par”, e todas devolvem o mesmo resultado quando
+escritas direito. A primeira é explícita: junte tudo com <code>left join</code> e fique só com as linhas em
+que o outro lado ficou nulo. A segunda troca a junção por uma pergunta existencial: “não existe pedido desse
+cliente?”. A terceira usa o operador de conjunto: “o id deste cliente não está na lista de ids que fizeram
+pedido”.</p>
+
+<p>A escolha entre elas é de leitura e de segurança, não de velocidade — o planejador do PostgreSQL costuma
+transformar as duas primeiras na mesma coisa. O que muda de verdade é o comportamento diante do
+<code>NULL</code>: <code>not in</code> é o único que pode devolver lista vazia quando existe um valor nulo no
+meio, e é por isso que ele é o vilão da seção 6. Quando estiver em dúvida, escreva
+<code>not exists</code>: ele diz exatamente o que você quer e não tem armadilha.</p>
+
+<h2>4. Passo 1 — o left join e o buraco</h2>
+
+<p>Primeiro o caminho explícito. A consulta abaixo cadastra a Dora e tenta achar quem não tem pedido — mas usa
+<code>join</code> comum em vez de <code>left join</code>. Rode e veja o resultado vazio: não é que ninguém
+esteja sem pedido; é que essa junção não consegue produzir buraco.</p>
+
+<div class="trypg" data-goal="texto:Dora;;texto:(1 row)">
+  <p class="try-task">Rode: o resultado vem vazio. Troque <code>join</code> por <code>left join</code> e rode
+  de novo — a Dora tem de aparecer sozinha, com o pedido nulo.</p>
+<pre class="sql">insert into clientes (nome, email)
+values ('Dora',
+        'dora@loja.test');
+
+select c.nome
+from clientes c
+join pedidos p
+  on p.cliente_id = c.id
+where p.id is null;</pre>
+<pre class="out">
+INSERT 0 1
+nome
+----
+(0 rows)
+</pre>
+  <pre class="solucao">insert into clientes (nome, email)
+values ('Dora',
+        'dora@loja.test');
+
+select c.nome
+from clientes c
+left join pedidos p
+  on p.cliente_id = c.id
+where p.id is null;</pre>
+</div>
+
+<p>Entender por que o <code>join</code> comum devolve vazio é metade da aula. Ele só produz linhas onde os dois
+lados casam; se não há pedido, a linha não existe — logo, não há <code>NULL</code> para o <code>where</code>
+encontrar. O filtro <code>p.id is null</code> procura um buraco que esse tipo de junção nunca cava.</p>
+
+<p>Com <code>left join</code>, todo cliente entra. Quem tem pedido ganha uma linha por pedido; quem não tem
+ganha uma linha com as colunas do pedido em <code>NULL</code>. Aí o filtro funciona: sobra só a Dora. É o
+anti-join na forma mais explícita — e a que mais gente entende na primeira leitura.</p>
+
+<h2>5. Passo 2 — not exists, a pergunta existencial</h2>
+
+<p>A segunda forma lê como uma frase: “selecione os clientes para os quais <em>não existe</em> pedido com o
+id deles”. O <code>exists</code> não devolve dados: devolve verdadeiro ou falso, e para assim que encontra a
+primeira linha. O <code>not</code> inverte. A subconsulta é correlacionada — ela usa o <code>c.id</code> da
+linha que está sendo testada.</p>
+
+<div class="trypg" data-goal="texto:Dora;;texto:(1 row)">
+  <p class="try-task">Rode e veja que a lista vem vazia: a correlação compara <code>p.id</code> com
+  <code>c.id</code>, e isso nunca responde a pergunta certa. Troque para <code>p.cliente_id = c.id</code> e
+  rode de novo.</p>
+<pre class="sql">insert into clientes (nome, email)
+values ('Dora',
+        'dora@loja.test');
+
+select c.nome
+from clientes c
+where not exists (
+  select 1 from pedidos p
+  where p.id = c.id);</pre>
+<pre class="out">
+INSERT 0 1
+nome
+----
+(0 rows)
+</pre>
+  <pre class="solucao">insert into clientes (nome, email)
+values ('Dora',
+        'dora@loja.test');
+
+select c.nome
+from clientes c
+where not exists (
+  select 1 from pedidos p
+  where p.cliente_id = c.id);</pre>
+</div>
+
+<p>A correlação errada é sutil porque ela até faz sentido em português: “não existe pedido com o id do
+cliente”. O problema é que id de pedido e id de cliente são sequências diferentes que por acaso começam em 1.
+Enquanto os números coincidirem, a consulta responde alguma coisa; quando não coincidem, ela responde
+bobagem. A pergunta certa é “não existe pedido <em>deste cliente</em>”, e isso se escreve com a chave
+estrangeira.</p>
+
+<p>Duas vantagens do <code>not exists</code> que valem decorar. Primeira: ele não precisa que a coluna
+comparada seja nula ou não — não há armadilha de <code>NULL</code>, porque ele testa existência, não
+igualdade. Segunda: com um índice em <code>pedidos.cliente_id</code>, o banco responde rápido mesmo com muita
+gente cadastrada, porque ele para na primeira linha que encontra.</p>
+
+<h2>6. Passo 3 — not in e o NULL que engana</h2>
+
+<p>A terceira forma é a mais curta e a mais perigosa. A ideia é: pegue a lista de ids que fizeram pedido e
+devolva os clientes cujo id <em>não está</em> nela. Quando a lista é de valores simples, funciona. Quando a
+lista vem de uma subconsulta e aparece um <code>NULL</code> no meio, o resultado desaba — e desaba para o lado
+silencioso: lista vazia, sem erro.</p>
+
+<p>A caixa mostra o problema com uma coluna parecida, mas com valores de texto: a cidade. A Dora não tem
+cidade cadastrada. Rodar <code>cidade not in ('São Paulo')</code> deveria devolver todo mundo que não mora em
+São Paulo, inclusive ela. Veja o que acontece.</p>
+
+<div class="trypg" data-goal="texto:(2 rows);;texto:Dora">
+  <p class="try-task">Rode: a Dora não aparece, e a lista tem uma linha só. Troque o filtro por
+  <code>cidade is distinct from 'São Paulo'</code>, que trata o nulo como um valor, e rode de novo — agora
+  são duas linhas.</p>
+<pre class="sql">insert into clientes (nome, email)
+values ('Dora',
+        'dora@loja.test');
+
+select nome
+from clientes
+where cidade not in ('São Paulo');</pre>
+<pre class="out">
+INSERT 0 1
+nome
+----
+Bia
+(1 row)
+</pre>
+  <pre class="solucao">insert into clientes (nome, email)
+values ('Dora',
+        'dora@loja.test');
+
+select nome
+from clientes
+where cidade is distinct from
+      'São Paulo';</pre>
+</div>
+
+<p>A explicação é a regra mais importante sobre <code>NULL</code> em SQL: ele não é um valor, é a ausência de
+valor. Comparar qualquer coisa com <code>NULL</code> não dá verdadeiro nem falso — dá <code>NULL</code>, que o
+<code>where</code> trata como “não passa”. Para a Dora, <code>cidade not in ('São Paulo')</code> vira
+<code>NULL not in ('São Paulo')</code>, que vira <code>NULL</code>, e a linha é descartada em silêncio.</p>
+
+<p>O mesmo acontece quando o <code>NULL</code> está do outro lado. Se a subconsulta do <code>not in</code>
+devolver um valor nulo, a comparação vira <code>NULL</code> para <em>todas</em> as linhas, e o resultado fica
+vazio — mesmo que existam clientes sem pedido. É o caso mais traiçoeiro, porque a consulta parece certa e a
+resposta parece “ninguém”:</p>
+
+<pre class="term">loja=# select nome from clientes
+loja-# where cidade not in (
+loja-#   select cidade from clientes
+loja-#   where nome in ('Ana', 'Dora'));
+nome
+----
+(0 rows)</pre>
+
+<p>Zero linhas. A lista interna tem “São Paulo” e um <code>NULL</code> (a cidade da Dora); o
+<code>not in</code> compara cada cidade com os dois valores e, para todos os clientes, o resultado é
+<code>NULL</code>. O conserto é nunca usar <code>not in</code> com coluna que aceita nulo — ou filtrar o nulo
+dentro da subconsulta (<code>where cidade is not null</code>), ou trocar por <code>not exists</code>, que não
+compara valores e por isso não sofre.</p>
+
+<dl class="anatomy">
+<dt>left join pedidos p</dt>
+<dd>A junção que preserva todos os clientes, inclusive os que não têm pedido.</dd>
+<dt>on p.cliente_id = c.id</dt>
+<dd>A condição do par. Sem par, as colunas de <code>p</code> vêm nulas.</dd>
+<dt>where p.id is null</dt>
+<dd>O filtro do buraco. Use a chave primária do outro lado, nunca uma coluna opcional.</dd>
+<dt>not exists ( select 1 …)</dt>
+<dd>A versão existencial. O <code>select 1</code> é convenção: o conteúdo não importa, só se há linha.</dd>
+<dt>where p.cliente_id = c.id</dt>
+<dd>A correlação da subconsulta: é o que amarra a linha interna à linha externa.</dd>
+<dt>is distinct from</dt>
+<dd>Comparação que trata <code>NULL</code> como valor: <code>NULL is distinct from 'x'</code> é
+verdadeiro.</dd>
+</dl>
+
+<p>Uma conferência que vale virar hábito: depois de escrever qualquer anti-join, conte os dois lados. O
+número de clientes (quatro, com a Dora) precisa ser igual ao número de clientes com pedido mais o número de
+clientes sem pedido. Se a soma não fechar, a consulta está perdendo gente no caminho — quase sempre por causa
+de uma junção comum no lugar de <code>left join</code>, ou de um <code>not in</code> com nulo. É a mesma
+conferência de gaveta das aulas anteriores, aplicada a conjuntos: os pedaços têm de somar o todo.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O cupom foi para quem já comprava</p>
+<p>A equipe escreveu o anti-join com <code>join</code> comum e o <code>where p.id is null</code>, e a lista
+veio vazia. Concluíram que “todo mundo já comprou” e mandaram o cupom para a base inteira. Duas semanas
+depois, a Dora reclamou que nunca recebeu nada. O conserto foi trocar uma palavra: <code>left join</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A lista de produtos que nunca venderam, vazia por causa de um nulo</p>
+<p>O relatório usava <code>where id not in (select produto_id from itens_pedido)</code>. Funcionou por meses,
+até alguém criar um item com produto nulo (a coluna era opcional naquela tabela antiga). A partir daí, o
+relatório passou a devolver zero linhas todos os dias — e ninguém notou, porque zero produtos não vendidos
+parece boa notícia. O conserto foi <code>not exists</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O anti-join que ficou lento e o índice que resolveu</p>
+<p>Com dez clientes, qualquer forma responde na hora. Com duzentos mil, o <code>left join</code> sem índice em
+<code>pedidos.cliente_id</code> varria a tabela de pedidos inteira para cada cliente. O
+<code>create index on pedidos (cliente_id)</code> derrubou o tempo para milissegundos. Índice não muda o
+resultado; muda quanto tempo você espera por ele.</p>
+</div>
+
+<h2>8. As tabelas de referência</h2>
+
+<p>A primeira tabela compara as três formas; a segunda é a que salva no aperto, porque mostra o que o
+<code>NULL</code> faz com cada tipo de comparação.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Três formas de escrever o mesmo anti-join</caption>
+<thead><tr><th>Forma</th><th>Como fica</th><th>Ponto de atenção</th></tr></thead>
+<tbody>
+<tr><td><code>left join</code> + <code>is null</code></td><td><code>left join pedidos p on p.cliente_id = c.id
+where p.id is null</code></td><td>filtre pela chave primária do outro lado</td></tr>
+<tr><td><code>not exists</code></td><td><code>where not exists (select 1 from pedidos p where p.cliente_id =
+c.id)</code></td><td>a correlação tem de usar a chave estrangeira</td></tr>
+<tr><td><code>not in</code></td><td><code>where id not in (select cliente_id from pedidos)</code></td><td>só é
+seguro se a coluna da subconsulta não aceitar nulo</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que o NULL faz com cada comparação</caption>
+<thead><tr><th>Expressão</th><th>Resultado</th><th>Consequência no where</th></tr></thead>
+<tbody>
+<tr><td><code>NULL = 'x'</code></td><td><code>NULL</code></td><td>a linha não passa</td></tr>
+<tr><td><code>NULL &lt;&gt; 'x'</code></td><td><code>NULL</code></td><td>a linha não passa</td></tr>
+<tr><td><code>NULL not in ('x')</code></td><td><code>NULL</code></td><td>a linha não passa — o caso da Dora</td></tr>
+<tr><td><code>coluna is null</code></td><td>verdadeiro ou falso</td><td>é assim que se testa o nulo</td></tr>
+<tr><td><code>NULL is distinct from 'x'</code></td><td>verdadeiro</td><td>trata o nulo como valor comum</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A pergunta agora é outra, e é a mesma ideia com outras tabelas: <em>quais produtos nunca foram
+vendidos?</em> Não há produto sem venda no banco da padaria — os quatro já apareceram em algum pedido —, então
+o resultado do exercício é uma lista vazia, e isso é a resposta certa: nenhum produto ficou encalhado.</p>
+
+<p>Antes de escrever, traduza: “produtos” é <code>select nome from produtos</code>; “nunca foram vendidos” é o
+anti-join com <code>itens_pedido</code>, que é onde a venda aparece; e a coluna que liga as duas é
+<code>itens_pedido.produto_id</code>. Note que aqui a chave estrangeira está na tabela filha, e é ela que você
+compara com <code>produtos.id</code>.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o anti-join</p>
+<div class="ex-code">select p.nome
+from produtos p
+where not exists (
+  select 1 from itens_pedido i
+  where i.<input data-answer="produto_id"> = p.id);</div>
+<p class="ex-dica">Dica: é a coluna de <code>itens_pedido</code> que aponta para o produto — o nome da tabela no
+singular mais <code>_id</code>.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>A pergunta pela ausência tem três traduções e um inimigo comum. O <code>left join</code> com
+<code>is null</code> é a mais explícita; o <code>not exists</code> é a mais legível e a mais segura; o
+<code>not in</code> é o mais curto e o único que quebra na presença de <code>NULL</code>. Todos devolvem o
+mesmo resultado quando escritos com a chave certa.</p>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. Por que <code>join</code> comum com
+<code>where p.id is null</code> devolve sempre vazio?</p>
+<label><input type="radio" name="q1"> porque essa junção só produz linhas onde os dois lados casam, então nunca
+gera nulo</label>
+<label><input type="radio" name="q1"> porque o <code>is null</code> só funciona com <code>left join</code> por
+regra de sintaxe</label>
+<label><input type="radio" name="q1"> porque <code>p.id</code> é chave primária e não aceita nulo</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. A consulta com <code>not in</code> devolveu zero linhas,
+mas existem clientes sem pedido. Qual é a causa mais provável?</p>
+<label><input type="radio" name="q2"> o banco está sem índice na tabela de pedidos</label>
+<label><input type="radio" name="q2"> a subconsulta tem mais de mil linhas</label>
+<label><input type="radio" name="q2"> apareceu um <code>NULL</code> na lista comparada, e toda comparação com
+nulo dá nulo</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. No <code>left join</code> do anti-join, qual coluna usar no
+<code>is null</code>?</p>
+<label><input type="radio" name="q3"> qualquer coluna que possa ser nula, como <code>p.status</code></label>
+<label><input type="radio" name="q3"> a chave primária do lado que pode faltar, como <code>p.id</code></label>
+<label><input type="radio" name="q3"> a coluna de nome do cliente</label>
+</div>
+
+<p>Na próxima aula a Ana volta para o lado dos números: contar, somar e tirar média — e descobre que
+<code>count(*)</code> e <code>count(coluna)</code> não são a mesma coisa quando existe nulo no meio.</p>
+
+<h2>Resumo</h2>
+
+<p>Anti-join é a consulta que devolve quem <em>não</em> tem par: clientes sem pedido, produtos sem venda,
+pedidos sem item. A forma explícita é <code>left join</code> mais <code>where p.id is null</code> — e o
+detalhe que faz funcionar é o <code>left</code>: com <code>join</code> comum não existe buraco para
+filtrar.</p>
+
+<p>A forma legível é <code>not exists (select 1 from pedidos p where p.cliente_id = c.id)</code>: lê-se como
+“não existe pedido deste cliente” e não tem armadilha de nulo, porque testa existência em vez de comparar
+valores. A forma curta é <code>not in</code>, e ela é segura somente quando a coluna da subconsulta não aceita
+<code>NULL</code>.</p>
+
+<p>E o <code>NULL</code>: ele não é valor, é ausência. Qualquer comparação com ele dá <code>NULL</code>, e o
+<code>where</code> descarta essas linhas sem avisar. Você testa o nulo com <code>is null</code>, trata o nulo
+como valor com <code>is distinct from</code>, e evita o <code>not in</code> quando a coluna pode ser nula. Com
+isso, a lista do cupom sai certa — e a Dora recebe o desconto que merecia.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

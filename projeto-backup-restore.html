@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backup e restauro | Guia PostgreSQL</title>
+<meta name="description" content="Projeto de backup na padaria: tirar um retrato do banco, sobreviver a um update sem where, restaurar num banco novo e provar com contagens que está tudo lá.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Backup e <span class="hl">restauro</span></h1>
+<p class="intro">A Ana vende pão há doze anos e guarda o caderno de fiados numa gaveta. O banco da padaria
+é a versão moderna da gaveta: tem os clientes, os produtos, os pedidos e os itens de cada pedido. Nesta
+página ela monta o procedimento que separa um susto de um prejuízo — tirar uma cópia do banco, derrubar
+os dados de propósito, restaurar e <strong>provar</strong> que tudo voltou. É o projeto mais importante
+do guia, porque é o único que se testa justamente quando já deu errado.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um <em>dump</em> e por que ele não é a mesma coisa que uma pasta copiada.</li>
+  <li>Como tirar um retrato consistente do banco sem parar a padaria.</li>
+  <li>Por que o <code>update</code> sem <code>where</code> é o acidente mais comum — e o mais caro.</li>
+  <li>Como restaurar os dados a partir da cópia, linha por linha, com <code>update ... from</code>.</li>
+  <li>Quais números conferir para dizer “está tudo lá” com segurança.</li>
+  <li>Como usar <code>pg_dump</code>, <code>createdb</code> e <code>pg_restore</code> num servidor de verdade.</li>
+  <li>Os erros que aparecem no meio de um restauro e o que fazer em cada um.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>O resultado deste projeto não é um arquivo: é um <strong>procedimento</strong> que você consegue
+repetir sem pensar. No fim da página, a Ana terá quatro coisas:</p>
+
+<p>Primeiro, um retrato do banco dentro do próprio banco — um conjunto de tabelas de cópia, guardadas num
+lugar separado, que serve para ensaiar o restauro sem tocar nos dados de produção. Segundo, um arquivo de
+dump, aquele que você leva para outro computador ou para um pen drive. Terceiro, o restauro desse arquivo
+num banco novo, com as tabelas recriadas. Quarto, uma lista de conferência: as consultas que provam, com
+números, que nada ficou pelo caminho.</p>
+
+<p>A ordem importa. Copiar é fácil; restaurar é fácil também, no papel. O que costuma falhar é a
+conferência: alguém restaura “com sucesso”, abre o sistema e descobre três dias depois que metade dos
+itens de pedido não veio. Por isso, aqui, cada passo termina com uma consulta que responde sim ou não.</p>
+
+<p>O painel desta página roda PostgreSQL de verdade, mas é um banco só, sem servidor de rede. Isso quer
+dizer que <code>pg_dump</code> e <code>pg_restore</code> — que são programas do sistema, não comandos de
+SQL — não rodam aqui. Nos passos com caixa, você ensaia o gesto do backup com SQL puro, dentro de um
+schema separado. Nas seções com transcrição, você vê o comando de verdade, como ele sai num servidor
+real. As duas metades ensinam a mesma ideia: copiar, guardar, restaurar e conferir.</p>
+
+<h2>2. O problema da padaria</h2>
+
+<p>Sexta-feira, dezoito e cinquenta. A Ana quer baixar o preço do pão francês para uma promoção de fim de
+tarde e escreve, no psql, uma linha parecida com a que ela usa sempre:</p>
+
+<pre class="term">loja=# update produtos set preco = 0.90;
+UPDATE 4</pre>
+
+<p>Falta o <code>where</code>. O comando não muda o preço do pão: muda o preço de <em>todos</em> os
+produtos da tabela. O café coado, que custava seis reais, passa a custar noventa centavos. O bolo de fubá,
+dezoito e cinquenta, também. O banco responde <code>UPDATE 4</code> — quatro linhas alteradas, exatamente
+como pedido. Nenhum aviso, nenhum grito. É o comando mais educado e mais destrutivo do SQL.</p>
+
+<p>Na soma, o estrago fica visível: os quatro preços somavam trinta e cinco reais e trinta centavos;
+agora somam três e sessenta. Quem olhar o caixa no fim do dia vê um buraco de trinta e um reais e setenta
+centavos — e, pior, não sabe qual era o preço certo de cada coisa, porque o banco não guarda o passado. O
+banco guarda o presente. Quem guarda o passado é o backup.</p>
+
+<p>Existe um segundo tipo de acidente que não faz barulho nenhum: o disco que enche, o servidor que não
+liga, a atualização que corre mal. Nos dois casos, a pergunta é a mesma: <em>existe uma cópia de ontem, e
+eu já testei restaurá-la?</em> Se a resposta for “acho que sim”, não existe. Backup que nunca foi
+restaurado é promessa, não é backup.</p>
+
+<p>É por isso que este projeto se chama “backup e restauro”, e não só “backup”. A metade difícil não é
+gerar o arquivo — é provar que ele volta. E a prova é sempre numérica: contagens, somas, uma amostra de
+linhas que você conhece de cor.</p>
+
+<h2>3. Antes de começar</h2>
+
+<p>Você precisa do <code>psql</code> e do <code>pg_dump</code> instalados na mesma máquina. Os dois vêm
+juntos no pacote do PostgreSQL, então, se o <code>psql</code> funciona, o <code>pg_dump</code> também
+está lá. A versão do <code>pg_dump</code> precisa ser <strong>igual ou mais nova</strong> que a do
+servidor; o contrário não funciona e a mensagem de erro é bem direta:</p>
+
+<pre class="term">ana@notebook:~$ pg_dump --version
+pg_dump (PostgreSQL) 19.0</pre>
+
+<p>Você também precisa de um lugar para guardar o arquivo, com espaço suficiente, e de permissão de
+leitura nas tabelas. Um detalhe que morde: <code>pg_dump</code> não copia o conteúdo das tabelas grandes
+em uma transação só por mágica — ele tira um retrato consistente, mas se a padaria estiver vendendo
+durante o processo, o arquivo representa o instante em que o dump começou. Para a loja da Ana, isso é
+ótimo: ela pode fazer backup com o sistema aberto.</p>
+
+<p>A última decisão antes de digitar é o tipo de backup. Existem duas famílias, e elas resolvem
+problemas diferentes:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Tipo</th><th>O que copia</th><th>Como se faz</th><th>Quando usar</th></tr>
+<tr><td>lógico</td><td>o SQL que recria tabelas, dados e índices</td><td><code>pg_dump</code></td><td>backup do dia a dia, mudança de servidor, versão nova</td></tr>
+<tr><td>físico</td><td>os arquivos do servidor, byte por byte</td><td><code>pg_basebackup</code></td><td>servidor grande, réplica, recuperação no instante exato</td></tr>
+<tr><td>lógico de tudo</td><td>todos os bancos e as roles</td><td><code>pg_dumpall</code></td><td>mudança de máquina inteira</td></tr>
+</table>
+</div>
+
+<p>Neste projeto, o caminho é o lógico, porque é o que cabe na cabeça de quem está começando: o dump é um
+arquivo de texto com comandos SQL. Dá para abrir, ler e entender. O físico é assunto de outro nível, e a
+hora de estudá-lo é quando o banco já não cabe numa janela de manutenção.</p>
+
+<h2>4. Passo 1 — o retrato do banco</h2>
+
+<p>A primeira metade é a cópia. No painel, a forma mais direta de copiar uma tabela é criar outra a partir
+de uma consulta: <code>create table ... as select ...</code>. O banco roda o <code>select</code> e guarda
+o resultado como uma tabela nova. Duas linhas, uma cópia.</p>
+
+<p>Para não misturar com os dados de trabalho, a Ana guarda as cópias num <strong>schema</strong>
+separado, chamado <code>bkp</code>. Schema, aqui, é uma gaveta dentro do banco: o nome completo da tabela
+passa a ser <code>bkp.produtos</code>, e ela não atrapalha o <code>produtos</code> do dia a dia. O nome
+curto é de propósito: três letras cabem na tela do celular e no hábito de digitar. É o mesmo gaveteiro que você viu no <code>\dn</code>.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from bkp.itens_pedido=6;;valor:select count(*) from bkp.clientes=3">
+  <p class="try-task">Copie as quatro tabelas da padaria para o schema <code>bkp</code>. Falta uma na
+  lista — e as contagens no fim mostram o que ficou de fora.</p>
+<pre class="sql">drop schema if exists bkp cascade;
+create schema bkp;
+
+create table bkp.clientes
+  as select * from clientes;
+create table bkp.produtos
+  as select * from produtos;
+create table bkp.pedidos
+  as select * from pedidos;
+
+select count(*) as clientes
+from bkp.clientes;
+select count(*) as produtos
+from bkp.produtos;
+select count(*) as pedidos
+from bkp.pedidos;</pre>
+<pre class="out">
+DROP
+CREATE TABLE
+SELECT 0
+SELECT 0
+SELECT 0
+clientes
+--------
+       3
+(1 row)
+produtos
+--------
+       4
+(1 row)
+pedidos
+-------
+      4
+(1 row)
+</pre>
+<pre class="solucao">drop schema if exists bkp cascade;
+create schema bkp;
+
+create table bkp.clientes
+  as select * from clientes;
+create table bkp.produtos
+  as select * from produtos;
+create table bkp.pedidos
+  as select * from pedidos;
+create table bkp.itens_pedido
+  as select * from itens_pedido;
+
+select count(*) as clientes
+from bkp.clientes;
+select count(*) as produtos
+from bkp.produtos;
+select count(*) as pedidos
+from bkp.pedidos;
+select count(*) as itens
+from bkp.itens_pedido;</pre>
+</div>
+
+<p>Rode o código como está e leia o resultado: a lista tem três linhas, porque a quarta tabela nem foi
+copiada. É o tipo de falta que passa despercebida no dia a dia — a padaria continua funcionando — e
+aparece no pior momento possível, quando alguém precisa dos itens de um pedido antigo.</p>
+
+<p>Duas curiosidades do painel, para você não achar que quebrou. O <code>create table ... as select</code>
+aparece na saída como <code>SELECT 0</code>, porque o motor classifica pelo último comando executado, e
+não pelo <code>create</code>. E todo <code>create</code> — de tabela, de função, de trigger — sai como
+<code>CREATE TABLE</code>. São rótulos do painel, não do PostgreSQL; no <code>psql</code> de verdade
+aparecem <code>CREATE TABLE AS</code>, <code>CREATE FUNCTION</code> e por aí.</p>
+
+<p>A cópia feita assim tem uma limitação importante: ela copia os dados e os tipos das colunas, mas
+<strong>não copia</strong> chave primária, chave estrangeira, valores padrão nem índices. A tabela
+<code>bkp.produtos</code> tem as mesmas linhas e nenhuma regra. Isso basta para guardar dados e ensaiar
+restauro, e é a diferença central entre essa cópia e o dump: o dump carrega as regras junto, porque é
+gerado a partir do catálogo do banco.</p>
+
+<dl class="anatomy">
+<dt>dump</dt>
+<dd>Arquivo com os comandos que recriam o banco: tabelas, dados, índices e regras. Não é uma pasta
+copiada; é uma receita.</dd>
+<dt>restauro</dt>
+<dd>O caminho de volta: pegar o dump e executá-lo num banco novo, até ele ficar igual ao original.</dd>
+<dt>retrato (snapshot)</dt>
+<dd>O instante exato que o dump representa. Tudo o que foi gravado depois desse instante não está no
+arquivo.</dd>
+<dt>schema</dt>
+<dd>Uma gaveta dentro do banco. Serve para separar assuntos — <code>bkp.produtos</code> e <code>public.produtos</code> podem conviver.</dd>
+<dt>consistência</dt>
+<dd>A garantia de que o retrato não pegou uma venda pela metade. O <code>pg_dump</code> cuida disso
+sozinho.</dd>
+</dl>
+
+<h2>5. Passo 2 — o desastre e o restauro</h2>
+
+<p>Agora o ensaio que ninguém quer fazer e todo mundo deveria. A Ana copia os produtos, comete o erro do
+<code>update</code> sem <code>where</code> e depois restaura a partir da cópia. O comando de volta é
+<code>update ... from</code>: para cada linha de <code>produtos</code>, procure a linha de mesmo
+<code>id</code> na cópia e traga o preço de lá.</p>
+
+<div class="trypg" data-goal="valor:select sum(preco) from produtos=35.30;;valor:select count(*) from produtos where preco = 0.90=1">
+  <p class="try-task">O <code>update</code> sem <code>where</code> deixou todos os preços iguais a 0,90.
+  Restaure os preços a partir de <code>bkp.produtos</code> e prove que a soma voltou ao normal.</p>
+<pre class="sql">drop schema if exists bkp cascade;
+create schema bkp;
+create table bkp.produtos
+  as select * from produtos;
+
+update produtos set preco = 0.90;
+select sum(preco) as soma
+from produtos;</pre>
+<pre class="out">
+DROP
+CREATE TABLE
+SELECT 0
+UPDATE 4
+soma
+----
+3.60
+(1 row)
+</pre>
+<pre class="solucao">drop schema if exists bkp cascade;
+create schema bkp;
+create table bkp.produtos
+  as select * from produtos;
+
+update produtos set preco = 0.90;
+select sum(preco) as soma
+from produtos;
+
+update produtos p
+set preco = b.preco
+from bkp.produtos b
+where b.id = p.id;
+
+select sum(preco) as soma
+from produtos;
+select count(*) as abaixode1
+from produtos
+where preco = 0.90;</pre>
+</div>
+
+<p>Leia a saída com calma: antes do estrago, a soma era trinta e cinco e trinta; depois do
+<code>update</code> sem <code>where</code>, três e sessenta; depois do restauro, trinta e cinco e trinta de
+novo. A última consulta conta quantos produtos ficaram com o preço de noventa centavos — tem de ser
+exatamente um, o pão francês. Se fossem quatro, o restauro não teria acontecido; se fossem zero, alguém
+teria mudado o preço do pão junto.</p>
+
+<p>Repare que a restauração não apagou a tabela nem recriou nada: ela corrigiu linha por linha, casando
+pela chave primária. É o mesmo raciocínio de uma conferência de estoque. E repare também no que
+<em>não</em> foi restaurado: se alguém tivesse apagado um produto, o <code>update</code> não traria de
+volta, porque não existe linha para casar. Para esse caso, o caminho é <code>insert into ... select</code>
+— que é o que o dump faz quando o banco de destino está vazio.</p>
+
+<p>Uma armadilha de quem faz isso às pressas: esquecer o <code>where b.id = p.id</code>. Sem ele, o
+PostgreSQL não sabe qual linha da cópia corresponde a qual linha da tabela e devolve milhares de
+combinações — o famoso <em>produto cartesiano</em>. O preço final fica imprevisível. A chave primária é o
+que impede isso, e é por isso que toda cópia de trabalho deve ter a coluna de identificação junto.</p>
+
+<h2>6. Passo 3 — a conferência final</h2>
+
+<p>Restaurar não é o fim; conferir é. A pergunta “está tudo lá?” só tem resposta se você souber o que
+contar. Para a padaria, a lista é curta: três clientes, quatro produtos, quatro pedidos e seis itens de
+pedido. A soma dos pedidos é oitenta e três reais e oitenta; a soma dos preços, trinta e cinco e trinta.
+Esses seis números são o extrato do banco.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from bkp.itens_pedido=6;;valor:select sum(total) from bkp.pedidos=83.80">
+  <p class="try-task">Monte a gaveta <code>bkp</code> com pedidos e itens e compare as contagens. A
+  segunda cópia saiu da tabela errada: descubra pelas contagens e conserte.</p>
+<pre class="sql">drop schema if exists bkp cascade;
+create schema bkp;
+
+create table bkp.pedidos
+  as select * from pedidos;
+create table bkp.itens_pedido
+  as select * from pedidos;
+
+select count(*) as pedidos_ok
+from bkp.pedidos;
+select count(*) as itens_ok
+from bkp.itens_pedido;</pre>
+<pre class="out">
+DROP
+CREATE TABLE
+SELECT 0
+SELECT 0
+pedidos_ok
+----------
+         4
+(1 row)
+itens_ok
+--------
+       4
+(1 row)
+</pre>
+<pre class="solucao">drop schema if exists bkp cascade;
+create schema bkp;
+
+create table bkp.pedidos
+  as select * from pedidos;
+create table bkp.itens_pedido
+  as select * from itens_pedido;
+
+select count(*) as pedidos_ok
+from bkp.pedidos;
+select count(*) as itens_ok
+from bkp.itens_pedido;</pre>
+</div>
+
+<p>A comparação mostra o tamanho do erro: quatro linhas de um lado, seis do outro. O nome da tabela estava
+certo, o schema estava certo, e o <code>select</code> de origem apontava para <code>pedidos</code>. Um
+copiar-colar respondido rápido demais. Sem a conferência, esse erro viajaria até o banco de produção, e a
+padaria só descobriria quando alguém abrisse um pedido antigo e não achasse os itens.</p>
+
+<p>Contagem pega tabela trocada, mas não pega valor trocado. Se a cópia tivesse as seis linhas com os
+preços errados, a contagem passaria. Por isso a conferência de verdade tem três camadas: a contagem, que
+denuncia linha faltando ou sobrando; a soma, que denuncia valor trocado; e uma amostra de linhas que você
+conhece de cor — o pedido 1, por exemplo, tem dez pães, um suco e um bolo, e total de vinte e quatro e
+noventa. A amostra é o que a Ana chama de “prova do dedo”: se esse pedido está certo, o resto
+provavelmente está.</p>
+
+<dl class="anatomy">
+<dt>contagem</dt>
+<dd>Quantas linhas cada tabela tem. É a primeira conferência e a mais barata.</dd>
+<dt>soma</dt>
+<dd>O total de uma coluna de dinheiro ou de quantidade. Pega valor trocado, que a contagem não vê.</dd>
+<dt>amostra</dt>
+<dd>Uma linha que você conhece de cor, conferida campo por campo. É a prova de que a cópia é da tabela
+certa <em>e</em> com o conteúdo certo.</dd>
+<dt>chave estrangeira</dt>
+<dd>A regra que amarra pedido a cliente e item a pedido. Se ela quebrar depois do restauro, faltou
+tabela ou a ordem de carga saiu errada.</dd>
+<dt>sequência</dt>
+<dd>O contador dos <code>id</code>. Se o restauro não ajustar a sequência, o próximo <code>insert</code>
+tenta usar um número que já existe.</dd>
+</dl>
+
+<h2>7. Conferindo com o pg_dump de verdade</h2>
+
+<p>Até aqui, tudo dentro do banco. Num servidor, o retrato sai para um arquivo. O comando é o
+<code>pg_dump</code>, e a transcrição abaixo é de um servidor real — o painel desta página não tem
+servidor de rede nem esse programa, então ela é a única forma honesta de mostrar a saída. Repare que o
+sucesso é silencioso: nenhuma mensagem quer dizer que deu certo.</p>
+
+<pre class="term">ana@notebook:~$ pg_dump -h localhost -U ana -d loja -f /home/ana/backup-loja.sql
+Password for user ana:
+ana@notebook:~$ createdb -h localhost -U ana restauro
+Password for user ana:
+ana@notebook:~$ psql -h localhost -U ana -d restauro -f /home/ana/backup-loja.sql
+Password for user ana:
+SET
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+COPY 3
+COPY 4
+COPY 4
+COPY 6
+SET
+ana@notebook:~$</pre>
+
+<p>Três comandos, três papéis. O <code>pg_dump</code> escreve o arquivo; o <code>createdb</code> cria um
+banco vazio chamado <code>restauro</code> — restaurar por cima do banco que já está em uso é o erro da
+seção 8; o <code>psql -f</code> executa o arquivo dentro desse banco novo. As linhas <code>COPY 3</code>,
+<code>COPY 4</code>, <code>COPY 4</code>, <code>COPY 6</code> são a prova imediata: três clientes, quatro
+produtos, quatro pedidos e seis itens, na mesma ordem dos números que a Ana anotou no papel. As linhas de
+<code>SET</code> e <code>setval</code> que o dump também traz foram abreviadas na transcrição; elas apenas
+configuram a sessão.</p>
+
+<p>Existe um segundo formato, chamado “custom” (<code>-Fc</code>), que é comprimido e permite restaurar
+tabela por tabela. O comando muda pouco e a restauração usa <code>pg_restore</code> em vez de
+<code>psql</code>:</p>
+
+<pre class="term">ana@notebook:~$ pg_dump -h localhost -U ana -d loja -Fc -f /home/ana/backup-loja.dump
+Password for user ana:
+ana@notebook:~$ createdb -h localhost -U ana restauro2
+Password for user ana:
+ana@notebook:~$ pg_restore -h localhost -U ana -d restauro2 --no-owner /home/ana/backup-loja.dump
+Password for user ana:
+ana@notebook:~$</pre>
+
+<p>O <code>--no-owner</code> merece um parágrafo. Ele diz ao <code>pg_restore</code> para não tentar
+recriar as tabelas com o dono original. Sem isso, restaurar num servidor onde a role <code>ana</code> não
+existe produz uma sequência de avisos do tipo <code>role "ana" does not exist</code> e o restauro termina
+“pela metade”, sem que ninguém perceba. É o tipo de detalhe que separa um restauro de um quase
+restauro.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Comando</th><th>O que faz</th><th>Detalhe que importa</th></tr>
+<tr><td><code>pg_dump -f arquivo.sql</code></td><td>gera o dump em texto</td><td>dá para abrir e ler; restaura com <code>psql -f</code></td></tr>
+<tr><td><code>pg_dump -Fc -f arquivo.dump</code></td><td>gera o dump comprimido</td><td>restaura com <code>pg_restore</code>, tabela por tabela se quiser</td></tr>
+<tr><td><code>createdb nome</code></td><td>cria um banco vazio</td><td>restaure sempre num banco novo, nunca por cima do que está em uso</td></tr>
+<tr><td><code>pg_restore -d banco</code></td><td>executa o dump comprimido</td><td><code>--no-owner</code> evita erro de role</td></tr>
+<tr><td><code>pg_dumpall</code></td><td>todos os bancos e as roles</td><td>use quando a máquina inteira vai mudar</td></tr>
+</table>
+</div>
+
+<p>Uma última peça do quebra-cabeça: o dump não inclui as <em>roles</em> (os usuários) nem os bancos em si,
+a menos que você peça. Ele é o conteúdo de um banco. Se a sua recuperação depende de recriar também os
+usuários e as permissões, o comando é <code>pg_dumpall</code> ou um dump separado com
+<code>--globals-only</code>. Sem isso, o restauro volta com os dados e sem os acessos — e a aplicação não
+consegue entrar.</p>
+
+<h2>8. Quando não funciona</h2>
+
+<p>Os erros de backup e restauro são poucos e repetitivos. O primeiro, e o mais comum, é tentar restaurar
+por cima de um banco que já tem as tabelas:</p>
+
+<pre class="term">ana@notebook:~$ psql -h localhost -U ana -d loja -f /home/ana/backup-loja.sql
+Password for user ana:
+SET
+SET
+psql:/home/ana/backup-loja.sql:24: ERROR:  relation "clientes" already exists
+psql:/home/ana/backup-loja.sql:31: ERROR:  relation "produtos" already exists
+psql:/home/ana/backup-loja.sql:39: ERROR:  relation "pedidos" already exists
+psql:/home/ana/backup-loja.sql:47: ERROR:  relation "itens_pedido" already exists</pre>
+
+<p>A mensagem é literal: a tabela já existe. O <code>psql</code> continua executando o resto do arquivo e,
+no fim, você tem um banco com as tabelas antigas e nenhum dado novo — o pior dos dois mundos. O conserto
+é criar um banco vazio antes, como no passo 7. Se a intenção era <em>substituir</em>, o caminho é
+<code>drop database</code> e <code>createdb</code> de novo, com muito cuidado e nunca em produção.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<tr><th>Mensagem</th><th>Causa</th><th>O que fazer</th></tr>
+<tr><td><code>relation "x" already exists</code></td><td>restaurou num banco que já tinha as tabelas</td><td>crie um banco vazio ou use <code>--clean</code> com consciência</td></tr>
+<tr><td><code>role "ana" does not exist</code></td><td>o dump tenta recriar donos que não existem no destino</td><td><code>--no-owner</code>, ou crie as roles antes</td></tr>
+<tr><td><code>permission denied for table x</code></td><td>a role do dump não tem leitura</td><td>dê <code>grant select</code> ou faça o dump como dono</td></tr>
+<tr><td><code>server version mismatch</code></td><td><code>pg_dump</code> mais velho que o servidor</td><td>use o <code>pg_dump</code> da mesma versão do servidor</td></tr>
+<tr><td><code>invalid byte sequence for encoding</code></td><td>arquivo salvo em codificação diferente</td><td>gere o dump com <code>UTF8</code> e restaure com <code>-E UTF8</code></td></tr>
+</table>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“O dump terminou sem erro, então está bom”</p>
+<p>Terminar sem erro só quer dizer que o arquivo foi escrito. A prova é outra: restaurar em outro banco e
+comparar números. A Ana adotou a regra de que dump bom é dump restaurado, com as três conferências da
+seção 6 — e a regra vale mesmo quando o arquivo tem três dias, porque é justamente o arquivo de três dias
+que você vai usar no dia ruim.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O restauro “funcionou”, mas o próximo pedido falha</p>
+<p>Você restaurou os dados, abriu o sistema e o primeiro <code>insert</code> reclama de chave duplicada. A
+causa é a sequência: o contador dos <code>id</code> ficou para trás. No dump de texto, o <code>setval</code>
+no fim acerta isso; em restauros feitos à mão, com <code>insert into ... select</code>, não. O conserto é
+reposicionar o contador com <code>setval</code> a partir do maior <code>id</code> existente.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O arquivo existe e está vazio</p>
+<p>Acontece quando o <code>pg_dump</code> falha no meio e o <code>f</code> do redirecionamento já criou o
+arquivo. O comando retorna erro, mas quem só olha o arquivo vê um nome bonito e um tamanho de zero byte.
+A conferência barata é o tamanho: <code>ls -lh</code> mostra <code>0</code> na coluna. A conferência cara
+é restaurar. Faça as duas.</p>
+</div>
+
+<h2>9. O que ficou de aprendizado</h2>
+
+<p>A rotina completa tem quatro gestos, e nenhum deles é opcional. Copiar: o dump sai para um lugar
+seguro, fora do disco do servidor. Guardar: mais de uma cópia, em dias diferentes, porque o arquivo de
+hoje pode já conter o estrago de ontem. Restaurar: num banco novo, com as roles certas, sem tocar no
+banco em uso. Conferir: contagem, soma e amostra, com os números anotados de antemão.</p>
+
+<p>O que a Ana aprendeu na prática foi o tamanho do próprio banco: quatro tabelas, seis itens, oitenta e
+três reais e oitenta. Números pequenos, que ela confere em segundos. Quando o banco crescer, a mesma
+lista vira consulta salva e roda sozinha. O que não muda é a ordem: primeiro a cópia, depois a prova.</p>
+
+<p>Para treinar sozinho, três exercícios de casa. Faça um script de backup com <code>pg_dump</code> e
+agende com <code>cron</code> para rodar toda madrugada. Crie um banco <code>teste</code> e restaure o
+último dump nele, uma vez por mês, só para ver se ainda funciona. E rode um
+<code>pg_dump --schema-only</code> para ver a estrutura sem os dados: é a melhor forma de ler o esquema
+inteiro de uma vez.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>pg_dump</code> produz?</p>
+<label><input type="radio" name="q1"> uma cópia dos arquivos do servidor, byte por byte</label>
+<label><input type="radio" name="q1"> um arquivo com os comandos que recriam o banco</label>
+<label><input type="radio" name="q1"> uma réplica que se atualiza sozinha</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Por que restaurar num banco novo, e não no que está em
+uso?</p>
+<label><input type="radio" name="q2"> porque o dump não funciona em banco com dados</label>
+<label><input type="radio" name="q2"> porque o banco novo é sempre mais rápido</label>
+<label><input type="radio" name="q2"> porque as tabelas já existentes fazem o restauro falhar e misturar
+dados velhos com novos</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual conferência denuncia um valor trocado, que a
+contagem não pega?</p>
+<label><input type="radio" name="q3"> a soma de uma coluna de dinheiro</label>
+<label><input type="radio" name="q3"> o número de tabelas do schema</label>
+<label><input type="radio" name="q3"> o tamanho do arquivo de dump</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a cópia</p>
+<p>A tabela de cópia dos itens precisa sair da tabela certa. Complete o <code>from</code>:</p>
+<div class="ex-code">create table backup.itens_pedido as
+select * from <input data-answer="itens_pedido">;</div>
+<p class="ex-dica">Dica: a cópia errada da seção 6 saiu de <code>pedidos</code> e trouxe quatro linhas em
+vez de seis. O nome da origem é o mesmo da tabela que você quer copiar.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Backup é cópia; restauro é a prova. Neste projeto, a Ana copiou as quatro tabelas para um schema
+separado, cometeu o <code>update</code> sem <code>where</code>, restaurou os preços com
+<code>update ... from</code> casando pela chave primária e conferiu com três camadas: contagem, soma e
+amostra. Depois viu o comando de verdade: <code>pg_dump</code> para escrever o arquivo,
+<code>createdb</code> para criar o destino vazio, <code>psql -f</code> ou <code>pg_restore</code> para
+carregar, e <code>--no-owner</code> para não tropeçar em roles que não existem no servidor novo.</p>
+
+<p>O que fica para sempre é a rotina: uma cópia por dia, guardada fora do servidor, uma restauração
+testada de tempos em tempos e os números do banco anotados para comparar. Sem isso, o arquivo é só um
+arquivo. Com isso, o susto de sexta-feira vira meia hora de trabalho.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

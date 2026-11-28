@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JSONB | Guia PostgreSQL</title>
+<meta name="description" content="JSONB no PostgreSQL: os operadores ->, ->>, #> e @>, as funções jsonb_each, jsonb_agg e jsonb_set, o índice GIN e as mensagens de erro mais comuns — com exemplos.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">JSONB</span></h1>
+<p class="intro">A Ana queria guardar a ficha de cada cliente sem criar trinta colunas: telefone, rede
+social, preferências, o que mais aparecer. A solução foi uma coluna <code>jsonb</code> — um campo que
+guarda um documento inteiro, com chaves e listas, e que o banco sabe consultar sem transformar nada em
+texto. Esta página é o mapa desse tipo: os operadores que se usam para tirar informação de dentro dele,
+as funções que transformam documento em linhas (e linhas em documento) e o índice que faz a busca em
+documento ser rápida.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A diferença entre <code>json</code> e <code>jsonb</code>, e por que se usa o segundo.</li>
+  <li>Os cinco operadores do dia a dia: <code>-&gt;</code>, <code>-&gt;&gt;</code>, <code>#&gt;</code>,
+  <code>@&gt;</code> e <code>?</code>.</li>
+  <li>As funções que abrem um documento: <code>jsonb_each</code>, <code>jsonb_object_keys</code>,
+  <code>jsonb_array_length</code>.</li>
+  <li>Como montar JSON a partir de tabela com <code>jsonb_agg</code> e <code>jsonb_build_object</code>.</li>
+  <li>Quando o índice GIN ajuda — e quando ele é ignorado.</li>
+  <li>As mensagens de erro que aparecem quando o JSON está torto ou o operador é o errado.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página (e o que ela não cobre)</h2>
+
+<p>JSONB é um tipo de coluna que guarda um documento JSON — aquele formato de chave e valor com chaves
+entre aspas, chaves de bloco e listas entre colchetes. Ele serve para o dado que não tem forma fixa:
+configuração, ficha de integração, resposta de serviço externo, atributos que variam por produto. O
+banco guarda o documento já convertido para uma forma binária, e por isso consegue procurar dentro dele
+sem varrer texto caractere por caractere.</p>
+
+<p>Esta página é a referência dos operadores e funções desse tipo, com a sintaxe que se copia. Ela
+também mostra o índice GIN e as mensagens de erro mais frequentes de quem começa a usar JSONB — porque
+quase todo erro aqui é de aspas, de tipo de retorno ou de operador trocado.</p>
+
+<p>Ela <strong>não</strong> cobre JSONPath completo (as expressões com <code>$</code>,
+<code>?</code> e filtros, usadas por <code>jsonb_path_query</code>), nem a modelagem de quando vale a
+pena trocar colunas por documento — esse debate está na aula de normalização. Também não cobre
+<code>json</code> a fundo: o tipo antigo aparece aqui só para comparação. E não substitui a página de
+<a href="ref-tipos.html">Tipos</a>, que lista todos os tipos do banco.</p>
+
+<p>Uma advertência que vale o preço da página: JSONB é conveniente, não é gratuito. Ele não tem
+validação de forma — o campo <code>preco</code> pode ser número em um documento e texto em outro — e
+não tem chave estrangeira. Use quando a forma varia de verdade; quando não varia, coluna comum é
+melhor.</p>
+
+<h2>2. O essencial em 10 linhas</h2>
+
+<p>A coluna se declara como qualquer outra: <code>dados jsonb</code>. Para inserir, passe o documento
+entre aspas simples e converta com <code>::jsonb</code>: <code>values ('{"tipo": "compra"}'::jsonb)</code>.
+Atenção à regra que causa mais erro: em JSON, toda chave e todo texto usam aspas duplas; as aspas
+simples são as do SQL, por fora.</p>
+
+<p>Para tirar um valor, dois operadores parecidos: <code>-&gt;</code> devolve o pedaço ainda como
+JSONB, e <code>-&gt;&gt;</code> devolve como texto. Quando o caminho tem mais de um nível, use
+<code>#&gt;</code> com um array de chaves: <code>dados #&gt; '{b,c}'</code>. Para comparar com texto,
+use sempre o de duas setas — <code>dados -&gt;&gt; 'tipo' = 'compra'</code>.</p>
+
+<p>Para filtrar por conteúdo, o operador é <code>@&gt;</code> (contém):
+<code>where dados @&gt; '{"tipo": "compra"}'</code>. Ele compara a forma, não o texto: a ordem das
+chaves e os espaços não importam, e chaves a mais no documento não atrapalham. Para saber se uma chave
+existe, <code>?</code>: <code>where dados ? 'cupom'</code>. Para busca rápida por conteúdo, um índice
+GIN: <code>create index ... using gin (dados)</code>.</p>
+
+<h2>3. Anatomia de um valor JSONB</h2>
+
+<p>Um documento JSONB é sempre um destes seis tipos: objeto, array, texto, número, booleano ou nulo
+JSON. Saber qual é qual resolve metade dos erros, porque cada operador espera um tipo — e a função
+<code>jsonb_typeof</code> responde qual é o seu.</p>
+
+<dl class="anatomy">
+<dt>objeto</dt>
+<dd>O par de chaves de bloco com pares chave/valor dentro: <code>{"tipo": "compra"}</code>. As chaves
+são sempre texto, entre aspas duplas.</dd>
+<dt>array</dt>
+<dd>A lista entre colchetes: <code>["pao", "cafe"]</code>. Dentro dela cabe qualquer coisa, inclusive
+outros objetos.</dd>
+<dt>chave</dt>
+<dd>O nome do campo dentro do objeto. No JSONB, as chaves ficam ordenadas e as repetidas são
+descartadas — o último valor vence.</dd>
+<dt>caminho</dt>
+<dd>A sequência de chaves até um valor, escrita como array de texto:
+<code>'{b,c}'</code> significa "a chave <code>b</code>, depois a chave <code>c</code>".</dd>
+<dt>escalar</dt>
+<dd>Um valor sozinho: número, texto, booleano ou nulo. Em JSONB, <code>'1'::jsonb</code> é o número 1;
+<code>'"1"'::jsonb</code> é o texto "1".</dd>
+<dt><code>json</code> vs <code>jsonb</code></dt>
+<dd><code>json</code> guarda o texto exatamente como veio; <code>jsonb</code> converte para binário,
+reordena chaves, remove duplicatas — e é o único dos dois que tem índice e operador de comparação.</dd>
+<dt>nulo JSON vs <code>NULL</code></dt>
+<dd>O nulo do JSON (<code>{"x": null}</code>) é um valor dentro do documento; o <code>NULL</code> do
+SQL é a ausência da linha inteira. Os dois aparecem como <code>null</code> na tela e se comportam
+diferente.</dd>
+</dl>
+
+<p>Repare que o caminho é escrito com chaves e aspas simples: <code>'{b,c}'</code>. Esse detalhe é
+fonte de erro constante — quem escreve <code>'b,c'</code> ou <code>$b.c</code> recebe erro de sintaxe
+ou resultado vazio, nunca uma mensagem que explique o engano. Guarde também a diferença entre
+<code>null</code> e o texto <code>"null"</code>: o primeiro é o nulo JSON; o segundo é a palavra null
+como texto, e <code>jsonb_typeof</code> mostra <code>null</code> para um e <code>string</code> para o
+outro.</p>
+
+<h2>4. O que se usa todo dia</h2>
+
+<p>Duas tabelas resolvem o expediente: os operadores e as funções. A primeira é a que se consulta com
+pressa, procurando o símbolo; a segunda, quando o problema é transformar documento em linha.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Operadores de JSONB</caption>
+<thead>
+<tr><th>Operador</th><th>Devolve</th><th>Exemplo</th></tr>
+</thead>
+<tbody>
+<tr><td><code>-&gt;</code></td><td>O valor como JSONB, pela chave ou pelo índice do array.</td>
+<td><code>dados -&gt; 'tipo'</code>; <code>dados -&gt; 0</code></td></tr>
+<tr><td><code>-&gt;&gt;</code></td><td>O valor como texto. É o que se compara com string.</td>
+<td><code>dados -&gt;&gt; 'tipo' = 'compra'</code></td></tr>
+<tr><td><code>#&gt;</code></td><td>O valor como JSONB, por caminho de várias chaves.</td>
+<td><code>dados #&gt; '{b,c}'</code></td></tr>
+<tr><td><code>#&gt;&gt;</code></td><td>O valor como texto, por caminho.</td>
+<td><code>dados #&gt;&gt; '{b,c}'</code></td></tr>
+<tr><td><code>@&gt;</code></td><td>Se o documento contém o outro (verdadeiro/falso).</td>
+<td><code>dados @&gt; '{"tipo": "compra"}'</code></td></tr>
+<tr><td><code>&lt;@</code></td><td>Se o documento está contido no outro.</td>
+<td><code>'{"a": 1}'::jsonb &lt;@ dados</code></td></tr>
+<tr><td><code>?</code></td><td>Se a chave (ou elemento de array) existe.</td>
+<td><code>dados ? 'cupom'</code></td></tr>
+<tr><td><code>?|</code> e <code>?&amp;</code></td><td>Se existe alguma / todas as chaves da
+lista.</td><td><code>dados ?| array['a', 'b']</code></td></tr>
+<tr><td><code>||</code></td><td>Junta dois documentos num só.</td>
+<td><code>'{"a": 1}'::jsonb || '{"b": 2}'::jsonb</code></td></tr>
+<tr><td><code>-</code></td><td>Remove a chave (ou o elemento) e devolve o resto.</td>
+<td><code>dados - 'cupom'</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A dupla <code>-&gt;</code> e <code>-&gt;&gt;</code> é a que mais confunde, e a diferença é de tipo:
+o primeiro devolve JSONB, o segundo devolve <code>text</code>. Comparar JSONB com texto não funciona —
+e não é erro de digitação, é o motor avisando que os tipos não conversam. A regra prática: para
+<em>mostrar</em> ou <em>comparar</em>, <code>-&gt;&gt;</code>; para <em>continuar navegando</em> dentro
+do documento, <code>-&gt;</code>.</p>
+
+<pre class="term">loja=# select dados -> 'b' as dentro,
+loja-#        dados #>> '{b,c}' as texto
+loja-#   from (select '{"a": 1, "b": {"c": 2}}'
+loja(#          ::jsonb as dados) as t;
+ dentro  | texto
+---------+-------
+ {"c": 2} | 2
+(1 row)</pre>
+
+<p>O <code>&gt;</code> nos operadores não é sinal de maior: <code>-&gt;</code> é uma seta, um símbolo só.
+Em HTML e em terminal, esse sinal precisa de cuidado extra — dentro de <code>pre</code> de página web, o
+<code>&gt;</code> aparece como <code>&amp;gt;</code>, senão o navegador acha que é o fim de uma tag.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Funções de JSONB</caption>
+<thead>
+<tr><th>Função</th><th>O que faz</th><th>Exemplo</th></tr>
+</thead>
+<tbody>
+<tr><td><code>jsonb_typeof</code></td><td>Diz o tipo do valor: <code>object</code>,
+<code>array</code>, <code>string</code>, <code>number</code>, <code>boolean</code>,
+<code>null</code>.</td><td><code>jsonb_typeof(dados)</code></td></tr>
+<tr><td><code>jsonb_array_length</code></td><td>Conta os itens de um array.</td>
+<td><code>jsonb_array_length('[1, 2, 3]'::jsonb)</code> → 3</td></tr>
+<tr><td><code>jsonb_object_keys</code></td><td>Lista as chaves — uma por linha, o que multiplica
+linhas na saída.</td><td><code>select jsonb_object_keys(dados) from eventos</code></td></tr>
+<tr><td><code>jsonb_each</code></td><td>Abre o objeto em linhas de chave e valor (valor como
+JSONB).</td><td><code>select * from jsonb_each(dados)</code></td></tr>
+<tr><td><code>jsonb_each_text</code></td><td>O mesmo, com o valor já como texto — o mais usado para
+relatório.</td><td><code>select * from jsonb_each_text(dados)</code></td></tr>
+<tr><td><code>jsonb_build_object</code></td><td>Monta um objeto a partir de pares chave/valor.</td>
+<td><code>jsonb_build_object('nome', 'Pão', 'preco', 4.5)</code></td></tr>
+<tr><td><code>jsonb_agg</code></td><td>Junta as linhas de um grupo num array JSON.</td>
+<td><code>jsonb_agg(nome order by id)</code></td></tr>
+<tr><td><code>jsonb_set</code></td><td>Troca o valor de um caminho, devolvendo o documento
+novo.</td><td><code>jsonb_set(dados, '{estoque}', '7')</code></td></tr>
+<tr><td><code>jsonb_pretty</code></td><td>Formata com recuo, para ler no terminal.</td>
+<td><code>select jsonb_pretty(dados) from eventos</code></td></tr>
+<tr><td><code>to_jsonb</code></td><td>Converte uma linha inteira em objeto JSON.</td>
+<td><code>select to_jsonb(p) from produtos p</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>As funções que "abrem" o documento — <code>jsonb_object_keys</code>, <code>jsonb_each</code>,
+<code>jsonb_each_text</code> — são as que mudam a forma do resultado: elas devolvem um conjunto, não um
+valor, e por isso aparecem no <code>from</code>, não no <code>select</code>. O efeito colateral é que
+uma linha com três chaves vira três linhas. Isso é ótimo para relatório e é a razão de um
+<code>count(*)</code> depois delas dar número diferente do que se esperava.</p>
+
+<p>No sentido contrário, <code>jsonb_agg</code> é a função que transforma várias linhas num documento
+só. Ela é uma agregação, então anda junto com <code>group by</code>: agrupar por categoria e agregar os
+nomes devolve uma linha por categoria, com um array JSON de nomes em cada. A ordem dentro do array vem
+do <code>order by</code> escrito <em>dentro</em> da chamada — sem ele, a ordem é a que o plano
+produziu, que ninguém controla.</p>
+
+<h2>5. Os detalhes que confundem</h2>
+
+<p>O primeiro mal-entendido é achar que <code>@&gt;</code> compara texto. Ele compara estrutura: para
+<code>{"tipo": "compra", "total": 24.9}</code>, a busca <code>@&gt; '{"tipo": "compra"}'</code> dá
+verdadeiro mesmo com a chave <code>total</code> a mais, e dá falso para
+<code>@&gt; '{"tipo": "Compra"}'</code>, porque texto em JSON diferencia maiúscula. Já a ordem das
+chaves e os espaços não importam: o JSONB já normalizou tudo na entrada.</p>
+
+<p>O segundo é o array. <code>dados -&gt; 'tags'</code> devolve o array inteiro,
+<code>["pao"]</code>; não devolve o primeiro item. Para pegar item por posição, o índice vai no
+operador — <code>dados -&gt; 'tags' -&gt; 0</code>. Para perguntar "este array contém este valor", use
+<code>@&gt;</code> com o array na forma certa: <code>@&gt; '{"tags": ["pao"]}'</code>. E note que
+<code>?</code> em array testa se existe um <em>elemento de texto</em> igual, o que às vezes surpreende
+quem espera testar chave.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde o índice GIN ajuda — e onde não</caption>
+<thead>
+<tr><th>Situação</th><th>Índice</th><th>Por quê</th></tr>
+</thead>
+<tbody>
+<tr><td><code>where dados @&gt; '{"tipo": "compra"}'</code></td><td><code>gin (dados)</code></td>
+<td>O GIN indexa chave e valor de cada documento; o operador de contenção é atendido direto.</td></tr>
+<tr><td><code>where dados ? 'cupom'</code></td><td><code>gin (dados)</code></td><td>A existência de
+chave também é atendida pelo GIN.</td></tr>
+<tr><td><code>where dados -&gt;&gt; 'tipo' = 'compra'</code></td><td><code>btree ((dados -&gt;&gt;
+'tipo'))</code></td><td>Aqui o valor foi convertido em texto; o GIN não atende, e o índice útil é o de
+expressão.</td></tr>
+<tr><td><code>order by dados -&gt; 'n'</code></td><td>nenhum dos dois</td><td>Ordenação dentro de
+documento não tem índice B-tree simples; é caso para coluna própria.</td></tr>
+<tr><td>Tabela pequena, poucas linhas</td><td>nenhum</td><td>O planejador prefere varrer a tabela; com
+duas linhas, índice não compensa.</td></tr>
+<tr><td>Muitos <code>@&gt;</code> e nada mais</td><td><code>gin (dados jsonb_path_ops)</code></td>
+<td>Classe de operador menor e mais rápida, mas atende só contenção e JSONPath.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Vale saber que o GIN é um índice invertido: ele guarda, para cada chave e cada valor, a lista de
+documentos onde aquilo aparece. É o que faz a busca por conteúdo ser rápida — e é também o que o torna
+maior e mais lento para gravar que um B-tree. Em tabela que só recebe inserção e quase não é
+consultada por dentro do documento, o índice é peso morto. Como sempre, o teste é o
+<code>explain</code>, na página de <a href="ref-planos.html">Planos de execução</a>.</p>
+
+<pre class="term">loja=# select '{"tipo": "compra"}'::jsonb ? 'tipo';
+ ?column?
+----------
+ t
+(1 row)
+
+loja=# select '{"tipo": "compra"}'::jsonb ? 'cupom';
+ ?column?
+----------
+ f
+(1 row)</pre>
+
+<h2>6. Erros e mensagens</h2>
+
+<p>As mensagens de JSONB têm três famílias, e reconhecer a família economiza tempo. A primeira é de
+sintaxe: o documento não é JSON válido, e o motor aponta o pedaço que sobrou. A segunda é de tipo: o
+operador existe, mas não aceita aquele tipo — quase sempre porque faltou o <code>-&gt;&gt;</code>. A
+terceira é de conversão: você pediu <code>::int</code> de um objeto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Mensagens de JSONB, traduzidas</caption>
+<thead>
+<tr><th>Mensagem</th><th>SQLSTATE</th><th>Causa em uma linha</th><th>Conserto</th></tr>
+</thead>
+<tbody>
+<tr><td><code>invalid input syntax for type json</code><br><small>DETAIL: Token "nao" is
+invalid.</small></td><td>22P02</td><td>O texto não é JSON — falta aspas, chaves ou vírgula. O
+<code>DETAIL</code> mostra o pedaço exato.</td><td>Confira o token apontado; quase sempre é uma chave
+sem aspas duplas ou uma vírgula sobrando.</td></tr>
+<tr><td><code>argument of WHERE must be type boolean, not type jsonb</code></td><td>42804</td>
+<td>Você usou <code>-&gt;</code> no <code>where</code>, que devolve JSONB, não verdadeiro/falso.</td>
+<td><code>where dados -&gt;&gt; 'tipo' = 'compra'</code> ou <code>where dados @&gt; '...'</code></td>
+</tr>
+<tr><td><code>operator does not exist: jsonb ~~ unknown</code></td><td>42883</td><td>O <code>like</code>
+não existe para JSONB.</td><td><code>where dados -&gt;&gt; 'nome' like 'P%'</code> — converta antes.</td>
+</tr>
+<tr><td><code>cannot cast jsonb object to type integer</code></td><td>42846</td><td>Você pediu
+<code>::int</code> de um objeto ou array.</td><td>Pegue o campo como texto e converta:
+<code>(dados -&gt;&gt; 'n')::int</code>.</td></tr>
+<tr><td><code>column "x" does not exist</code></td><td>42703</td><td>Você escreveu uma chave do
+documento como se fosse coluna da tabela.</td><td>Use <code>dados -&gt;&gt; 'x'</code>; a chave mora
+dentro do documento.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O <code>DETAIL</code> da primeira mensagem é a parte útil: ele mostra o token inválido, e o
+<code>LINE</code> aponta a posição com um circunflexo. Vale ler os dois antes de mexer no documento,
+porque o erro costuma estar antes do que se imagina. E, quando a mensagem não for de JSONB, o catálogo
+completo está em <a href="ref-erros.html">Mensagens de erro</a>.</p>
+
+<p>Um caso que merece aviso separado: aspas. O documento inteiro vai entre aspas simples (as do SQL), e
+por dentro todas as aspas são duplas. Quando o documento tem aspas duplas em excesso ou um apóstrofo no
+meio de um texto — <code>"Pão d'água"</code> — o SQL vê fim de string antes da hora. A saída é dobrar a
+aspa simples, escrevendo <code>''</code>, ou escrever o literal com
+<code>$$ ... $$</code>, que não interpreta nada por dentro.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa é o erro de forma mais comum em JSONB: <code>"pao"</code> e
+<code>["pao"]</code> parecem a mesma palavra e não são o mesmo dado. A segunda cria o índice GIN e
+mostra o plano mudando. As duas começam criando a mesma tabela, porque cada caixa é um mundo
+fechado.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from eventos where dados @> jsonb_build_object('tags', jsonb_build_array('pao'))=1">
+  <p class="try-task">A ficha do cliente precisa guardar as <em>tags</em> como lista, e a versão
+  abaixo guardou como texto. Faça a contagem dar <code>1</code>: para o <code>@&gt;</code>,
+  <code>"pao"</code> e <code>["pao"]</code> não são a mesma coisa.</p>
+<pre class="sql">create table eventos (
+  id serial primary key,
+  dados jsonb
+);
+insert into eventos
+  (dados) values
+  ('{"tipo": "compra",
+     "tags": "pao"}'),
+  ('{"tipo": "visita"}');
+select count(*) from eventos
+ where dados @&gt; '{"tags": ["pao"]}';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 2
+count
+-----
+    0
+(1 row)
+</pre>
+<pre class="solucao">create table eventos (
+  id serial primary key,
+  dados jsonb
+);
+insert into eventos
+  (dados) values
+  ('{"tipo": "compra",
+     "tags": ["pao"]}'),
+  ('{"tipo": "visita"}');
+select count(*) from eventos
+ where dados @&gt; '{"tags": ["pao"]}';</pre>
+</div>
+
+<p>O documento gravado como texto não é "quase igual": ele é outro valor. <code>@&gt;</code> procura
+a chave <code>tags</code> com um <em>array</em> dentro, e o texto <code>"pao"</code> não é array. A
+conta sai zero e a mensagem não existe — não há erro, só uma resposta errada, que é o pior tipo de
+problema. Quando a dúvida for essa, <code>jsonb_typeof(dados -&gt; 'tags')</code> responde
+<code>string</code> ou <code>array</code> e encerra a discussão em um comando.</p>
+
+<p>Vale saber como a contenção trata array, porque é contraintuitivo. <code>["pao"]</code> casa com
+<code>["pao", "cafe"]</code>: o teste pergunta se os itens procurados estão presentes, não se a lista
+é idêntica. Quem precisa da lista exata compara documentos com <code>=</code>, e aí ordem e itens
+contam. Mais uma vez: o operador escolhido define a pergunta que você está fazendo.</p>
+
+<div class="trypg" data-goal="texto:eventos_dados_idx">
+  <p class="try-task">Com 5.000 documentos, o plano ainda varre a tabela: a busca por contenção não tem
+  por onde ser rápida. Crie o índice GIN em <code>dados</code> e faça o plano citar
+  <code>eventos_dados_idx</code> — com <code>(costs off)</code>, para sair só a forma do plano.</p>
+<pre class="sql">create table eventos (
+  id serial primary key,
+  dados jsonb
+);
+insert into eventos
+  (dados)
+select jsonb_build_object(
+    'tipo',
+    case when i % 2 = 0
+      then 'compra'
+      else 'visita' end,
+    'n', i)
+  from generate_series(1, 5000)
+    as g(i);
+analyze eventos;
+explain (costs off)
+select * from eventos
+ where dados @&gt; '{"n": 4000}';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 5000
+ANALYZE
+QUERY PLAN
+-----------------------------------------
+Seq Scan on eventos
+  Filter: (dados @&gt; '{"n": 4000}'::jsonb)
+(2 rows)
+</pre>
+<pre class="solucao">create table eventos (
+  id serial primary key,
+  dados jsonb
+);
+insert into eventos
+  (dados)
+select jsonb_build_object(
+    'tipo',
+    case when i % 2 = 0
+      then 'compra'
+      else 'visita' end,
+    'n', i)
+  from generate_series(1, 5000)
+    as g(i);
+create index eventos_dados_idx
+  on eventos using gin (dados);
+analyze eventos;
+explain (costs off)
+select * from eventos
+ where dados @&gt; '{"n": 4000}';</pre>
+</div>
+
+<p>Antes do índice, o plano é <code>Seq Scan</code> com o filtro do <code>@&gt;</code> avaliado linha
+por linha. Depois, aparecem <code>Bitmap Index Scan on eventos_dados_idx</code> e o
+<code>Bitmap Heap Scan</code> que busca as linhas apontadas. A condição <code>{"n": 4000}</code> é
+seletiva de propósito: com um documento em cinco mil, o índice compensa. Se o filtro pegasse metade da
+tabela, o planejador voltaria a varrer — e estaria certo.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>Se o assunto é <em>modelar</em>, a pergunta anterior a qualquer operador é se aquele dado deveria
+estar em documento. Documento é bom quando a forma varia (atributos de produto, configuração,
+integração) e ruim quando há relação com outra tabela — não existe chave estrangeira para dentro de
+JSONB, e apagar um documento não avisa ninguém. O projeto guiado
+<a href="projeto-jsonb.html">JSONB na prática</a> percorre esse caminho com dados da padaria.</p>
+
+<p>Se o assunto é <em>desempenho</em>, o GIN é só o começo. Existe a classe de operador
+<code>jsonb_path_ops</code>, menor e mais rápida porém limitada a contenção e JSONPath; existe índice
+GIN sobre expressão, para o caso de a busca ser sempre na mesma chave; e existe a alternativa de
+extrair o campo para uma coluna gerada e indexar essa coluna — que é o que a aula de
+<a href="indices-intro.html">Índices</a> discute em geral. Medir sempre: o índice que não é usado é
+espaço em disco e lentidão na gravação.</p>
+
+<p>Duas notas finais de honestidade. A primeira: JSONB normaliza o documento na entrada — chaves
+reordenadas, espaços removidos, duplicatas descartadas. Se você precisa do texto original exatamente
+como veio (para assinar, por exemplo), o tipo certo é <code>json</code>, não <code>jsonb</code>. A
+segunda: os números em JSONB são <code>numeric</code>, e comparação com <code>float</code> de
+aplicação pode dar diferença na última casa; quando o valor é dinheiro, extraia e converta para
+<code>numeric</code> antes de somar.</p>
+
+<h2>Resumo</h2>
+
+<p><code>jsonb</code> guarda um documento e sabe procurar dentro dele. Para ler, use
+<code>-&gt;</code> (devolve JSONB) e <code>-&gt;&gt;</code> (devolve texto); para caminho com mais de um
+nível, <code>#&gt;</code> e <code>#&gt;&gt;</code> com o caminho entre chaves, como
+<code>'{b,c}'</code>. Para filtrar por conteúdo, <code>@&gt;</code>; para saber se a chave existe,
+<code>?</code>.</p>
+
+<p>As funções que abrem o documento são <code>jsonb_each</code>, <code>jsonb_each_text</code> e
+<code>jsonb_object_keys</code>, e elas multiplicam linhas. As que fecham são
+<code>jsonb_agg</code> e <code>jsonb_build_object</code>, usadas com <code>group by</code>. O índice
+para <code>@&gt;</code> e <code>?</code> é o <code>gin (dados)</code>; para
+<code>dados -&gt;&gt; 'tipo' = 'compra'</code> o índice útil é o B-tree de expressão. E o erro mais
+comum de todos é de aspa: aspas simples por fora, duplas por dentro.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VACUUM e ANALYZE | Guia PostgreSQL</title>
+<meta name="description" content="VACUUM e ANALYZE no PostgreSQL: o que cada um faz, quando rodar à mão, como o ANALYZE alimenta o planejador e o que o VACUUM FULL cobra em troca.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">VACUUM</span> e <span class="hl">ANALYZE</span></h1>
+<p class="intro">A lista de produtos da padaria ficou lenta de um jeito estranho: a tabela tem quatro
+linhas e a consulta que antes respondia na hora passou a demorar. A Ana abriu o
+<code>explain</code> e viu o planejador estimando números que não têm nada a ver com a realidade. O
+problema não estava na consulta nem no servidor: faltava manutenção. Nesta aula ela conhece os dois
+comandos que o PostgreSQL usa para se manter saudável — o <code>VACUUM</code>, que limpa o que sobrou,
+e o <code>ANALYZE</code>, que mede a tabela para o planejador escolher o caminho certo.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que linha apagada não vira espaço livre no disco na hora.</li>
+  <li>O que o <code>VACUUM</code> faz e o que ele <em>não</em> faz.</li>
+  <li>O que o <code>ANALYZE</code> coleta e onde essas estatísticas ficam.</li>
+  <li>Como o planejador usa <code>reltuples</code> e <code>pg_stats</code> para escolher o plano.</li>
+  <li>Como rodar os dois à mão, por tabela ou no banco inteiro.</li>
+  <li>O preço do <code>VACUUM FULL</code>: bloqueio, espaço em disco e tempo.</li>
+  <li>O que é <em>freeze</em> e por que ele evita um problema bem pior.</li>
+</ul>
+</div>
+
+<h2>1. A cena: quatro linhas e uma consulta lenta</h2>
+
+<p>Quatro linhas não fazem uma consulta lenta. Se a tabela é minúscula, qualquer plano termina em
+milissegundos. Mas o <code>explain</code> que a Ana rodou mostrava uma estimativa de milhares de linhas
+para uma tabela com quatro, e o planejador, acreditando na estimativa, escolhia um caminho ruim. O
+banco não estava mentindo de propósito: ele estava repetindo a última medição que tinha — e a última
+medição era antiga.</p>
+
+<p>É o tipo de problema que aparece devagar e sem barulho. Ninguém vê “estatística desatualizada” no
+monitor; o que se vê é uma consulta que piorou. E a causa quase sempre é a mesma dupla de comandos que
+roda sozinha no servidor, mas que ninguém sabe que existe até o dia em que precisa rodar à mão:
+<code>VACUUM</code> e <code>ANALYZE</code>.</p>
+
+<p>Os dois têm nomes que assustam e trabalhos bem diferentes. Um limpa; o outro mede. Confundir os
+dois é a origem de metade dos conselhos errados sobre banco de dados — do tipo “roda vacuum que a
+consulta fica rápida”, quando o que faltava era estatística, ou “roda analyze que o disco libera”,
+quando o problema era espaço morto.</p>
+
+<h2>2. Dois comandos, dois empregos</h2>
+
+<p>O <code>VACUUM</code> cuida do lixo. Quando você faz <code>update</code> ou <code>delete</code>, o
+PostgreSQL não apaga a versão antiga da linha na hora: ele a marca como morta e guarda a nova em outro
+lugar. Isso é o que permite transação, <code>rollback</code> e leituras consistentes. O problema é que
+as versões mortas continuam ocupando espaço dentro do arquivo até alguém passar o aspirador — e esse
+alguém é o <code>VACUUM</code>.</p>
+
+<p>O <code>ANALYZE</code> cuida da informação. Ele lê uma amostra das linhas e anota, no catálogo, o
+que encontrou: quantas linhas a tabela tem, quantas páginas ocupa, quais valores se repetem mais, qual
+é a faixa de valores de cada coluna. Esses números são o que o planejador usa para decidir se lê a
+tabela inteira ou se vai pelo índice. Sem eles, o planejador chuta — e chuta mal.</p>
+
+<p>Os dois são baratos em tabela pequena e custam em tabela grande, mas por motivos diferentes: o
+<code>VACUUM</code> percorre as páginas procurando mortos; o <code>ANALYZE</code> lê uma amostra, não
+a tabela inteira. É por isso que <code>ANALYZE</code> em tabela de milhões de linhas costuma ser bem
+mais rápido que <code>VACUUM</code> na mesma tabela.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Quem faz o quê</caption>
+<thead><tr><th></th><th><code>VACUUM</code></th><th><code>ANALYZE</code></th></tr></thead>
+<tbody>
+<tr><td>Cuida de</td><td>linhas mortas e espaço reaproveitável</td><td>estatísticas para o planejador</td></tr>
+<tr><td>Lê</td><td>as páginas da tabela</td><td>uma amostra das linhas</td></tr>
+<tr><td>Devolve disco ao sistema?</td><td>não (só em casos de páginas vazias no fim)</td><td>não mexe em espaço</td></tr>
+<tr><td>Bloqueia escrita?</td><td>não</td><td>não</td></tr>
+<tr><td>Roda sozinho?</td><td>sim, pelo autovacuum</td><td>sim, pelo autovacuum</td></tr>
+</tbody>
+</table>
+</div>
+
+<dl class="anatomy">
+<dt>tupla morta</dt>
+<dd>A versão antiga de uma linha, deixada para trás por <code>update</code> ou <code>delete</code>. O
+<code>VACUUM</code> é quem a transforma em espaço livre.</dd>
+<dt>vácuo</dt>
+<dd>O comando que varre a tabela marcando espaço morto como reutilizável e congelando linhas antigas.</dd>
+<dt>analyze</dt>
+<dd>O comando que mede a distribuição dos dados e grava o resultado no catálogo.</dd>
+<dt>estatística</dt>
+<dd>Os números que o planejador usa para estimar quantas linhas uma condição devolve.</dd>
+<dt>planejador</dt>
+<dd>O componente que escolhe o plano de execução — ler tudo, usar índice, juntar por hash.</dd>
+<dt>freeze</dt>
+<dd>A marcação que diz “esta linha é antiga e não precisa mais de número de transação”. Evita o
+desgaste do contador de transações.</dd>
+</dl>
+
+<h2>3. O VACUUM na prática</h2>
+
+<p>A Ana começou pelo comando mais direto. <code>vacuum produtos;</code> percorre a tabela, libera o
+espaço das versões mortas e responde com uma palavra só: <code>VACUUM</code>. Nada de relatório, nada de
+“quantas linhas”. Se você quer saber <em>quando</em> o último vacuum rodou, a resposta está numa view
+do sistema, <code>pg_stat_user_tables</code>, na coluna <code>last_vacuum</code>.</p>
+
+<div class="trypg" data-goal="valor:select (last_vacuum is not null)::int from pg_stat_user_tables where relname = 'produtos'=1;;texto:VACUUM">
+  <p class="try-task">A tabela <code>produtos</code> nunca passou por manutenção. Rode o vacuum nela e
+  mostre a data do último vacuum, para provar que aconteceu.</p>
+<pre class="sql">
+select relname, last_vacuum
+from pg_stat_user_tables
+where relname = 'produtos';
+</pre>
+<pre class="out">
+relname  | last_vacuum
+---------+------------
+produtos |
+(1 row)
+</pre>
+<pre class="solucao">vacuum produtos;
+
+select relname, last_vacuum from pg_stat_user_tables where relname = 'produtos';</pre>
+</div>
+
+<p>No inicial, a consulta devolve zero linhas — não porque a tabela não exista, mas porque a linha de
+estatística dela ainda não tem data de vacuum nenhuma. Depois do comando, a data aparece. É um jeito
+simples de responder à pergunta que sempre surge em plantão: “esse banco já foi cuidado alguma vez?”.</p>
+
+<p>Repare que o <code>VACUUM</code> não pede para ninguém parar. Ele trabalha junto com as consultas e
+com as escritas, e é justamente por isso que ele é o comando certo para o dia a dia. O que ele
+<em>não</em> faz é devolver o arquivo para o sistema operacional: as páginas ficam reservadas para
+serem reusadas por linhas futuras. Quem devolve é o <code>VACUUM FULL</code>, que tem outro preço — a
+seção 7 volta nisso.</p>
+
+<h2>4. O ANALYZE na prática</h2>
+
+<p>O segundo comando é o que resolve o problema da Ana. Antes de qualquer análise, o
+<code>pg_class</code> guarda <code>reltuples = -1</code> para a tabela: o valor é o “não sei” do
+PostgreSQL, e significa que ninguém nunca mediu aquela tabela. Com <code>-1</code>, o planejador não
+tem como estimar nada e aposta em planos genéricos.</p>
+
+<div class="trypg" data-goal="valor:select reltuples from pg_class where relname = 'produtos'=4;;texto:ANALYZE">
+  <p class="try-task">O planejador acha que não sabe nada sobre <code>produtos</code>. Rode o
+  <code>ANALYZE</code> e mostre quantas linhas ele passou a estimar.</p>
+<pre class="sql">
+select relname, reltuples
+from pg_class
+where relname = 'produtos';
+</pre>
+<pre class="out">
+relname  | reltuples
+---------+----------
+produtos |        -1
+(1 row)
+</pre>
+<pre class="solucao">analyze produtos;
+
+select relname, reltuples from pg_class where relname = 'produtos';</pre>
+</div>
+
+<p>O inicial mostra <code>-1</code>. Depois do <code>ANALYZE</code>, <code>reltuples</code> vira
+<code>4</code> — o número de linhas que a tabela tem de verdade. A etiqueta <code>ANALYZE</code> no
+meio da saída é o comando confirmando que rodou. A partir dali, o planejador sabe o tamanho da tabela
+e pode comparar com o custo de usar um índice.</p>
+
+<p>Junto com <code>reltuples</code>, o <code>ANALYZE</code> preenche <code>relpages</code> (quantas
+páginas de 8 KB a tabela ocupa) e as estatísticas por coluna, que ficam visíveis em
+<code>pg_stats</code>. É essa tabela que guarda a lista dos valores mais comuns e a estimativa de
+quantos valores distintos existem em cada coluna — os números que o planejador usa para responder “esta
+condição pega muita linha ou pouca?”.</p>
+
+<h2>5. O que o planejador vê</h2>
+
+<p>Vale olhar por dentro uma vez, para o assunto deixar de ser abstrato. Esta é a saída real do
+<code>pg_stats</code> para a tabela de produtos depois de um <code>ANALYZE</code>, com duas colunas
+escolhidas:</p>
+
+<pre class="term">select attname, n_distinct, most_common_vals from pg_stats where tablename = 'produtos' order by attname;
+attname   | n_distinct | most_common_vals
+----------+------------+------------------
+categoria |       -0.5 | {bebidas,padaria}
+estoque   |         -1 |
+id        |         -1 |
+nome      |         -1 |
+preco     |         -1 |
+(5 rows)</pre>
+
+<p>Leia devagar. <code>most_common_vals</code> é a lista dos valores que mais aparecem: a coluna
+<code>categoria</code> tem duas categorias, <code>bebidas</code> e <code>padaria</code>.
+<code>n_distinct</code> negativo não é erro: significa proporção, não contagem — <code>-0.5</code>
+quer dizer “aproximadamente metade dos valores é distinta”, ou seja, duas categorias para quatro
+linhas. Quando é positivo, é contagem mesmo; quando é <code>-1</code>, o PostgreSQL desistiu de estimar
+porque a coluna tem valores únicos demais para valer a pena.</p>
+
+<p>Com isso, o planejador responde a perguntas do tipo “quantas linhas têm categoria
+<code>padaria</code>?”. Ele olha a lista de valores comuns, vê que a categoria aparece em metade das
+linhas, multiplica pelo total estimado e decide. Se a resposta for “muitas linhas”, ele lê a tabela
+inteira; se for “poucas”, ele usa o índice. Errar essa conta é o que produz aquele plano estranho que
+a Ana viu.</p>
+
+<p>Há um detalhe de escala que engana: as estatísticas são uma <em>amostra</em>, não um censo. O
+<code>ANALYZE</code> lê algumas centenas de linhas por coluna (o número vem de
+<code>default_statistics_target</code>, que é 100 por padrão) e extrapola. Em tabela com distribuição
+muito torta — um cliente com metade dos pedidos, por exemplo — vale aumentar o alvo só naquela coluna,
+com <code>alter table … alter column … set statistics 500</code>.</p>
+
+<h2>6. Rodando à mão: quando e como</h2>
+
+<p>No dia a dia, quem roda os dois é o autovacuum, um processo de fundo que liga sozinho. Rodar à mão
+serve para três situações: logo depois de uma carga grande de dados, quando uma tabela passou por um
+<code>delete</code> ou <code>update</code> massivo, ou quando você suspeita que o processo automático
+está atrasado. Fora disso, não é preciso lembrar do comando: ele já está acontecendo.</p>
+
+<p>Existem várias formas de chamar, e a diferença entre elas é o escopo e o tempo:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As formas do comando</caption>
+<thead><tr><th>Comando</th><th>O que faz</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>vacuum</code></td><td>limpa todas as tabelas do banco</td><td>manutenção geral, banco pequeno</td></tr>
+<tr><td><code>vacuum produtos</code></td><td>limpa só aquela tabela</td><td>depois de muito update ou delete nela</td></tr>
+<tr><td><code>analyze produtos</code></td><td>mede só aquela tabela</td><td>depois de carga grande ou de mudança na distribuição</td></tr>
+<tr><td><code>vacuum analyze produtos</code></td><td>as duas coisas numa passada</td><td>o mais comum no dia a dia</td></tr>
+<tr><td><code>vacuum full produtos</code></td><td>reescreve a tabela do zero</td><td>quando o espaço morto já é a maior parte do arquivo</td></tr>
+<tr><td><code>vacuum freeze</code></td><td>congela tudo, sem esperar o limite</td><td>manutenção planejada de tabela grande e antiga</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O <code>vacuum analyze</code> é o favorito porque aproveita a mesma passada: o comando varre as
+páginas para limpar e, no fim, colhe a amostra para as estatísticas. Em tabela pequena, a diferença é
+imperceptível; em tabela grande, economiza uma leitura inteira. E em banco com muitas tabelas, o
+<code>vacuum</code> sem nome faz a ronda completa — o que pode demorar e encher o log, então em
+produção é comum limitar a tabela.</p>
+
+<p>Quem roda os dois no dia a dia é o autovacuum. Ele não tem agenda fixa: acorda a cada
+<code>autovacuum_naptime</code> (60 segundos, por padrão), olha as tabelas e decide quais já passaram do
+limite de linhas mortas. O limite é uma conta simples — um valor fixo mais uma fração do tamanho da
+tabela — e os dois números ficam visíveis no <code>pg_settings</code>:</p>
+
+<pre class="term">select name, setting from pg_settings
+where name in ('autovacuum_vacuum_threshold', 'autovacuum_vacuum_scale_factor')
+order by name;
+name                           | setting
+-------------------------------+--------
+autovacuum_vacuum_scale_factor | 0.2
+autovacuum_vacuum_threshold    | 50
+(2 rows)</pre>
+
+<p>Com os padrões, uma tabela de mil linhas entra na fila depois de 50 + 0,2 × 1000 = 250 linhas
+mortas. O assunto é a próxima aula; aqui basta saber que existe alguém rodando isso por você — e que,
+se ele atrasar, você pode rodar à mão sem medo.</p>
+
+<h2>7. VACUUM FULL: o preço da reescrita</h2>
+
+<p>Quando o espaço morto já domina o arquivo, o <code>VACUUM</code> comum não resolve: ele recicla por
+dentro, mas o arquivo continua do mesmo tamanho. O <code>VACUUM FULL</code> reescreve a tabela em um
+arquivo novo, copiando só as linhas vivas, e no fim troca um pelo outro. O resultado é um arquivo
+menor — e o preço é alto em três frentes.</p>
+
+<p>A primeira é o bloqueio: durante a reescrita, a tabela fica com bloqueio exclusivo, e ninguém lê
+nem escreve. A segunda é o espaço: o PostgreSQL precisa de espaço livre em disco equivalente ao tamanho
+da tabela nova, porque as duas versões coexistem até o fim. A terceira é o tempo: reescrever um arquivo
+de dez gigabytes leva o tempo de copiar dez gigabytes.</p>
+
+<p>Por isso o <code>VACUUM FULL</code> é ferramenta de janela de manutenção, não de plantão. Em
+produção, muita gente prefere o <code>pg_repack</code>, uma extensão que faz a mesma reorganização em
+etapas, com bloqueios curtos no começo e no fim — mas ela precisa estar instalada e não está disponível
+no motor deste guia. O conceito é o mesmo: copiar para um lugar novo sem parar o mundo.</p>
+
+<p>Há ainda o <code>freeze</code>, que merece uma frase porque é o motivo de o vacuum nunca poder ser
+abandonado. O PostgreSQL numera as transações e, depois de dois bilhões delas, o contador dá a volta.
+Para não confundir linha antiga com linha do futuro, o vacuum marca as linhas antigas como congeladas.
+Se o vacuum parar por muito tempo, o servidor entra em modo de emergência e para de aceitar escritas
+até alguém limpar. É um problema raro e grave, e a próxima aula mostra como o autovacuum cuida dele.</p>
+
+<h2>8. VACUUM, ANALYZE e a ordem das coisas</h2>
+
+<p>Se você só puder lembrar de uma coisa desta aula, lembre desta: <code>VACUUM</code> mexe no
+arquivo, <code>ANALYZE</code> mexe no conhecimento. Os sintomas também são diferentes. Disco que não
+diminui, tabela que cresce sem parar, consultas que ficam um pouco mais lentas com o tempo: vacuum.
+Plano estranho, estimativa absurda, índice que o planejador ignora sem motivo: analyze.</p>
+
+<p>Na prática, quase sempre vale rodar os dois juntos, porque o custo de um já paga o do outro. O
+<code>vacuum analyze</code> faz isso numa passada, e é o que a caixa abaixo pede. Repare que o
+<code>vacuum</code> sozinho não atualiza as estatísticas — ele pode até deixar o <code>reltuples</code>
+mais ou menos certo de passagem, mas a distribuição por coluna é trabalho do <code>ANALYZE</code>.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_stats where tablename = 'produtos' and attname = 'categoria'=1;;valor:select reltuples from pg_class where relname = 'produtos'=4;;texto:VACUUM">
+  <p class="try-task">A tabela precisa das duas coisas: limpar o espaço morto e atualizar as
+  estatísticas. Faça isso num comando só e confira que a coluna <code>categoria</code> passou a ter
+  estatística.</p>
+<pre class="sql">
+vacuum produtos;
+
+select count(*) as
+  colunas_com_estatistica
+from pg_stats
+where tablename = 'produtos'
+  and attname = 'categoria';
+</pre>
+<pre class="out">
+VACUUM
+colunas_com_estatistica
+-----------------------
+                      0
+(1 row)
+</pre>
+<pre class="solucao">vacuum analyze produtos;
+
+select count(*) as colunas_com_estatistica
+from pg_stats
+where tablename = 'produtos' and attname = 'categoria';</pre>
+</div>
+
+<p>O inicial limpa e devolve <code>0</code> na contagem: nenhuma estatística foi criada. Note que o
+<code>reltuples</code> até ficou certo — desde a versão 13, o vacuum comum acerta o número de linhas de
+passagem —, mas saber quantas linhas existem é diferente de saber como elas se distribuem. A solução
+acrescenta uma palavra ao comando e a contagem vira <code>1</code>. É uma diferença de uma palavra e de
+um mundo de consequência, e é o tipo de detalhe que só se aprende olhando a saída.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório ficou lento da noite para o dia</p>
+<p>A tabela de pedidos cresceu de mil para um milhão de linhas depois da Black Friday. O autovacuum
+ainda não tinha analisado, e o planejador continuava achando que havia mil linhas. Ele escolhia índice
+para tudo, e cada consulta virava milhares de leituras aleatórias. Um <code>analyze pedidos;</code>
+resolveria em segundos — e o autovacuum resolveria sozinho algumas horas depois, se ninguém tivesse
+pressa.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O disco encheu depois de um delete grande</p>
+<p>A Ana apagou os pedidos cancelados de dois anos e o disco não liberou nada. O <code>VACUUM</code>
+marcou o espaço como reutilizável, mas o arquivo continuou do mesmo tamanho — e continuaria até que
+novos pedidos ocupassem aquele lugar. Para devolver ao sistema operacional, só <code>VACUUM
+FULL</code>, que trava a tabela, ou uma reorganização em etapas. A decisão é de operação, não de SQL.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O vacuum full no meio do expediente</p>
+<p>Alguém rodou <code>vacuum full pedidos</code> às onze da manhã de uma sexta. A tabela ficou
+bloqueada durante a reescrita, o site parou, e ainda faltou espaço em disco porque a cópia nova precisava
+de lugar. O comando certo existia; a hora estava errada. Manutenção que reescreve arquivo é para janela
+combinada, com espaço livre conferido antes.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que o <code>VACUUM</code> faz com o espaço das
+linhas mortas?</p>
+<label><input type="radio" name="q1"> devolve o arquivo inteiro para o sistema operacional</label>
+<label><input type="radio" name="q1"> marca o espaço como reutilizável dentro do mesmo arquivo</label>
+<label><input type="radio" name="q1"> apaga a tabela e recria com os dados vivos</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Para que serve o <code>ANALYZE</code>?</p>
+<label><input type="radio" name="q2"> para liberar espaço em disco</label>
+<label><input type="radio" name="q2"> para criar índices automaticamente</label>
+<label><input type="radio" name="q2"> para coletar estatísticas que o planejador usa</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que significa <code>reltuples = -1</code> em
+<code>pg_class</code>?</p>
+<label><input type="radio" name="q3"> que a tabela nunca foi analisada</label>
+<label><input type="radio" name="q3"> que a tabela está vazia</label>
+<label><input type="radio" name="q3"> que a tabela tem menos de uma linha</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<p>A tabela <code>produtos</code> precisa limpar o espaço morto e atualizar as estatísticas numa passada
+só. Complete o comando:</p>
+<div class="ex-code">vacuum <input data-answer="analyze|analyse"> produtos;</div>
+<p class="ex-dica">Dica: é a palavra que faz a medição. Sem ela, o comando limpa mas deixa o
+<code>reltuples</code> sem atualizar.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>VACUUM</code> e <code>ANALYZE</code> parecem primos e fazem coisas diferentes. O primeiro
+transforma versões mortas de linha em espaço reaproveitável, sem bloquear escrita e sem devolver o
+arquivo ao sistema operacional; o segundo lê uma amostra, calcula a distribuição dos dados e grava o
+resultado no catálogo, que é de onde o planejador tira suas estimativas. Rodar os dois juntos, com
+<code>vacuum analyze tabela</code>, é o hábito mais comum e quase sempre o mais útil.</p>
+
+<p>O <code>VACUUM FULL</code> resolve o caso em que o espaço morto já domina o arquivo, ao custo de
+bloqueio exclusivo, tempo e espaço livre em disco — é manutenção planejada, não rotina. E o
+<code>freeze</code>, que acontece dentro do vacuum comum, é o que impede o contador de transações de
+dar a volta e travar o servidor. Na próxima aula, a Ana descobre como medir o espaço morto de uma
+tabela antes de decidir se vale reorganizar.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

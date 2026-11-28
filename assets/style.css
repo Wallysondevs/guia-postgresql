@@ -997,6 +997,36 @@ figcaption { margin-top: 8px; font-size: .92rem; color: var(--muted); line-heigh
 .trypg .try-status.ok { color: var(--ok); }
 .trypg .try-largura { font-size: .85rem; color: var(--muted); margin-left: auto; }
 
+/* pre.sql: o SQL da prosa e o editor da caixa. Sem esta regra o <pre> fica sem estilo nenhum,
+ * herda white-space: pre e uma linha longa empurra a página inteira (era a rolagem horizontal
+ * de btree.html no celular). Quebra a linha em vez de crescer. */
+pre.sql {
+  position: relative;
+  margin: 10px 0 16px;
+  padding: 14px 16px;
+  overflow-x: auto;
+  background: var(--code-bg);
+  color: var(--code-text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: 15px/1.55 "Ubuntu Mono", ui-monospace, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.trypg pre.sql {
+  margin: 8px 0;
+  background: var(--out-bg);
+  color: var(--out-text);
+  border-color: transparent;
+  border-radius: 8px;
+  outline: none;
+  font: 14px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
+  tab-size: 2;
+  max-height: 320px;
+  overflow: auto;
+}
+.trypg pre.sql:focus { border-color: var(--accent); }
+
 .trypg pre.yaml,
 .trypg pre.solucao {
   background: var(--out-bg); color: var(--out-text); border-radius: 8px;

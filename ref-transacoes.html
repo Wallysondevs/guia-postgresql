@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transações | Guia PostgreSQL</title>
+<meta name="description" content="Transações no PostgreSQL: begin, commit, rollback e savepoint, a tabela dos níveis de isolamento e o que cada um impede — com a mensagem de transação abortada explicada.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Transações</span></h1>
+<p class="intro">A Ana estava cadastrando a encomenda de um casamento: inseria o pedido, inseria os
+itens, atualizava o estoque. Na terceira inserção o banco reclamou — e o pedido ficou gravado sem
+itens, com o estoque já abatido. O cliente ligou, e a Ana descobriu que o banco tinha um botão de
+desfazer que ela não estava usando. Esse botão é a <strong>transação</strong>: um pacote de comandos
+que ou vale inteiro, ou não vale nada. Esta página é a que se consulta quando o assunto aparece às
+pressas — inclusive com a mensagem <em>current transaction is aborted</em> na tela.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que <code>begin</code>, <code>commit</code> e <code>rollback</code> fazem, na prática.</li>
+  <li>Como desfazer só uma parte com <code>savepoint</code> (e como sair de uma transação quebrada).</li>
+  <li>Os quatro níveis de isolamento e o que cada um impede.</li>
+  <li>Por que a transação abortada ignora todos os comandos seguintes.</li>
+  <li>O que não roda dentro de uma transação: <code>VACUUM</code>, índices concorrentes, <code>CREATE DATABASE</code>.</li>
+  <li>O padrão de transação que a aplicação da padaria usa.</li>
+</ul>
+</div>
+
+<h2>1. Para que serve esta página (e o que ela não cobre)</h2>
+
+<p>Transação é o mecanismo que garante tudo-ou-nada. Ela existe para uma situação muito concreta:
+três comandos que precisam valer juntos. Se o segundo falhar, o primeiro tem de desaparecer — senão o
+banco fica com meia operação gravada, e ninguém sabe consertar depois. Esta página é a referência
+desses comandos: os que abrem, fecham e desfazem, o que cada nível de isolamento impede, e as
+mensagens que aparecem no meio do caminho.</p>
+
+<p>Ela <strong>não</strong> cobre bloqueios (quem espera por quem), deadlock (duas transações se
+esperando) nem transação distribuída entre servidores — cada um desses tem página própria no Nível 2.
+Também não cobre a parte de aplicação: o código que chama o banco tem o seu próprio cuidado com
+transação, e o padrão está resumido no §5.</p>
+
+<p>Um aviso antes de tudo, porque é o mal-entendido mais caro: <code>rollback</code> desfaz o que
+<em>você</em> fez na transação atual. Ele não é backup, não volta o relógio e não desfaz um
+<code>commit</code> já dado. Transação protege a operação em andamento, não o passado.</p>
+
+<h2>2. O essencial em 10 linhas</h2>
+
+<p><code>begin</code> abre a transação; tudo o que vem depois fica pendente. <code>commit</code>
+confirma de uma vez; <code>rollback</code> joga tudo fora. Enquanto a transação está aberta, ninguém
+mais vê as suas mudanças — e você não vê as dos outros. Um erro dentro dela não desfaz só o comando
+que falhou: ele <strong>aborta a transação inteira</strong>, e todos os comandos seguintes respondem
+<code>current transaction is aborted</code> até você dar <code>rollback</code>.</p>
+
+<p>Por que isso importa tanto? Pelo pedido do casamento que abriu esta página. Imagine a sequência
+certa: inserir o pedido, inserir os quinze itens, abater o estoque de cada produto, atualizar o total.
+Sem transação, cada comando confirma sozinho — e a falha no item 12 deixa o banco com um pedido
+incompleto, estoque abatido e total errado. Com transação, a falha no item 12 desfaz os onze primeiros
+e o estoque volta ao que era. O banco não fica pela metade; fica como estava antes.</p>
+
+<p><code>savepoint</code> marca um ponto no meio do caminho; <code>rollback to savepoint</code> volta
+até ali sem perder o que veio antes. O padrão de isolamento é <code>read committed</code>. E a
+transação implícita: cada comando sozinho, fora de um <code>begin</code>, já é uma transação que se
+confirma no fim — é por isso que um <code>insert</code> solto grava na hora.</p>
+
+<pre class="term">loja=*# insert into produtos (nome, preco, categoria)
+loja-*# values ('Rosca', 5, 'padaria');
+INSERT 0 1
+loja=*# rollback;
+ROLLBACK
+loja=#</pre>
+
+<p>Repare no prompt desta transcrição de uma sessão real do <code>psql</code>: dentro da transação ele
+ganha um asterisco (<code>loja=*#</code>), e volta ao normal depois do <code>rollback</code>. Se a
+transação abortar, o sinal vira exclamação (<code>loja=!#</code>). É o aviso mais barato que existe: se
+você não sabe se está em transação, olhe o prompt.</p>
+
+<h2>3. Anatomia de uma transação</h2>
+
+<p>Os comandos são poucos e as palavras são honestas. O que confunde não é a sintaxe; é o que cada um
+faz com o trabalho em andamento e com o que os outros veem.</p>
+
+<dl class="anatomy">
+<dt><code>begin</code></dt>
+<dd>Abre a transação. Também vale <code>start transaction</code>, que é sinônimo. A partir daí, nada é
+definitivo.</dd>
+<dt><code>commit</code></dt>
+<dd>Confirma tudo o que foi feito desde o <code>begin</code>. Depois do <code>commit</code>, não há
+como desfazer por transação.</dd>
+<dt><code>rollback</code></dt>
+<dd>Descarta tudo o que foi feito desde o <code>begin</code> (ou desde o último <code>savepoint</code>
+usado). É o botão de desfazer.</dd>
+<dt><code>savepoint</code></dt>
+<dd>Um marco com nome dentro da transação. Permite desfazer um pedaço sem perder o todo.</dd>
+<dt>nível de isolamento</dt>
+<dd>Quanto uma transação aceita ver do trabalho das outras. Decide entre <code>read committed</code>,
+<code>repeatable read</code>, <code>serializable</code> (e o <code>read uncommitted</code>, aceito por
+compatibilidade).</dd>
+<dt>transação abortada</dt>
+<dd>O estado em que a transação entra depois de um erro. Ela não aceita mais nada; só
+<code>rollback</code> (ou <code>rollback to savepoint</code>) a destrava.</dd>
+</dl>
+
+<p>Vale entender por que o aborto é coletivo e não por comando. O banco mantém as mudanças pendentes
+ligadas umas às outras; um erro no meio pode ter deixado o conjunto incoerente, e o PostgreSQL não
+tenta adivinhar o que você queria. Ele prefere parar tudo e devolver a decisão para você, que sabe o
+que a operação significava. É chato no momento e é o que impede o pedido sem itens.</p>
+
+<h2>4. O que se usa todo dia</h2>
+
+<p>Duas tabelas resolvem o dia a dia: os comandos e os níveis de isolamento. A primeira é para
+consultar com pressa; a segunda, para decidir com calma.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Comandos de transação</caption>
+<thead><tr><th>Comando</th><th>O que faz</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>begin;</code></td><td>Abre a transação</td><td>Antes de dois ou mais comandos que valem juntos</td></tr>
+<tr><td><code>commit;</code></td><td>Confirma tudo</td><td>No fim, quando todos os comandos deram certo</td></tr>
+<tr><td><code>rollback;</code></td><td>Descarta tudo</td><td>Quando um passo falhou ou você desistiu</td></tr>
+<tr><td><code>savepoint nome;</code></td><td>Marca um ponto</td><td>Antes de um passo arriscado no meio do pacote</td></tr>
+<tr><td><code>rollback to savepoint nome;</code></td><td>Volta até o ponto</td><td>Para desfazer só o passo arriscado</td></tr>
+<tr><td><code>release savepoint nome;</code></td><td>Descarta a marca</td><td>Quando o passo arriscado deu certo</td></tr>
+<tr><td><code>begin read only;</code></td><td>Abre impedindo escrita</td><td>Relatório e consulta de conferência</td></tr>
+<tr><td><code>show transaction_isolation;</code></td><td>Mostra o nível atual</td><td>Para saber em que terreno você está</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os níveis de isolamento aceitos</caption>
+<thead><tr><th>Nível</th><th>O que garante</th><th>Quando escolher</th></tr></thead>
+<tbody>
+<tr><td><code>read committed</code></td><td>Cada comando vê o que estava confirmado quando ele começou</td><td>Padrão; serve para quase tudo</td></tr>
+<tr><td><code>repeatable read</code></td><td>A transação inteira vê o mesmo retrato do banco</td><td>Relatório com várias consultas que precisam bater</td></tr>
+<tr><td><code>serializable</code></td><td>Como se as transações rodassem uma de cada vez</td><td>Quando errar de leve custa dinheiro</td></tr>
+<tr><td><code>read uncommitted</code></td><td>Nada a mais: no PostgreSQL ele vale como <code>read committed</code></td><td>Nunca; existe por compatibilidade com o padrão SQL</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A linha do <code>begin read only</code> merece um comentário porque é a mais subestimada da
+tabela. Ela abre uma transação que não aceita escrita nenhuma — e serve para relatório: você protege o
+banco de um <code>update</code> digitado por engano no meio de uma conferência, e ainda ganha o
+benefício de todas as consultas verem o mesmo retrato. Se alguém pedir "só me mostra os números", é
+assim que se responde com segurança.</p>
+
+<p>Três detalhes dessa segunda tabela que valem o preço da página. Primeiro: o padrão é
+<code>read committed</code> — confirmado pelo próprio banco com
+<code>select current_setting('default_transaction_isolation')</code>, que responde
+<code>read committed</code>. Segundo: <code>read uncommitted</code> é aceito e aparece como tal em
+<code>show transaction_isolation</code>, mas o PostgreSQL nunca mostra dado não confirmado; o nível
+existe só porque o padrão SQL o define. Terceiro: <code>serializable</code> pode abortar a sua
+transação de propósito, com <code>could not serialize access</code>, e a resposta certa é
+<strong>repetir a transação inteira</strong>, não consertar o comando.</p>
+
+<h2>5. Os detalhes que confundem</h2>
+
+<p><strong>Cada comando fora de <code>begin</code> é uma transação própria.</strong> Esse é o detalhe
+que explica um comportamento que parece mágica: se o <code>insert</code> falha, nada dele fica; se dá
+certo, já está gravado, sem <code>commit</code> nenhum. O PostgreSQL embrulha cada comando em uma
+transação implícita. Por isso "esqueci o commit" nunca acontece em comando solto — acontece só quando
+você abriu uma transação e não a fechou.</p>
+
+<p><strong>Transação aberta é transação invisível.</strong> Enquanto você não dá <code>commit</code>,
+outras sessões não veem nada do que você fez — e você não vê o que elas fizeram depois que a sua
+começou (dependendo do nível). Isso é bom para consistência e péssimo para quem esquece uma transação
+aberta em uma janela do terminal: a sessão segura recursos, e as outras esperam.</p>
+
+<p><strong>O nível de isolamento vira o que ele impede.</strong> A tabela abaixo é a que responde
+"posso confiar nesta leitura?" — e é onde o PostgreSQL é mais rígido que o padrão SQL, porque o
+<code>repeatable read</code> dele também impede leitura fantasma.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que cada nível impede (PostgreSQL)</caption>
+<thead><tr><th>Anomalia</th><th>O que é</th><th>Impedida a partir de</th></tr></thead>
+<tbody>
+<tr><td>Leitura suja</td><td>Ver dado que outra transação ainda não confirmou</td><td>Sempre: nenhum nível permite no PostgreSQL</td></tr>
+<tr><td>Leitura não repetível</td><td>A mesma linha mudar de valor entre dois comandos da mesma transação</td><td><code>repeatable read</code></td></tr>
+<tr><td>Leitura fantasma</td><td>Aparecer uma linha nova que casa com o filtro entre dois comandos</td><td><code>repeatable read</code> (mais rígido que o padrão SQL)</td></tr>
+<tr><td>Anomalia de serialização</td><td>Duas transações corretas sozinhas darem resultado impossível juntas</td><td><code>serializable</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Savepoint não é transação nova.</strong> Ele não confirma nada e não é visto pelas outras
+sessões; é só um marco dentro da mesma transação. E dois <code>savepoint</code> com o mesmo nome não
+criam dois marcos: o segundo substitui o primeiro. Um <code>release savepoint</code> apaga a marca sem
+desfazer o que veio depois — útil quando o passo arriscado deu certo e você não precisa mais voltar
+até ali.</p>
+
+<p><strong>DDL também é transacional.</strong> No PostgreSQL, <code>create table</code>,
+<code>alter table</code> e <code>drop table</code> entram na transação como qualquer
+<code>insert</code>: se você criar uma tabela dentro de um <code>begin</code> e der
+<code>rollback</code>, a tabela não existe mais. Isso é uma vantagem enorme em migração — e a razão de
+existirem comandos que o banco <em>proíbe</em> dentro de transação, listados na tabela seguinte.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que não roda dentro de uma transação</caption>
+<thead><tr><th>Comando</th><th>Mensagem que aparece</th></tr></thead>
+<tbody>
+<tr><td><code>vacuum</code></td><td><code>VACUUM cannot run inside a transaction block</code></td></tr>
+<tr><td><code>create index concurrently</code></td><td><code>CREATE INDEX CONCURRENTLY cannot run inside a transaction block</code></td></tr>
+<tr><td><code>create database</code></td><td><code>CREATE DATABASE cannot run inside a transaction block</code></td></tr>
+<tr><td><code>alter system</code>, <code>reindex concurrently</code></td><td>mesma família: <code>cannot run inside a transaction block</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Essas três primeiras mensagens foram produzidas pelo motor deste guia, dentro de um
+<code>begin</code>. A regra por trás delas é a mesma: são operações que cuidam do banco inteiro ou que
+precisam de várias etapas internas — não cabem no pacote tudo-ou-nada de uma transação. Se você usa
+ferramenta de migração que embrulha tudo em transação, é aqui que ela costuma quebrar.</p>
+
+<h2>6. Erros e mensagens</h2>
+
+<p>A mensagem mais famosa de transação não fala de transação: ela aparece depois de um erro e diz que
+todo o resto vai ser ignorado. O bloco abaixo é uma sessão real, na ordem em que aconteceu.</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=# insert into clientes (nome, email)
+loja-# values ('X', 'ana@loja.test');
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+DETAIL:  Key (email)=(ana@loja.test) already exists.
+loja=# select 1;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+loja=# rollback;
+ROLLBACK</pre>
+
+<p>Leia a sequência: o <code>insert</code> falhou por e-mail repetido; o <code>select 1</code>, que
+não tem nada a ver com a tabela <code>clientes</code>, foi recusado; só o <code>rollback</code>
+devolveu a sessão ao normal. Se você quiser continuar depois do erro sem perder o que veio antes, o
+caminho é o savepoint:</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=*# savepoint s1;
+SAVEPOINT
+loja=*# insert into clientes (nome, email)
+loja-*# values ('X', 'ana@loja.test');
+ERROR:  duplicate key value violates unique constraint "clientes_email_key"
+loja=!# rollback to savepoint s1;
+ROLLBACK
+loja=*# select count(*) from clientes;
+ count
+-------
+     3
+(1 row)
+loja=*# commit;
+COMMIT</pre>
+
+<p>O <code>rollback to savepoint</code> devolve a transação ao estado de antes do comando que falhou —
+e ela volta a aceitar comandos. É o padrão de carga em lote: um <code>savepoint</code> antes de cada
+linha arriscada, <code>rollback to</code> quando a linha falha, e o resto do lote segue.</p>
+
+<p>As outras mensagens de transação, em ordem de frequência:</p>
+
+<p>Uma nota sobre o que fazer com essa mensagem, porque o instinto erra: a saída não é rodar o
+comando de novo, e muito menos abrir outra transação na mesma sessão. É <code>rollback</code> e
+recomeçar a transação inteira, com o passo que falhou corrigido. Em carga de dados, isso vira um laço:
+um <code>savepoint</code> antes de cada linha, <code>rollback to</code> quando a linha falha, e o
+relatório de erros no fim.</p>
+
+<p><code>cannot execute INSERT in a read-only transaction</code> — a transação foi aberta com
+<code>begin read only</code> e você tentou escrever. Vale também para <code>CREATE TABLE</code> e
+qualquer DDL. Só <code>rollback</code> resolve; a transação read only serve para relatório.</p>
+
+<p><code>savepoint "naoexiste" does not exist</code> — nome do savepoint errado, ou ele foi descartado
+por um <code>release</code>. Confira o nome: não há busca por semelhança.</p>
+
+<p><code>SET TRANSACTION ISOLATION LEVEL must be called before any query</code> — o nível só pode ser
+mudado no começo da transação, antes do primeiro comando. Se precisar dele depois, abra outra
+transação; dentro da atual, não dá.</p>
+
+<p><code>could not serialize access</code> e <code>deadlock detected</code> — erros de concorrência, não
+de sintaxe. A resposta é repetir a transação inteira, com uma pequena espera entre as tentativas.</p>
+
+<h2>7. Duas coisas para praticar agora</h2>
+
+<p>A primeira caixa é o tudo-ou-nada no seu formato mínimo: inserir, ver o número mudar e desfazer.
+A segunda é o savepoint, que é o que salva o dia quando o erro acontece no meio.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from produtos=4;;texto:ROLLBACK">
+  <p class="try-task">A rosca foi inserida e o comando terminou. Envolva tudo em uma transação e
+  desfaça no fim: depois do <code>rollback</code>, a contagem tem de voltar a quatro produtos.</p>
+<pre class="sql">insert into produtos
+  (nome, preco, categoria)
+values ('Rosca', 5, 'padaria');
+select count(*) from produtos;</pre>
+<pre class="out">
+INSERT 0 1
+count
+-----
+    5
+(1 row)
+</pre>
+<pre class="solucao">begin;
+insert into produtos
+  (nome, preco, categoria)
+values ('Rosca', 5, 'padaria');
+select count(*) from produtos;
+rollback;</pre>
+</div>
+
+<p>Antes do <code>rollback</code>, o <code>select</code> mostra cinco — a linha existe para você, dentro
+da transação. Depois, quatro. Nenhuma outra sessão viu o cinco em momento nenhum. Essa é a promessa
+inteira: o dado só passa a existir para os outros no instante do <code>commit</code>.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from produtos=5;;conta:select * from produtos where nome in ('A', 'B')=1">
+  <p class="try-task">A transação insere <code>A</code> e <code>B</code> e confirma as duas. Use
+  <code>savepoint</code> para desfazer só o <code>B</code>: no fim, têm de sobrar cinco produtos e
+  apenas um com nome <code>A</code> ou <code>B</code>.</p>
+<pre class="sql">begin;
+insert into produtos
+  (nome, preco, categoria)
+values ('A', 1, 'padaria');
+insert into produtos
+  (nome, preco, categoria)
+values ('B', 2, 'padaria');
+commit;
+select count(*) from produtos;</pre>
+<pre class="out">
+BEGIN
+INSERT 0 1
+INSERT 0 1
+COMMIT
+count
+-----
+    6
+(1 row)
+</pre>
+<pre class="solucao">begin;
+insert into produtos
+  (nome, preco, categoria)
+values ('A', 1, 'padaria');
+savepoint s1;
+insert into produtos
+  (nome, preco, categoria)
+values ('B', 2, 'padaria');
+rollback to savepoint s1;
+commit;
+select count(*) from produtos;</pre>
+</div>
+
+<p>Duas transações que inserem as duas linhas e confirmam dariam seis produtos, e é exatamente isso
+que a caixa mostra antes da correção: o <code>A</code> e o <code>B</code> ficam, porque o
+<code>commit</code> confirma o pacote inteiro. O savepoint é a única forma de dizer "confirme tudo,
+menos este pedaço".</p>
+
+<p>O <code>savepoint s1</code> fica depois do <code>A</code> e antes do <code>B</code> — e essa ordem é
+o segredo. Se você marcar o savepoint depois do <code>B</code>, desfazer até ele não desfaz nada, e a
+contagem fica em seis. Savepoint é uma câmera: ela guarda o estado do momento em que foi tirada, não o
+que você queria ter feito.</p>
+
+<h2>8. Para ir além</h2>
+
+<p>A mecânica de <code>begin</code> e <code>commit</code> nas aulas do Nível 2, e a parte de
+concorrência — bloqueios, deadlock e o que fazer quando duas sessões se esperam — pede as páginas de
+<a href="lento-demais.html">Lento demais</a> e <a href="update.html">UPDATE</a> antes. Para ver o custo
+de uma transação que ficou aberta demais, o lugar é <a href="ref-planos.html">Planos de execução</a>:
+uma consulta presa aparece como tempo alto e <code>loops</code> estranhos.</p>
+
+<p>Se a pergunta for "quem pode abrir transação e escrever nesta tabela", a resposta está em
+<a href="ref-privilegios.html">Privilégios</a>. E se o erro que te trouxe aqui não era de transação,
+o catálogo completo está em <a href="ref-erros.html">Mensagens de erro</a> — procure pelo pedaço em
+inglês que você está vendo.</p>
+
+<p>Se a pergunta é "por que repetir a transação em vez de consertar o comando?", a resposta é que
+<code>serializable</code> e <code>deadlock</code> não apontam erro no seu SQL: apontam que a ordem de
+execução produziu um resultado impossível. Repetir com a mesma lógica, alguns milissegundos depois,
+costuma resolver — e é por isso que bibliotecas de acesso a banco têm um parâmetro de tentativas. Quem
+tenta consertar o comando nesses casos mexe no que estava certo.</p>
+
+<p>Um conselho de operação, que não é de SQL: transação aberta em janela de terminal esquecida é uma
+das causas mais comuns de "o banco travou". Antes de reiniciar servidor, olhe as sessões ativas
+(<code>pg_stat_activity</code>) procurando <code>state = 'idle in transaction'</code>. Na maioria dos
+casos, é ali que está o problema — e o conserto é um <code>rollback</code>, não um reinício.</p>
+
+<h2>Resumo</h2>
+
+<p><code>begin</code> abre, <code>commit</code> confirma, <code>rollback</code> descarta. Enquanto a
+transação está aberta, ninguém vê as suas mudanças; depois do <code>commit</code>, não há o que
+desfazer. Um erro no meio aborta a transação inteira, e todos os comandos seguintes respondem
+<code>current transaction is aborted</code> até um <code>rollback</code> — ou até um
+<code>rollback to savepoint</code>, que devolve o estado de antes do comando que falhou e mantém o
+resto.</p>
+
+<p>O nível padrão é <code>read committed</code>; <code>repeatable read</code> dá o mesmo retrato para a
+transação toda (e no PostgreSQL impede também a leitura fantasma); <code>serializable</code> se comporta
+como se as transações rodassem em fila e pode abortar de propósito — nesse caso, repita a transação.
+<code>VACUUM</code>, índices concorrentes e <code>CREATE DATABASE</code> não cabem dentro de transação,
+e a mensagem avisa com <code>cannot run inside a transaction block</code>.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

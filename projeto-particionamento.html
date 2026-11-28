@@ -1,0 +1,592 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Particionamento | Guia PostgreSQL</title>
+<meta name="description" content="Projeto guiado: partir a tabela de pedidos da padaria por mês, migrar os dados antigos para as gavetas certas e provar, no plano, que a consulta do relatório lê uma partição só.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Particionamento</span></h1>
+<p class="intro">Este é um projeto guiado, e ele tem quatro passos: criar a tabela pai, abrir as gavetas
+certas, migrar os quatro anos de pedidos da padaria para dentro delas e provar, no plano, que o relatório
+do mês passou a ler uma gaveta só. A Ana já sabe o que é uma partição — a aula de particionamento mostrou a
+ideia e o comando. Aqui a gente faz o trabalho de verdade, com os pedidos reais dela, na ordem em que ele é
+feito numa terça-feira à noite, e com as três coisas que costumam dar errado no caminho.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Como decidir se a tabela de pedidos deve ser particionada, e por qual coluna.</li>
+  <li>As três peças do comando e o que cada uma faz.</li>
+  <li>O preço que se paga: chave primária, chave estrangeira, insert fora da faixa.</li>
+  <li>Como migrar os dados antigos sem perder linha e conferir onde cada uma caiu.</li>
+  <li>Como ler um plano com <code>Append</code> e provar a poda com <code>explain</code>.</li>
+  <li>Por que <code>date_trunc</code> no <code>where</code> estraga a poda.</li>
+  <li>A rotina mensal: criar a gaveta do mês que vem e descartar a do ano passado.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>O resultado deste projeto é uma tabela chamada <code>pedidos_mes</code>: mesma cara da
+<code>pedidos</code> que a padaria já usa, mas dividida por mês. Depois de pronto, o pedido de 20 de
+novembro mora na gaveta de novembro, o de 3 de dezembro mora na de dezembro, e a consulta “quanto vendi em
+novembro” não precisa nem saber que dezembro existe.</p>
+
+<p>O caminho tem quatro etapas, e cada uma tem uma caixa que roda no motor deste guia:</p>
+
+<ol>
+  <li><strong>Criar o pai e as gavetas.</strong> A tabela vazia que declara o corte, e as partições com os
+  limites de cada mês.</li>
+  <li><strong>Migrar os pedidos.</strong> Um <code>insert … select</code> que copia as linhas da tabela
+  antiga e deixa o banco decidir em qual gaveta cada uma cai.</li>
+  <li><strong>Conferir a poda.</strong> Um <code>explain</code> que mostra o plano lendo uma partição só —
+  e o mesmo <code>explain</code> lendo todas quando o predicado está escrito do jeito errado.</li>
+  <li><strong>Montar a rotina.</strong> Criar a partição do mês que vem antes do mês virar, e descartar a
+  do ano passado com um comando instantâneo.</li>
+</ol>
+
+<p>Cada caixa começa do zero, com o banco da padaria recém-semeado: as quatro tabelas e as linhas de
+exemplo. Por isso as caixas repetem a criação da tabela particionada — é de propósito, para você poder
+rodar a etapa 3 sem depender de ter rodado a 1.</p>
+
+<h2>2. O problema da padaria</h2>
+
+<p>A tabela <code>pedidos</code> da Ana tem quatro anos. Cada pedido é uma linha pequena, mas são muitas:
+a padaria fecha o mês com algo perto de mil e quinhentas vendas, o que dá setenta mil pedidos em quatro
+anos. A tabela em si não é gigante — o problema é o que se faz com ela.</p>
+
+<p>Três rotinas doem. O relatório mensal, que filtra por data e varre a tabela inteira, porque o índice
+não ajuda quando a resposta é “quase todas as linhas de um mês que está no meio do arquivo”. A limpeza
+anual, que apaga os pedidos de cinco anos atrás e leva horas, deixando lixo para o <code>vacuum</code>
+recolher. E o índice da coluna de data, que cresce junto e fica caro de manter em cada inserção.</p>
+
+<p>Particionar ataca os três de uma vez: o relatório passa a ler uma partição, a limpeza vira
+<code>drop table</code> da partição velha, e cada índice cobre um mês em vez de quatro anos. O que
+particionamento <em>não</em> faz é deixar uma consulta que já era rápida mais rápida: com quatro linhas,
+como no banco deste guia, o plano é o mesmo. A diferença aparece quando o volume chega — e o jeito de
+enxergar a diferença antes do volume é justamente o plano.</p>
+
+<p>A decisão da Ana: particionar por faixa de data, um mês por partição, na coluna <code>feito_em</code>.
+Faixa porque o corte natural do negócio é o tempo. Um mês por partição porque é o grão dos relatórios e da
+limpeza. E <code>feito_em</code> porque é a coluna que aparece no <code>where</code> de tudo.</p>
+
+<h2>3. Antes de começar: as peças e o preço</h2>
+
+<p>Uma tabela particionada é feita de três peças, e vale saber qual é qual antes de digitar. O pai é uma
+tabela que não guarda linha nenhuma: ele existe para dizer “eu sou dividida assim”. As partições são
+tabelas de verdade, com os mesmos nomes de coluna, cada uma dona de um pedaço da faixa. E os limites são
+escritos no comando que cria cada partição, com o início incluído e o fim excluído.</p>
+
+<dl class="anatomy">
+<dt>create table pedidos_mes ( … )</dt>
+<dd>O pai: as colunas são as da tabela antiga, e ele nasce vazio. Nenhuma linha entra nele diretamente.</dd>
+<dt>partition by range (feito_em)</dt>
+<dd>A regra do corte: por faixa de valores, na coluna de data. É o que transforma o pai num pai.</dd>
+<dt>create table pedidos_mes_2026_11</dt>
+<dd>O nome da partição. Costuma carregar o período no próprio nome — quem lê o log entende na hora.</dd>
+<dt>partition of pedidos_mes</dt>
+<dd>Diz que essa tabela é filha da outra. A estrutura das colunas vem do pai, não se repete aqui.</dd>
+<dt>for values from ('2026-11-01')</dt>
+<dd>O começo da faixa, incluído. Um pedido exatamente à meia-noite do dia 1º cai nesta partição.</dd>
+<dt>to ('2026-12-01')</dt>
+<dd>O fim da faixa, <em>excluído</em>. O dia 1º de dezembro já é da partição seguinte.</dd>
+</dl>
+
+<p>O preço vem junto e é bom conhecê-lo antes de pagar. Chave primária numa tabela particionada precisa
+incluir a coluna do corte — porque a unicidade só pode ser garantida dentro de cada partição, e o banco
+não consegue procurar em todas. Chave estrangeira que aponta <em>para</em> a particionada funciona; a que
+sai dela também, desde que a coluna referenciada exista. E o insert de uma data fora de qualquer faixa não
+cai numa partição “padrão”: ele falha.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O que muda quando a tabela é particionada</caption>
+<thead><tr><th>Assunto</th><th>Tabela comum</th><th>Tabela particionada</th></tr></thead>
+<tbody>
+<tr><td>chave primária</td><td><code>primary key (id)</code></td><td>precisa incluir o corte: <code>primary key (id, feito_em)</code></td></tr>
+<tr><td>índice</td><td>um índice para a tabela toda</td><td>um por partição; criado no pai, ele se propaga para as filhas</td></tr>
+<tr><td>insert</td><td>sempre aceita a linha</td><td>falha se a data não cair em nenhuma faixa</td></tr>
+<tr><td>apagar o ano velho</td><td><code>delete</code> varre linha por linha</td><td><code>drop table</code> da partição, instantâneo</td></tr>
+<tr><td><code>vacuum</code> e <code>analyze</code></td><td>um comando na tabela</td><td>rodar no pai, que desce para as filhas; conferir cada uma</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Uma nota de honestidade sobre o projeto: a tabela <code>pedidos_mes</code> que a gente vai criar não tem
+chave primária, para o foco ficar na poda e no plano. A <a href="particionamento.html">aula de particionamento</a> mostra o preço da
+chave primária em detalhe; se você for levar o projeto para produção, a chave entra como
+<code>primary key (id, feito_em)</code>.</p>
+
+<h2>4. Passo 1 — o pai e as gavetas</h2>
+
+<p>Primeiro a estrutura. O pai recebe as mesmas cinco colunas da <code>pedidos</code> — identificador,
+cliente, data, status e total — e a cláusula que declara o corte. Repare que a coluna do corte é
+<code>timestamptz</code>: a comparação das faixas vai levar o fuso em conta, e o guia da padaria é
+<code>America/Sao_Paulo</code>.</p>
+
+<p>A caixa abaixo já cria a gaveta de novembro. O trabalho é abrir a de dezembro — sem ela, a primeira
+venda de dezembro falha, e a mensagem de erro é a da seção 7.</p>
+
+<div class="trypg" data-goal="existe:tabela:pedidos_mes;;existe:tabela:pedidos_mes_2026_12">
+  <p class="try-task">Abra também a partição de <strong>dezembro de 2026</strong>: de 1º de dezembro até 1º
+  de janeiro de 2027, exclusivo. O nome segue o padrão das outras, e a consulta do fim mostra as tabelas
+  criadas.</p>
+<pre class="sql">create table pedidos_mes (
+  id int not null,
+  cliente_id int not null,
+  feito_em timestamptz not null,
+  status text not null,
+  total numeric(10,2) not null
+) partition by range (feito_em);
+
+create table pedidos_mes_2026_11
+  partition of pedidos_mes
+  for values from ('2026-11-01')
+             to ('2026-12-01');
+
+select table_name
+from information_schema.tables
+where table_name like 'pedidos_mes%'
+order by 1;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+table_name
+-------------------
+pedidos_mes
+pedidos_mes_2026_11
+(2 rows)
+</pre>
+<pre class="solucao">create table pedidos_mes (
+  id int not null,
+  cliente_id int not null,
+  feito_em timestamptz not null,
+  status text not null,
+  total numeric(10,2) not null
+) partition by range (feito_em);
+
+create table pedidos_mes_2026_11
+  partition of pedidos_mes
+  for values from ('2026-11-01')
+             to ('2026-12-01');
+
+create table pedidos_mes_2026_12
+  partition of pedidos_mes
+  for values from ('2026-12-01')
+             to ('2027-01-01');
+
+select table_name
+from information_schema.tables
+where table_name like 'pedidos_mes%'
+order by 1;</pre>
+</div>
+
+<p>Três nomes na lista final: o pai e as duas filhas. Note que o pai aparece como tabela comum na
+listagem de <code>information_schema.tables</code> — a diferença está em <code>pg_class.relkind</code>, que
+vale <code>p</code> para a particionada. E note também que a partição é uma tabela de verdade: dá para
+consultar <code>select count(*) from pedidos_mes_2026_11</code> direto, e é o que a gente vai fazer no
+passo seguinte para conferir a migração.</p>
+
+<p>Uma escolha de nomes que parece cosmética e não é: <code>pedidos_mes_2026_11</code> em vez de
+<code>pedidos_1</code>. Quando um <code>explain</code> aparece no log com o nome da partição, quem está de
+plantão entende o problema em dois segundos. Nome de partição é documentação que o banco escreve por
+você.</p>
+
+<h2>5. Passo 2 — migrar os pedidos</h2>
+
+<p>Com as gavetas abertas, os dados antigos precisam entrar. O comando é um <code>insert … select</code>:
+lê da tabela antiga e escreve na nova, e o banco distribui cada linha pela faixa da data. Não é preciso
+dizer em qual partição a linha vai — seria até um erro dizer, porque a distribuição é justamente o que a
+tabela pai faz de melhor.</p>
+
+<p>A caixa abaixo traz o script que a Ana salvou depois de um teste. Ela migrou um lote pequeno, só os
+pedidos com status <code>pago</code>, para ver se a conta fechava — e esqueceu de tirar o filtro antes de
+rodar de verdade.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pedidos_mes=4;;valor:select count(*) from pedidos_mes_2026_11=4">
+  <p class="try-task">A migração está trazendo só os pedidos pagos. Tire o filtro para levar os quatro
+  pedidos da padaria e confira as duas contagens do fim.</p>
+<pre class="sql">create table pedidos_mes (
+  id int not null,
+  cliente_id int not null,
+  feito_em timestamptz not null,
+  status text not null,
+  total numeric(10,2) not null
+) partition by range (feito_em);
+
+create table pedidos_mes_2026_11
+  partition of pedidos_mes
+  for values from ('2026-11-01')
+             to ('2026-12-01');
+
+create table pedidos_mes_2026_12
+  partition of pedidos_mes
+  for values from ('2026-12-01')
+             to ('2027-01-01');
+
+insert into pedidos_mes
+  (id, cliente_id, feito_em,
+   status, total)
+select id, cliente_id, feito_em,
+       status, total
+from pedidos
+where status in ('pago');
+
+select count(*) from pedidos_mes;
+select count(*) from pedidos_mes_2026_11;</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+count
+-----
+    1
+(1 row)
+count
+-----
+    1
+(1 row)
+</pre>
+<pre class="solucao">create table pedidos_mes (
+  id int not null,
+  cliente_id int not null,
+  feito_em timestamptz not null,
+  status text not null,
+  total numeric(10,2) not null
+) partition by range (feito_em);
+
+create table pedidos_mes_2026_11
+  partition of pedidos_mes
+  for values from ('2026-11-01')
+             to ('2026-12-01');
+
+create table pedidos_mes_2026_12
+  partition of pedidos_mes
+  for values from ('2026-12-01')
+             to ('2027-01-01');
+
+insert into pedidos_mes
+  (id, cliente_id, feito_em,
+   status, total)
+select id, cliente_id, feito_em,
+       status, total
+from pedidos;
+
+select count(*) from pedidos_mes;
+select count(*) from pedidos_mes_2026_11;</pre>
+</div>
+
+<p>Com o filtro, entra um pedido; sem ele, entram quatro, e todos os quatro caem na partição de novembro —
+porque todas as datas do banco da padaria são de novembro de 2026. As duas contagens do fim existem para
+provar exatamente isso: o total da tabela pai e o total da gaveta de novembro precisam ser iguais. Se o
+total do pai fosse maior, haveria linha em outra gaveta; se fosse menor, haveria linha perdida no
+caminho.</p>
+
+<p>Na máquina de verdade, esse <code>insert</code> é a parte que demora, e a ordem das operações importa.
+A receita que a Ana usa: desligar o que escreve no banco por alguns minutos (ou migrar com o sistema
+rodando e copiar a diferença depois), rodar a migração numa transação só, conferir as contagens, e só então
+renomear as tabelas para o sistema passar a usar a nova. Nunca as duas coisas ao mesmo tempo, com o sistema
+escrevendo nas duas tabelas.</p>
+
+<p>E vale ver onde cada linha caiu, porque é a prova de que a distribuição funcionou. A consulta abaixo
+usa <code>tableoid</code>, a coluna interna que diz de qual tabela física a linha veio. A transcrição é de
+um servidor real:</p>
+
+<pre class="term">ana@notebook:~$ psql -h localhost -U ana -d loja -c "insert into pedidos_mes (id, cliente_id, feito_em, status, total) select id, cliente_id, feito_em, status, total from pedidos;"
+INSERT 0 4
+ana@notebook:~$ psql -h localhost -U ana -d loja -Atc "select tableoid::regclass, count(*) from pedidos_mes group by 1 order by 1;"
+pedidos_mes_2026_11|4</pre>
+
+<p>“Quatro linhas, todas na gaveta de novembro.” É o resultado que a Ana queria ver antes de apontar o
+sistema para a tabela nova. Quando houver pedidos de dezembro, a mesma consulta mostra duas linhas — uma
+por partição — e aí a migração está completa.</p>
+
+<h2>6. Passo 3 — conferir a poda no plano</h2>
+
+<p>Esta é a etapa que separa “particionei” de “particionei e ganhei alguma coisa”. O
+<code>explain (costs off)</code> mostra o plano sem os números de custo, que é o que interessa aqui: quais
+tabelas o banco vai ler de fato. Se <code>explain</code> ainda é novidade, a aula de
+<a href="explain.html">EXPLAIN</a> é pré-requisito leve para esta seção.</p>
+
+<p>O predicado é tudo. O relatório da Ana nasceu escrito com <code>date_trunc('month', feito_em)</code>
+igual ao primeiro dia do mês — uma forma natural de dizer “só novembro”, e um desastre para o
+particionamento: o banco não consegue transformar essa expressão numa faixa de datas, então ele não sabe
+quais gavetas pode ignorar, e lê todas.</p>
+
+<div class="trypg" data-goal="texto:Filter: ((feito_em;;texto:(3 rows)">
+  <p class="try-task">O plano abaixo abre <code>Append</code> e lê as duas partições, porque
+  <code>date_trunc</code> esconde a coluna do corte. Reescreva o <code>where</code> como uma faixa de datas
+  (de 1º de novembro até 1º de dezembro, exclusivo) e rode de novo.</p>
+<pre class="sql">create table pedidos_mes (
+  id int not null,
+  cliente_id int not null,
+  feito_em timestamptz not null,
+  status text not null,
+  total numeric(10,2) not null
+) partition by range (feito_em);
+
+create table pedidos_mes_2026_11
+  partition of pedidos_mes
+  for values from ('2026-11-01')
+             to ('2026-12-01');
+
+create table pedidos_mes_2026_12
+  partition of pedidos_mes
+  for values from ('2026-12-01')
+             to ('2027-01-01');
+
+insert into pedidos_mes
+  (id, cliente_id, feito_em,
+   status, total)
+select id, cliente_id, feito_em,
+       status, total
+from pedidos;
+
+explain (costs off)
+select count(*) from pedidos_mes
+where date_trunc('month', feito_em)
+      = '2026-11-01';</pre>
+<pre class="out">
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 4
+QUERY PLAN
+----------------------------------------------------------------------------------------------------------------
+Aggregate
+  -&gt;  Append
+        -&gt;  Seq Scan on pedidos_mes_2026_11 pedidos_mes_1
+              Filter: (date_trunc('month'::text, feito_em) = '2026-11-01 00:00:00-03'::timestamp with time zone)
+        -&gt;  Seq Scan on pedidos_mes_2026_12 pedidos_mes_2
+              Filter: (date_trunc('month'::text, feito_em) = '2026-11-01 00:00:00-03'::timestamp with time zone)
+(6 rows)
+</pre>
+<pre class="solucao">create table pedidos_mes (
+  id int not null,
+  cliente_id int not null,
+  feito_em timestamptz not null,
+  status text not null,
+  total numeric(10,2) not null
+) partition by range (feito_em);
+
+create table pedidos_mes_2026_11
+  partition of pedidos_mes
+  for values from ('2026-11-01')
+             to ('2026-12-01');
+
+create table pedidos_mes_2026_12
+  partition of pedidos_mes
+  for values from ('2026-12-01')
+             to ('2027-01-01');
+
+insert into pedidos_mes
+  (id, cliente_id, feito_em,
+   status, total)
+select id, cliente_id, feito_em,
+       status, total
+from pedidos;
+
+explain (costs off)
+select count(*) from pedidos_mes
+where feito_em &gt;= '2026-11-01'
+  and feito_em &lt; '2026-12-01';</pre>
+</div>
+
+<p>A diferença entre os dois planos é de três linhas, e cada uma conta uma história. O plano que poda não
+tem <code>Append</code>: ele vai direto na <code>pedidos_mes_2026_11</code> e escreve, como condição de
+filtro, exatamente a faixa que você pediu. O plano que não poda abre um <code>Append</code> e põe uma
+varredura em cada partição, com o <code>date_trunc</code> repetido em cada uma. No primeiro caso, o custo
+de ler novembro não cresce quando dezembro, janeiro e os quatro anos seguintes chegarem. No segundo, cresce
+sempre.</p>
+
+<dl class="anatomy">
+<dt>Aggregate</dt>
+<dd>A conta do <code>count(*)</code>, no topo do plano. É o que o resultado devolve.</dd>
+<dt>Append</dt>
+<dd>“Vou juntar o resultado de cada filha”. Aparece quando o banco lê todas as partições — o sinal de que a
+poda não aconteceu.</dd>
+<dt>Seq Scan on pedidos_mes_2026_11</dt>
+<dd>A leitura da partição de novembro, e só dela. O nome depois da tabela
+(<code>pedidos_mes</code>) é o apelido usado no plano.</dd>
+<dt>Filter</dt>
+<dd>A condição aplicada linha a linha, dentro da partição escolhida. Ver a faixa de datas aqui é a prova de
+que o corte virou filtro e o resto do banco ficou de fora.</dd>
+<dt>(3 rows)</dt>
+<dd>A contagem de linhas do próprio plano, não da consulta. Três linhas de plano: uma poda; seis, duas
+partições.</dd>
+</dl>
+
+<p>Daí a regra prática que vale para qualquer particionamento por faixa de tempo: <strong>o
+<code>where</code> tem de comparar a coluna do corte com valores literais</strong>. Faixa, maior que,
+menor que, <code>between</code> — tudo isso poda. Função em cima da coluna — <code>date_trunc</code>,
+<code>extract</code>, <code>to_char</code> — esconde a coluna do planejador e desliga a poda.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Predicados que podam e predicados que não podam</caption>
+<thead><tr><th>Escrito assim</th><th>Poda?</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td><code>feito_em &gt;= '2026-11-01' and feito_em &lt; '2026-12-01'</code></td><td>sim</td><td>faixa literal direto na coluna do corte</td></tr>
+<tr><td><code>feito_em between '2026-11-01' and '2026-11-30'</code></td><td>sim</td><td><code>between</code> é só outra forma de faixa</td></tr>
+<tr><td><code>feito_em &gt; '2026-11-25'</code></td><td>em parte</td><td>descarta o que é anterior, mas não fecha o fim</td></tr>
+<tr><td><code>date_trunc('month', feito_em) = '2026-11-01'</code></td><td>não</td><td>função em cima da coluna: vira filtro, não corte</td></tr>
+<tr><td><code>extract(year from feito_em) = 2026</code></td><td>não</td><td>idem, e ainda pega o ano inteiro</td></tr>
+<tr><td><code>to_char(feito_em, 'YYYY-MM') = '2026-11'</code></td><td>não</td><td>converte a coluna em texto e perde o corte</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Há uma saída elegante para o relatório que precisa do mês: calcule o primeiro dia do mês em
+<em>outro</em> lugar e compare com a coluna limpa. Em vez de
+<code>date_trunc('month', feito_em) = '2026-11-01'</code>, use
+<code>feito_em &gt;= '2026-11-01' and feito_em &lt; '2026-12-01'</code>. É a mesma pergunta, com o mesmo
+resultado, e o plano muda de seis linhas para três.</p>
+
+<h2>7. A rotina do mês</h2>
+
+<p>Tabela particionada é compromisso com calendário. Se ninguém criar a partição do mês que vem, a
+primeira venda do dia 1º falha — e falha no pior horário possível, com a loja aberta. A rotina é a parte
+do projeto que sobrevive ao projeto, então ela merece um script e um aviso no calendário.</p>
+
+<p>A primeira tarefa é criar adiantado, sempre no mês anterior. A Ana faz no dia 20, para ter dez dias de
+folga e para o erro aparecer numa manhã tranquila, não na virada. Na máquina dela, o comando é um
+<code>psql -c</code> dentro de um script chamado pelo agendador:</p>
+
+<pre class="term">ana@notebook:~$ psql -h localhost -U ana -d loja -c "create table pedidos_mes_2027_01 partition of pedidos_mes for values from ('2027-01-01') to ('2027-02-01');"
+CREATE TABLE
+ana@notebook:~$ psql -h localhost -U ana -d loja -c "drop table pedidos_mes_2024_01;"
+DROP TABLE</pre>
+
+<p>A segunda linha é a limpeza, e ela mostra a maior vantagem do particionamento: descartar um mês velho é
+<code>drop table</code>, instantâneo, sem varrer linha nenhuma e sem deixar lixo para o
+<code>vacuum</code>. Se a política da padaria exige guardar cinco anos, o descarte é da partição mais
+antiga; se exige arquivar, existe o <code>detach</code>, que descola a partição do pai sem apagá-la, e aí
+ela vira uma tabela comum, pronta para exportar e jogar fora.</p>
+
+<p>Se a rotina falhar, o sintoma é este, e é bom reconhecer a mensagem sem pânico:</p>
+
+<pre class="term">ana@notebook:~$ psql -h localhost -U ana -d loja -c "insert into pedidos_mes (id, cliente_id, feito_em, status, total) values (99, 1, '2027-03-02 10:00-03', 'aberto', 5.00);"
+ERROR:  no partition of relation "pedidos_mes" found for row
+DETAIL:  Partition key of the failing row contains (feito_em) = (2027-03-02 10:00:00-03).</pre>
+
+<p>A mensagem diz tudo: não há partição para essa linha, e o <code>DETAIL</code> mostra o valor da coluna
+do corte — 2 de março de 2027. O conserto é criar a partição que falta; o pedido pode ser regravado em
+seguida, desde que o sistema saiba repetir a operação. Por isso a rotina tem duas defesas: criar com
+antecedência e, no dia 1º, uma consulta que confere se a partição do mês existe.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>A rotina mensal de quem particiona por mês</caption>
+<thead><tr><th>Quando</th><th>O que fazer</th><th>Sinal de que deu errado</th></tr></thead>
+<tbody>
+<tr><td>dia 20 do mês anterior</td><td>criar a partição do mês seguinte</td><td><code>no partition of relation … found for row</code> no dia 1º</td></tr>
+<tr><td>todo dia 1º</td><td>conferir a partição do mês na lista do <code>pg_class</code></td><td>consulta de conferência sem resultado</td></tr>
+<tr><td>uma vez por ano</td><td><code>detach</code> e depois <code>drop</code> da partição mais antiga</td><td>disco crescendo sem explicação</td></tr>
+<tr><td>depois de migrar</td><td><code>analyze</code> na tabela pai</td><td>plano estimando poucas linhas e escolhendo caminho ruim</td></tr>
+<tr><td>quando há muitos meses</td><td>rever o grão: 48 partições já pedem atenção</td><td>plano com <code>Append</code> de dezenas de nós</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O último item é o que mais surpreende. Particionar melhora a leitura de um mês, mas cada partição é um
+nó a mais no plano e um arquivo a mais para o banco abrir. Com quatro anos de histórico mensal são 48
+partições: aceitável. Com dez anos são 120, e aí o planejador começa a gastar tempo decidindo o que ler.
+A saída comum é engordar o grão das partições velhas — um ano por partição para o histórico, um mês para o
+que está quente —, o que é assunto de outra conversa, mas que começa com a mesma pergunta: qual é o recorte
+que os relatórios usam.</p>
+
+<h2>8. Quando não funciona</h2>
+
+<div class="cenario">
+<p class="cen-titulo">“Particionei e o relatório ficou mais lento”</p>
+<p>Quase sempre é o predicado: a consulta usa <code>date_trunc</code>, <code>extract</code> ou
+<code>to_char</code> na coluna de data, o plano abre <code>Append</code> em todas as partições e o banco
+faz mais trabalho do que fazia na tabela única. O conserto é reescrever o <code>where</code> como faixa,
+como na seção 6. Se o plano já poda e ainda assim está lento, o problema é outro — índice, estatística,
+volume — e particionamento não era a resposta.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“A chave primária não pode ser criada”</p>
+<p>A tabela nova tem <code>id</code> e você tenta <code>primary key (id)</code>. O banco recusa, porque a
+unicidade de uma tabela particionada só pode ser garantida dentro de cada partição — e o mesmo
+<code>id</code> poderia existir em duas. A solução é <code>primary key (id, feito_em)</code>: continua
+garantindo o que interessa e inclui a coluna do corte. O efeito colateral é que a chave estrangeira que
+aponta para a tabela precisa carregar as duas colunas também.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">“A migração copiou, mas o sistema continuou na tabela antiga”</p>
+<p>Copiar não é trocar. Depois do <code>insert … select</code> e da conferência, alguém precisa apontar o
+sistema para a tabela nova — e isso é uma decisão, com janela de manutenção, teste de leitura e plano de
+volta. A Ana fez assim: renomeou <code>pedidos</code> para <code>pedidos_antiga</code>, renomeou
+<code>pedidos_mes</code> para <code>pedidos</code>, guardou a antiga por uma semana e só então a
+descartou. Enquanto a antiga existir, voltar atrás é um <code>rename</code>.</p>
+</div>
+
+<h2>9. O que ficou de aprendizado</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Numa tabela particionada por
+<code>range (feito_em)</code>, a chave primária precisa…</p>
+<label><input type="radio" name="q1"> ser só <code>(id)</code>, como em qualquer tabela</label>
+<label><input type="radio" name="q1"> incluir a coluna do corte: <code>(id, feito_em)</code></label>
+<label><input type="radio" name="q1"> não existir, porque partição não aceita chave</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O <code>Append</code> no topo do plano quer dizer
+que…</p>
+<label><input type="radio" name="q2"> a poda funcionou e só uma partição foi lida</label>
+<label><input type="radio" name="q2"> o índice foi usado em todas as partições</label>
+<label><input type="radio" name="q2"> o banco juntou o resultado de várias partições</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual <code>where</code> deixa o banco podar?</p>
+<label><input type="radio" name="q3"> <code>feito_em &gt;= '2026-11-01' and feito_em &lt; '2026-12-01'</code></label>
+<label><input type="radio" name="q3"> <code>date_trunc('month', feito_em) = '2026-11-01'</code></label>
+<label><input type="radio" name="q3"> <code>to_char(feito_em, 'YYYY-MM') = '2026-11'</code></label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a partição do mês que vem</p>
+<p>A rotina do dia 20 está criando a gaveta de janeiro de 2027. Falta o fim da faixa, que é sempre o
+primeiro dia do mês seguinte:</p>
+<div class="ex-code">create table pedidos_mes_2027_01
+  partition of pedidos_mes
+  for values from ('2027-01-01')
+             to ('<input data-answer="2027-02-01">');</div>
+<p class="ex-dica">Dica: o fim é <em>exclusivo</em>. Se você puser o último dia de janeiro, as vendas do
+dia 31 ficam de fora e o insert falha com <code>no partition of relation … found for row</code>.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Particionar por mês é um projeto de quatro etapas: o pai com <code>partition by range (feito_em)</code>,
+as partições com <code>for values from … to …</code> (fim exclusivo), a migração com
+<code>insert … select</code> e a conferência no plano. A migração não precisa dizer onde cada linha vai — o
+banco distribui pela faixa —, e <code>tableoid</code> prova em qual gaveta cada uma caiu.</p>
+
+<p>O ganho aparece no <code>explain (costs off)</code>: com <code>feito_em &gt;= … and feito_em &lt; …</code>
+o plano lê uma partição e mostra a faixa como <code>Filter</code>; com <code>date_trunc</code> ou qualquer
+função em cima da coluna, ele abre <code>Append</code> e lê todas. O preço inclui chave primária com a
+coluna do corte, insert que falha fora das faixas e a rotina mensal de criar a partição seguinte e descartar
+a mais antiga. Feito com disciplina, o relatório do mês passa a custar o mês — não os quatro anos.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

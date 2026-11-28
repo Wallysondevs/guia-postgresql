@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAVEPOINT | Guia PostgreSQL</title>
+<meta name="description" content="SAVEPOINT no PostgreSQL: marcar um ponto dentro da transação, desfazer só um pedaço com rollback to, salvar a transação depois de um erro e liberar o ponto com release.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">SAVEPOINT</span></h1>
+<p class="intro">A Ana está lançando a compra do fornecedor: vinte itens numa transação só. No item
+dezessete, o preço vem com vírgula e o banco recusa. A transação inteira morre — os dezesseis itens
+anteriores vão junto, e ela começa de novo. O <code>savepoint</code> existe exatamente para esse momento:
+é um marcador de página dentro da transação, um ponto ao qual dá para voltar sem jogar fora o que veio
+antes. Nesta aula a Ana aprende a desfazer <em>um pedaço</em>, a salvar a transação depois de um erro e a
+limpar os marcadores que não usa mais.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um savepoint e por que ele só existe dentro de uma transação.</li>
+  <li>Como voltar ao ponto com <code>rollback to savepoint</code>, sem fechar a transação.</li>
+  <li>Por que um erro aborta tudo e como o savepoint devolve a transação ao trabalho.</li>
+  <li>Que o savepoint continua valendo depois de usado — dá para voltar várias vezes.</li>
+  <li>Como esquecer um ponto com <code>release savepoint</code> e o erro que vem depois.</li>
+  <li>Onde esse recurso aparece de verdade: importação, tentativa e erro, teste de script.</li>
+</ul>
+</div>
+
+<h2>1. A cena: desfazer um pedaço, não tudo</h2>
+
+<p>Já existe uma ferramenta para desfazer tudo: o <code>rollback</code>, da aula passada. O problema é que
+ele é grosso demais. Se a Ana lançou dezesseis itens certos e errou o dezessete, o rollback joga os
+dezesseis no lixo junto. O que ela queria era uma borracha que apagasse só a última linha escrita, sem
+fechar o caderno.</p>
+
+<p>O savepoint é essa borracha. Ele marca uma posição dentro da transação aberta e diz “daqui para trás,
+está tudo bem”. Quando algo dá errado, <code>rollback to savepoint</code> volta até a marca: o que foi
+feito depois dela desaparece, o que foi feito antes fica, e a transação continua aberta, pronta para
+receber mais comandos. No fim, você decide se confirma tudo com <code>commit</code> ou desiste de tudo com
+<code>rollback</code>.</p>
+
+<p>A analogia que ajuda é a do jogo com pontos de salvamento. O rollback é sair da fase e recomeçar do
+zero. O savepoint é o checkpoint no meio da fase: você morre, reaparece ali, e o que já tinha conquistado
+até o checkpoint continua conquistado. E, como no jogo, o checkpoint não vale depois que a fase termina:
+fora de uma transação, savepoint não existe.</p>
+
+<p>Vale saber o que não é: savepoint não é transação dentro de transação, e não é um commit parcial. Nada
+do que está no savepoint fica visível para outra sessão antes do <code>commit</code> final. Ele é só um
+marcador local, dentro do seu rascunho.</p>
+
+<h2>2. Marcando o ponto</h2>
+
+<p>A sintaxe é das mais simples do guia: <code>savepoint</code> e um nome. O nome é seu, escolhido para
+lembrar o que estava acontecendo — <code>antes_do_item</code>, <code>depois_do_cabecalho</code>,
+<code>tentei</code>. Ele segue as regras de nome de objeto do SQL: sem acento, sem espaço, e o banco
+ignora maiúsculas de minúsculas, então <code>Antes</code> e <code>antes</code> são o mesmo ponto.</p>
+
+<p>Cada savepoint custa um pouco de recurso do banco, porque ele guarda a posição exata do rascunho
+naquele instante. Isso é irrelevante para três ou quatro marcadores e passa a pesar quando alguém põe um
+savepoint dentro de um laço de cem mil linhas. A regra prática: um savepoint por operação que pode falhar
+sozinha, não um por linha processada sem necessidade.</p>
+
+<dl class="anatomy">
+<dt>savepoint antes</dt>
+<dd>Cria o marcador chamado <code>antes</code>. O banco responde com a etiqueta <code>SAVEPOINT</code>.</dd>
+<dt>rollback to savepoint antes</dt>
+<dd>Volta ao marcador. Desfaz o que veio depois dele e mantém a transação aberta.</dd>
+<dt>rollback to antes</dt>
+<dd>A forma curta, sem a palavra <code>savepoint</code>. Faz exatamente o mesmo.</dd>
+<dt>release savepoint antes</dt>
+<dd>Esquece o marcador. Não desfaz nada: só apaga o ponto de retorno.</dd>
+<dt>begin</dt>
+<dd>Obrigatório antes. Sem transação aberta, <code>savepoint</code> responde
+<code>SAVEPOINT can only be used in transaction blocks</code>.</dd>
+<dt>commit</dt>
+<dd>Confirma tudo e apaga todos os marcadores daquela transação de uma vez.</dd>
+</dl>
+
+<h2>3. Voltando ao ponto</h2>
+
+<p>A primeira caixa mostra o gesto central. A Ana quer cadastrar dois produtos e desistir do segundo, sem
+perder o primeiro. A versão inicial não tem marcador nenhum: os dois entram e o <code>commit</code> publica
+os dois. A missão é marcar o ponto antes do segundo <code>insert</code> e voltar até ele.</p>
+
+<div class="trypg" data-goal="conta:select * from produtos where nome = 'Broa'=1;;conta:select * from produtos where nome = 'Rosca'=0">
+  <p class="try-task">Cadastre a broa, marque um savepoint, cadastre a rosca e desfaça só a rosca. No fim,
+  a broa tem de existir e a rosca não.</p>
+<pre class="sql">begin;
+insert into produtos
+  (nome, categoria, preco)
+values ('Broa', 'padaria',
+        5.00);
+insert into produtos
+  (nome, categoria, preco)
+values ('Rosca', 'padaria',
+        6.00);
+commit;
+select nome from produtos
+ where nome in ('Broa', 'Rosca');</pre>
+<pre class="out">
+BEGIN
+INSERT 0 1
+INSERT 0 1
+COMMIT
+nome
+-----
+Broa
+Rosca
+(2 rows)
+</pre>
+<pre class="solucao">begin;
+insert into produtos
+  (nome, categoria, preco)
+values ('Broa', 'padaria',
+        5.00);
+savepoint antes_da_rosca;
+insert into produtos
+  (nome, categoria, preco)
+values ('Rosca', 'padaria',
+        6.00);
+rollback to savepoint antes_da_rosca;
+commit;
+select nome from produtos
+ where nome in ('Broa', 'Rosca');</pre>
+</div>
+
+<p>Na saída da solução aparecem as etiquetas em ordem: <code>BEGIN</code>, dois <code>INSERT 0 1</code>,
+<code>SAVEPOINT</code>, <code>ROLLBACK</code>, <code>COMMIT</code> e, no fim, uma tabela com uma linha só,
+a broa. Repare que o <code>ROLLBACK</code> do meio não é o rollback da transação inteira: é o retorno ao
+marcador, e ele deixa a transação viva — tanto que o <code>commit</code> seguinte funciona normalmente.
+Esse é o detalhe que confunde na leitura da tela, porque as duas operações respondem com a mesma palavra.
+Quem distingue é o <code>to savepoint</code> no comando que você digitou.</p>
+
+<p>E se, depois do <code>rollback to</code>, a Ana quisesse cadastrar outra coisa? Pode: a transação
+continua aberta, e o próximo <code>insert</code> entra normalmente. A única coisa que se perdeu foi o que
+foi feito depois do marcador. É o comportamento que permite “errar e corrigir” dentro de uma transação
+longa sem começar tudo de novo.</p>
+
+<h2>4. O erro que aborta tudo</h2>
+
+<p>Agora o caso que mais dói na prática. Quando um comando falha dentro de uma transação, o PostgreSQL não
+segue em frente: ele marca a transação como abortada e recusa tudo o que vier depois, com
+<code>current transaction is aborted, commands ignored until end of transaction block</code>. A aula de
+transações mostrou esse comportamento; o que ela não mostrou é que existe uma saída que preserva o
+trabalho anterior — e essa saída é o savepoint.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from produtos=5;;erro:violates check constraint">
+  <p class="try-task">O primeiro insert tem preço zero e viola a regra da tabela. Sem savepoint, o insert
+  correto que vem depois também é recusado. Marque um savepoint antes do insert arriscado e volte até ele
+  para a transação voltar a funcionar.</p>
+<pre class="sql">begin;
+insert into produtos
+  (nome, categoria, preco)
+values ('Pão de queijo',
+        'padaria', 0);
+insert into produtos
+  (nome, categoria, preco)
+values ('Broa', 'padaria',
+        5.00);
+commit;
+select count(*) from produtos;</pre>
+<pre class="out">
+BEGIN
+ERROR:  new row for relation "produtos" violates check constraint "produtos_preco_check"
+DETAIL:  Failing row contains (5, Pão de queijo, padaria, 0.00, 0).
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+count
+-----
+    4
+(1 row)
+</pre>
+<pre class="solucao">begin;
+savepoint antes;
+insert into produtos
+  (nome, categoria, preco)
+values ('Pão de queijo',
+        'padaria', 0);
+rollback to savepoint antes;
+insert into produtos
+  (nome, categoria, preco)
+values ('Broa', 'padaria',
+        5.00);
+commit;
+select count(*) from produtos;</pre>
+</div>
+
+<p>Leia as duas saídas lado a lado. Na primeira, o erro do preço zero vem seguido de um segundo erro, mais
+grave: o <code>insert</code> da broa é recusado sem nem ser olhado, e o <code>commit</code> do fim vira
+<code>ROLLBACK</code> — a contagem termina em quatro, como começou. Na segunda, o mesmo erro aparece, mas o
+<code>rollback to savepoint antes</code> limpa o estado de erro, a broa entra e o <code>commit</code>
+publica: cinco produtos.</p>
+
+<p>O que aconteceu por dentro: o savepoint criou um ponto anterior ao comando que falhou. Ao voltar até
+ele, o banco descarta o comando defeituoso e todo o estado de erro junto — é como se a falha nunca tivesse
+acontecido. Isso é o que torna possível uma importação de arquivo “tolerante”: o programa marca um
+savepoint antes de cada registro, tenta inserir, e se aquele registro for ruim volta ao ponto e segue para
+o próximo. Sem savepoint, o primeiro registro ruim derrubaria o lote inteiro.</p>
+
+<p>Numa sessão real do <code>psql</code>, dá para ver o estado de erro ir e voltar pelo prompt — e é o
+savepoint que faz o prompt sair do <code>!</code> e voltar ao <code>*</code> sem fechar a transação:</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=*# savepoint antes;
+SAVEPOINT
+loja=*# insert into produtos (nome, categoria, preco)
+loja-*#   values ('Pão de queijo', 'padaria', 0);
+ERROR:  new row for relation "produtos" violates check constraint "produtos_preco_check"
+DETAIL:  Failing row contains (5, Pão de queijo, padaria, 0.00, 0).
+loja=!# rollback to savepoint antes;
+ROLLBACK
+loja=*# insert into produtos (nome, categoria, preco)
+loja-*#   values ('Broa', 'padaria', 5.00);
+INSERT 0 1
+loja=*# commit;
+COMMIT</pre>
+
+<p>Cuidado com a tentação oposta: um programa que engole todo erro com <code>rollback to savepoint</code>
+e nunca conta a ninguém está escondendo problema. O dado ruim continua lá, na origem, e a importação vai
+terminar “com sucesso” tendo perdido registros. A prática saudável é voltar ao ponto <em>e</em> registrar
+o erro em algum lugar, para alguém olhar depois.</p>
+
+<h2>5. O ponto continua valendo</h2>
+
+<p>Uma surpresa boa: <code>rollback to</code> não destrói o savepoint. Ele volta até a marca e deixa a
+marca no lugar, disponível para ser usada de novo. A caixa abaixo usa o mesmo ponto duas vezes: muda o
+preço para 1,00, volta; muda para 2,00, volta; e no fim confirma. O preço tem de terminar em 0,90, o
+original.</p>
+
+<div class="trypg" data-goal="texto:0.90;;texto:COMMIT">
+  <p class="try-task">Volte ao mesmo savepoint duas vezes antes de confirmar. A versão inicial libera o
+  savepoint no meio do caminho, e o <code>rollback to</code> seguinte reclama. Deixe a marca no lugar, faça
+  os dois retornos e confirme: o preço tem de terminar em 0.90.</p>
+<pre class="sql">begin;
+savepoint a;
+update produtos set preco = 1.00
+ where id = 1;
+release savepoint a;
+rollback to savepoint a;
+commit;</pre>
+<pre class="out">
+BEGIN
+SAVEPOINT
+UPDATE 1
+RELEASE
+ERROR:  savepoint "a" does not exist
+ROLLBACK
+</pre>
+<pre class="solucao">begin;
+savepoint a;
+update produtos set preco = 1.00
+ where id = 1;
+rollback to savepoint a;
+update produtos set preco = 2.00
+ where id = 1;
+rollback to savepoint a;
+commit;
+select preco from produtos
+ where id = 1;</pre>
+</div>
+
+<p>A versão inicial responde <code>ERROR: savepoint "a" does not exist</code>, porque o
+<code>release</code> apagou o marcador antes do retorno, e a transação ainda fica condenada — o
+<code>commit</code> vira <code>ROLLBACK</code>. A solução tira o <code>release</code>, faz os dois retornos
+ao mesmo ponto e confirma, com o preço de volta a 0,90. É por isso que <code>release</code> e
+<code>rollback to</code> não são sinônimos: um apaga a marca, o outro usa a marca.</p>
+
+<p>Existe um caso em que o ponto “some” sem <code>release</code>: quando você cria outro savepoint com o
+mesmo nome. Nomes repetidos se sobrepõem — o mais novo esconde o mais velho, e o <code>rollback to</code>
+vai sempre para o mais recente. Numa sessão real: um <code>savepoint a</code> antes de mudar o preço para
+1,00, outro <code>savepoint a</code> antes de mudar para 2,00, e um <code>rollback to savepoint a</code>
+no fim desfaz só a segunda mudança — o preço fica em 1,00, não em 0,90. Se você precisa dos dois pontos,
+dê nomes diferentes.</p>
+
+<h2>6. release: esquecendo o ponto</h2>
+
+<p><code>release savepoint</code> apaga o marcador sem desfazer nada. Parece inútil e não é: cada
+savepoint é um ponto de retorno que o banco precisa manter aberto, e liberar os que não vão mais ser
+usados é uma forma de enxugar o trabalho. O hábito saudável em transação longa é criar, usar e liberar,
+em vez de acumular dezenas de marcadores que ninguém lembra para que serviam.</p>
+
+<p>Há um padrão comum que vale reconhecer: desfazer até o ponto e imediatamente liberar, para garantir que
+ninguém volte ali por engano mais tarde. Numa sessão real, a sequência fica assim:</p>
+
+<pre class="term">loja=# begin;
+BEGIN
+loja=*# savepoint antes_do_lote;
+SAVEPOINT
+loja=*# insert into produtos (nome, categoria, preco)
+loja-*#   values ('Broa', 'padaria', 5.00);
+INSERT 0 1
+loja=*# rollback to savepoint antes_do_lote;
+ROLLBACK
+loja=*# release savepoint antes_do_lote;
+RELEASE
+loja=*# commit;
+COMMIT
+loja=#</pre>
+
+<p>Depois do <code>RELEASE</code>, um <code>rollback to savepoint antes_do_lote</code> responderia
+<code>ERROR: savepoint "antes_do_lote" does not exist</code> — e, dentro de uma transação, esse erro a
+condena. É o tipo de detalhe que só aparece quando o programa tenta voltar a um ponto que já foi liberado
+numa execução anterior do laço. Se o código pode voltar ao ponto, não libere antes da hora.</p>
+
+<p>O <code>commit</code>, por sua vez, apaga todos os marcadores de uma vez, sem precisar de
+<code>release</code>. E o <code>rollback</code> da transação inteira também: os dois fecham a caixa, e
+marcador de caixa fechada não vale nada. É por isso que savepoint fora de transação dá erro — não há
+caixa para marcar.</p>
+
+<h2>7. Onde isso aparece de verdade</h2>
+
+<p>O uso mais comum no mundo real é a importação em lote. O programa abre uma transação, e para cada linha
+do arquivo faz: marca um savepoint, tenta inserir, e se a linha violar alguma regra volta ao ponto,
+anota o número da linha e segue. No fim, um <code>commit</code> publica tudo o que passou. O resultado é
+uma importação que não para no primeiro erro e um relatório do que ficou de fora — em vez de um lote
+inteiro perdido por causa de uma vírgula.</p>
+
+<p>O segundo uso é o “tenta isso, senão aquilo”. O programa marca um ponto, tenta a operação otimista
+(inserir uma linha nova, por exemplo) e, se o banco reclamar de duplicidade, volta ao ponto e faz a
+alternativa (atualizar a linha que já existe). O banco responde com
+<code>duplicate key value violates unique constraint</code>, o programa captura o erro, volta ao savepoint
+e tenta o plano B. Isso é o miolo do que a aula de <em>Upsert</em> mostra pronto no comando
+<code>insert … on conflict</code>: o savepoint é o jeito manual de fazer a mesma coisa.</p>
+
+<p>O terceiro uso é o mais simples e o mais subestimado: testar um comando perigoso dentro de uma
+transação. A Ana quer rodar um <code>update</code> que mexe em duzentas linhas. Ela abre a transação,
+marca um savepoint, roda o <code>update</code>, confere com um <code>select</code> e, se não gostou, volta
+ao ponto — e ainda pode tentar outra versão do comando antes de decidir. O banco não fica sabendo de nada
+disso até o <code>commit</code>.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O programa volta a um savepoint que não existe mais</p>
+<p>Quase sempre o laço liberou o ponto na volta anterior, ou criou outro com o mesmo nome. A mensagem é
+<code>savepoint "x" does not exist</code> e, pior, dentro de transação esse erro a condena. Marque o ponto
+no início de cada volta do laço e não reaproveite nome entre pontos que precisam coexistir.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Depois do rollback to, o programa continua recebendo “transaction is aborted”</p>
+<p>Provavelmente o <code>rollback to</code> foi para um ponto criado <em>antes</em> de outro erro, ou veio
+depois de o erro ter sido capturado em outro lugar. A ordem importa: o ponto tem de ser criado antes do
+comando que falha, e o retorno tem de acontecer antes de qualquer outro comando. Feche a transação com
+<code>rollback</code> e comece de novo se estiver em dúvida.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A importação ficou lenta com um savepoint por linha</p>
+<p>Cada savepoint custa memória e trabalho no banco. Em lote de milhares de linhas, marcar um por linha é
+caro; uma saída é marcar por bloco (de mil em mil) e aceitar refazer o bloco quando algo falhar. Meça antes
+de otimizar: em lotes pequenos, o custo é invisível.</p>
+</div>
+
+<h2>9. Duas tabelas e um exercício</h2>
+
+<p>A primeira tabela resume os quatro comandos e o efeito de cada um. A segunda junta as mensagens de erro
+que aparecem quando o savepoint é usado fora de hora — todas verificadas no motor.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os comandos do savepoint e o que cada um faz</caption>
+<thead><tr><th>Comando</th><th>O que faz</th><th>A transação continua?</th></tr></thead>
+<tbody>
+<tr><td><code>savepoint nome</code></td><td>Cria o ponto de retorno</td><td>Sim</td></tr>
+<tr><td><code>rollback to savepoint nome</code></td><td>Desfaz o que veio depois do ponto</td><td>Sim, e o ponto continua lá</td></tr>
+<tr><td><code>release savepoint nome</code></td><td>Apaga o ponto, sem desfazer nada</td><td>Sim</td></tr>
+<tr><td><code>rollback</code></td><td>Desfaz a transação inteira</td><td>Não: fecha a transação</td></tr>
+<tr><td><code>commit</code></td><td>Confirma tudo e apaga todos os pontos</td><td>Não: fecha a transação</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As mensagens que o savepoint provoca</caption>
+<thead><tr><th>Mensagem</th><th>Quando aparece</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>SAVEPOINT can only be used in transaction blocks</code></td><td>Savepoint sem <code>begin</code></td><td>Abra a transação primeiro</td></tr>
+<tr><td><code>ROLLBACK TO SAVEPOINT can only be used in transaction blocks</code></td><td>Retorno sem transação aberta</td><td>A transação já fechou; reabra</td></tr>
+<tr><td><code>savepoint "x" does not exist</code></td><td>Nome errado, ponto liberado ou ponto escondido</td><td>Confira o nome e a ordem dos comandos</td></tr>
+<tr><td><code>current transaction is aborted, commands ignored…</code></td><td>Um comando falhou e nada foi feito</td><td>Volte a um ponto anterior ao erro ou faça <code>rollback</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício pede a palavra que cria o ponto. O código abaixo marca o ponto, muda o preço, volta e
+confirma — e o preço termina no valor original, 0,90.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a transação</p>
+<div class="ex-code">begin;
+<input data-answer="savepoint|SAVEPOINT|Savepoint"> antes;
+update produtos set preco = 1.00
+ where id = 1;
+rollback to antes;
+commit;</div>
+<p class="ex-dica">Dica: é a palavra que marca o ponto de retorno dentro da transação. O retorno usa
+<code>rollback to</code> mais o nome que você deu.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>As três perguntas cobrem o que mais confunde: o que o retorno ao ponto faz com a transação, como sair do
+estado de erro sem perder o trabalho e o que o <code>release</code> realmente apaga.</p>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. O que <code>rollback to savepoint antes</code> faz?</p>
+<label><input type="radio" name="q1"> desfaz o que veio depois do ponto e mantém a transação aberta</label>
+<label><input type="radio" name="q1"> desfaz a transação inteira e fecha a conexão</label>
+<label><input type="radio" name="q1"> confirma tudo o que foi feito até o ponto</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. Um <code>insert</code> violou uma regra dentro da
+transação e o banco passou a recusar todos os comandos. Como continuar sem perder o que veio antes do
+erro?</p>
+<label><input type="radio" name="q2"> rodar <code>commit</code>, que conserta o estado de erro</label>
+<label><input type="radio" name="q2"> voltar a um savepoint criado antes do comando que falhou</label>
+<label><input type="radio" name="q2"> repetir o mesmo <code>insert</code> até ele passar</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">3. O que <code>release savepoint antes</code> faz?</p>
+<label><input type="radio" name="q3"> desfaz tudo o que foi feito depois do ponto</label>
+<label><input type="radio" name="q3"> confirma o que foi feito até o ponto</label>
+<label><input type="radio" name="q3"> apaga o ponto de retorno, sem desfazer nada</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Savepoint é um marcador de página dentro da transação: <code>savepoint nome</code> cria o ponto,
+<code>rollback to savepoint nome</code> volta até ele desfazendo só o que veio depois, e a transação
+continua aberta para receber mais comandos. O ponto não se gasta: dá para voltar a ele várias vezes, até
+que um <code>release savepoint</code> o apague (sem desfazer nada) ou um <code>commit</code> ou
+<code>rollback</code> feche a transação e leve todos os pontos junto. Nomes repetidos se sobrepõem, e o
+retorno sempre vai para o mais recente. O uso que justifica o recurso é o erro que aborta tudo: quando um
+comando falha, o PostgreSQL recusa todos os seguintes com <code>current transaction is aborted</code>, e
+voltar a um ponto anterior ao comando restaura a transação sem perder o trabalho anterior — é o que torna
+possível importar um lote tolerando linha ruim. Sem transação aberta, savepoint e retorno respondem
+<code>can only be used in transaction blocks</code>. Com isso, a Ana fecha o bloco de transações: ela sabe
+abrir, confirmar, desfazer tudo e desfazer um pedaço.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Erro de tipo | Guia PostgreSQL</title>
+<meta name="description" content="Erro de tipo no PostgreSQL: invalid input syntax, comparar texto com número, o literal desconhecido, CAST explícito e por que o banco é rígido com tipos.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Erro de <span class="hl">tipo</span></h1>
+<p class="intro">A Ana já sabe ler a mensagem de sintaxe: quando o comando está mal escrito, o banco reclama
+na hora. Agora o comando está perfeito e o erro continua aparecendo — porque o problema não é a forma da
+frase, é o <em>tipo</em> dos valores. O aplicativo mandou <code>'abc'</code> onde a coluna espera um número; a
+planilha trouxe <code>'R$ 4,50'</code> onde se espera <code>4.50</code>; a data veio no formato brasileiro e o
+banco só entende ISO. Esta aula é sobre a família de mensagens que começa com
+<code>invalid input syntax</code> e sobre o que fazer com ela.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um tipo de dado e por que ele muda o que o banco aceita.</li>
+  <li>Ler <code>invalid input syntax for type …</code> e achar o valor culpado.</li>
+  <li>Por que <code>text + integer</code> não existe e o que o <code>HINT</code> sugere.</li>
+  <li>O literal “desconhecido” entre aspas simples e o <code>CAST</code> explícito.</li>
+  <li>Datas: por que <code>'25/12/2026'</code> falha e <code>'2026-12-25'</code> funciona.</li>
+  <li>Onde consertar: na origem, na consulta ou no esquema.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o valor que veio de fora</h2>
+
+<p>O site da padaria tem uma tela de “meus pedidos”. O cliente digita o número do pedido, o servidor monta a
+consulta e o banco responde. Na terça, alguém digitou <code>abc</code> no campo e o log encheu de
+<code>invalid input syntax for type integer: "abc"</code>. O comando estava bem escrito; o valor é que não
+servia.</p>
+
+<p>Essa é a diferença central entre esta aula e a anterior. Erro de sintaxe é o banco dizendo “não entendi a
+frase”. Erro de tipo é o banco dizendo “entendi a frase, mas esse valor não é do tipo que essa posição
+aceita”. O primeiro é de escrita; o segundo é de dado. E, ao contrário do primeiro, este pode acontecer no
+meio de uma carga com mil linhas, na linha 837 — e é aí que a mensagem importa de verdade.</p>
+
+<p>O PostgreSQL é rígido com tipos de propósito. Ele poderia “dar um jeito” e converter <code>abc</code> em
+zero, ou <code>18,50</code> em 18. Não faz: prefere parar e dizer o valor exato. Isso parece chatice no
+começo e vira qualidade depois, porque um número errado que entra calado é bem pior do que um erro na
+tela.</p>
+
+<h2>2. O que é um tipo, na prática</h2>
+
+<p>Um tipo é o contrato de uma coluna: o que ela aceita, quanto ocupa e quais operações fazem sentido nela.
+O banco guarda o tipo junto com o dado, e cada operador declara com que tipos trabalha. Somar faz sentido
+entre números; concatenar faz sentido entre textos; comparar faz sentido dentro do mesmo tipo. Quando os
+tipos não batem, o banco não improvisa.</p>
+
+<dl class="anatomy">
+<dt><code>integer</code></dt>
+<dd>Número inteiro, de 4 bytes. É o tipo dos <code>id</code> e das quantidades. Aceita <code>42</code>;
+recusa <code>'abc'</code> e também <code>42.5</code> (que arredonda ou falha, dependendo do caminho).</dd>
+<dt><code>numeric(8,2)</code></dt>
+<dd>Número com duas casas decimais, exato — o tipo de dinheiro. Aceita <code>4.50</code> e
+<code>'4.50'</code>; recusa <code>'R$ 4,50'</code> e <code>'caro'</code>.</dd>
+<dt><code>text</code></dt>
+<dd>Texto livre, sem limite prático de tamanho. Aceita qualquer coisa que seja texto; não soma.</dd>
+<dt><code>timestamptz</code></dt>
+<dd>Data e hora com fuso. Aceita <code>'2026-12-25'</code> e <code>'2026-12-25 09:00-03'</code>; depende do
+formato configurado para interpretar o resto.</dd>
+<dt>desconhecido</dt>
+<dd>O tipo de um literal entre aspas simples que ainda não foi usado. O banco decide o tipo pelo contexto —
+e é essa flexibilidade que faz <code>'10'</code> funcionar numa soma e <code>'abc'</code> não.</dd>
+</dl>
+
+<p>Repare que a tabela do banco é o contrato definitivo: a coluna <code>preco</code> é
+<code>numeric</code>, então todo valor que entra nela precisa ser conversível para <code>numeric</code>.
+Você não muda o tipo da coluna para caber um dado ruim; muda o dado, ou muda o esquema com um
+<code>ALTER TABLE</code> consciente. A mensagem de erro é o contrato sendo cobrado.</p>
+
+<h2>3. <code>invalid input syntax</code>: o texto não serve</h2>
+
+<p>A mensagem mais comum da família é <code>invalid input syntax for type X: "valor"</code>. Ela quer dizer:
+“recebi este texto onde precisava de um X, e este texto não é um X válido”. Quando o valor está numa
+consulta, o banco ainda aponta a linha e a coluna, como no erro de sintaxe. A caixa abaixo tem o caso do
+número do pedido.</p>
+
+<div class="trypg" data-goal="texto:24.90;;texto:(2 rows)">
+  <p class="try-task">A consulta procura o pedido do cliente <code>'abc'</code>. Rode, leia a mensagem e
+  troque pelo número do cliente certo: o resultado tem de trazer o pedido de 24.90.</p>
+<pre class="sql">select * from pedidos
+where cliente_id = 'abc';</pre>
+<pre class="out">
+ERROR:  invalid input syntax for type integer: "abc"
+LINE 2: where cliente_id = 'abc'
+                           ^
+</pre>
+<pre class="solucao">select * from pedidos
+where cliente_id = 1;</pre>
+</div>
+
+<p>O caret fica embaixo de <code>'abc'</code>, e não da coluna: o problema não é a coluna
+<code>cliente_id</code>, é o valor comparado com ela. A leitura correta é “não consegui transformar
+<code>'abc'</code> em <code>integer</code>”. Se o valor fosse <code>'42'</code>, tudo funcionaria — porque
+<code>42</code> é um inteiro escrito com aspas.</p>
+
+<p>A mesma mensagem aparece quando o valor vem de um arquivo, e aí ela ganha um companheiro útil: a linha
+<code>CONTEXT</code>, que diz em qual linha do arquivo e em qual coluna o valor estava. A transcrição abaixo
+é de um servidor real, carregando uma planilha exportada com o preço ainda formatado:</p>
+
+<pre class="term">loja=# \copy produtos from 'planilha.csv' csv
+ERROR:  invalid input syntax for type numeric: "R$ 4,50"
+CONTEXT:  COPY produtos, line 3, column preco: "R$ 4,50"</pre>
+
+<p>Repare que o número da linha é o do arquivo, não o da tabela — e que o valor recusado aparece duas vezes,
+na mensagem e no <code>CONTEXT</code>. Com esses dois dados, você abre a planilha na linha 3, olha a coluna
+<code>preco</code> e sabe exatamente o que corrigir. Sem eles, sobraria procurar <code>R$ 4,50</code> em
+duas mil linhas.</p>
+
+<p>Aqui vale uma distinção que economiza diagnóstico. Quando o texto não pode ser convertido, a mensagem é
+<code>invalid input syntax</code>. Quando o texto <em>pode</em>, mas está fora da faixa, a mensagem é
+<code>value is out of range</code> ou <code>numeric field overflow</code>. E quando o formato é de data, pode
+aparecer <code>date/time field value out of range</code>. São três mensagens diferentes para três problemas
+diferentes, e todas começam no mesmo lugar: um valor que não cabia.</p>
+
+<h2>4. <code>operator does not exist</code>: a operação não serve</h2>
+
+<p>Existe uma segunda família, que parece irmã mas não é. Em vez de reclamar do valor, o banco reclama do
+<em>operador</em>: ele não tem uma soma definida entre texto e número. A mensagem é
+<code>operator does not exist: text + integer</code>, com <code>DETAIL</code> e um
+<code>HINT</code> que sugere adicionar um cast explícito.</p>
+
+<div class="trypg" data-goal="texto:19.50;;texto:1.90">
+  <p class="try-task">A consulta tenta somar 1 ao nome do produto. Rode, leia a mensagem e mude a soma para
+  a coluna certa: o resultado tem de trazer 1.90 e 19.50.</p>
+<pre class="sql">select nome + 1
+from produtos;</pre>
+<pre class="out">
+ERROR:  operator does not exist: text + integer
+DETAIL:  No operator of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 1: select nome + 1
+                    ^
+</pre>
+<pre class="solucao">select nome, preco + 1
+from produtos;</pre>
+</div>
+
+<p>Repare que o banco nem chegou a olhar as linhas: ele resolveu os tipos na hora de montar a consulta.
+<code>nome</code> é <code>text</code>, <code>1</code> é <code>integer</code>, e não existe
+<code>+</code> entre os dois. O <code>HINT</code> — “you might need to add explicit type casts” — é o
+servidor dizendo o que fazer quando a conversão é mesmo a intenção: escrever
+<code>nome::integer + 1</code>. Só que, neste caso, a intenção era outra: somar ao preço, não ao nome.</p>
+
+<p>É por isso que esse erro costuma ser mais fácil que o anterior. Ele aparece antes de qualquer linha ser
+lida, aponta a expressão inteira e quase sempre significa “você usou a coluna errada” ou “faltou converter”.
+Já o <code>invalid input syntax</code> depende do dado, e pode aparecer com uma consulta que funcionava ontem
+e hoje recebeu um valor novo.</p>
+
+<h2>5. O literal desconhecido e o cast explícito</h2>
+
+<p>Aqui está o detalhe que explica por que <code>'10'</code> funciona e <code>'abc'</code> não. Um texto entre
+aspas simples, sozinho, não tem tipo: ele é “desconhecido” até encostar em algo que exija um tipo. Numa soma
+com número, ele vira número; numa comparação com coluna de texto, vira texto. Se não puder virar, o erro é
+dele.</p>
+
+<div class="trypg" data-goal="texto:11">
+  <p class="try-task">A consulta força o texto a ser <code>text</code> e depois tenta somar. Rode, leia a
+  mensagem e troque o cast para o tipo que permite a soma.</p>
+<pre class="sql">select '10'::text + 1;</pre>
+<pre class="out">
+ERROR:  operator does not exist: text + integer
+DETAIL:  No operator of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+LINE 1: select '10'::text + 1
+                          ^
+</pre>
+<pre class="solucao">select '10'::integer + 1;</pre>
+</div>
+
+<p>Com <code>::text</code>, o valor deixa de ser desconhecido e passa a ser texto de verdade — e aí o
+<code>+</code> não existe. Com <code>::integer</code>, vira número e a soma dá <code>11</code>. O
+<code>::</code> é o atalho do <code>CAST</code>: <code>cast('10' as integer)</code> faz a mesma coisa, com
+mais letras. Os dois são explícitos, e explícito é o que você quer quando a conversão é intencional.</p>
+
+<p>A regra que vale levar: deixe o banco converter sozinho quando o contexto não deixa dúvida
+(<code>where preco &gt; 10</code>), e escreva o cast quando você está dizendo a ele o que quer
+(<code>where id = '42'::integer</code>). O que não vale é confiar que ele advinhe — porque ele não adivinha,
+ele cobra. E quando cobra, a mensagem diz exatamente qual tipo ele esperava.</p>
+
+<h2>6. Por que o PostgreSQL é rígido</h2>
+
+<p>Três motivos, e nenhum é vaidade de projeto. O primeiro é correção: <code>'abc'</code> não tem valor
+numérico, e qualquer número que o banco inventasse seria mentira. O segundo é desempenho: comparar dois
+inteiros é uma operação; comparar um texto com um número exige converter um dos dois em cada linha, e o
+índice da coluna deixa de servir. O terceiro é segurança: conversão silenciosa é a porta de entrada de
+injeção e de dados corrompidos.</p>
+
+<p>A rigidez também protege o índice. Se o banco convertesse o lado da coluna a cada comparação, ele não
+conseguiria usar o índice dessa coluna — e a consulta viraria uma varredura da tabela inteira. Um erro de
+tipo hoje é uma consulta lenta que você não vai ter amanhã. É o mesmo motivo pelo qual
+<code>where id = '42'</code> é aceito (o texto vira número e o índice é usado) e
+<code>where texto_id = 42</code> não é.</p>
+
+<p>Na prática, quem vem de banco mais frouxo estranha no primeiro mês e agradece no segundo. A regra de
+convivência é simples: trate o tipo como parte do dado, não como decoração. Se o valor é número, ele entra
+como número; se é data, entra como data; se é texto, entra como texto. O erro de tipo é o banco cobrando essa
+disciplina — e ele cobra cedo, que é a melhor hora.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O id que veio do formulário</p>
+<p>Um campo de busca manda o texto digitado direto para a consulta. Enquanto todos digitavam números,
+funcionava. No dia em que alguém digitou <code>abc</code>, o erro apareceu no log e a tela ficou em branco. O
+conserto não é no banco: é validar na borda, antes de montar a consulta, e devolver “número inválido” para o
+cliente em vez de deixar o erro do servidor vazar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O preço com vírgula</p>
+<p>A planilha da padaria exporta <code>R$ 4,50</code> e o banco espera <code>4.50</code>. A carga inteira
+falha na terceira linha, com <code>invalid input syntax for type numeric: "R$ 4,50"</code>. Poderia ser
+resolvido com <code>replace</code> e <code>to_number</code> no meio da carga — e a decisão certa é quase
+sempre arrumar a exportação, porque o problema vai voltar em toda planilha nova.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A data em formato brasileiro</p>
+<p><code>'25/12/2026'</code> falha com <code>date/time field value out of range</code> e um
+<code>HINT</code> sobre <code>DateStyle</code>. O banco entende <code>2026-12-25</code> sempre; entende
+<code>25/12/2026</code> só se a configuração de data estiver em <code>DMY</code>. Em código que vai rodar em
+mais de uma máquina, escreva ISO e não dependa da configuração de ninguém.</p>
+</div>
+
+<p>Os três cenários têm a mesma forma: o dado chega de fora com formato humano e o banco trabalha com formato
+de máquina. A fronteira entre os dois é o lugar onde se conserta — não no <code>SELECT</code>, e quase nunca
+no esquema.</p>
+
+<h2>8. Como consertar um erro de tipo</h2>
+
+<p>O método tem quatro perguntas, na ordem. Primeira: qual tipo o banco esperava? Está escrito na mensagem,
+depois de <code>for type</code>. Segunda: qual valor ele recebeu? Está entre aspas, também na mensagem.
+Terceira: de onde veio esse valor — do seu <code>SELECT</code>, de uma variável do aplicativo, de um arquivo
+que você carregou? Quarta: a conversão é intencional? Se sim, escreva o cast; se não, conserte o valor na
+origem.</p>
+
+<p>Quando o erro aparece dentro de um <code>INSERT</code> com muitas linhas, a mensagem pode vir sem
+<code>LINE</code> e sem caret — porque o problema não está na consulta, está no dado. Nesse caso o caminho é
+outro: rode o mesmo <code>INSERT</code> com uma linha por vez, ou carregue em uma tabela temporária só com
+colunas de texto e investigue com <code>SELECT</code>. O banco não vai apontar a linha; você aponta.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As mensagens de tipo e o que cada uma está dizendo</caption>
+<thead><tr><th>Situação</th><th>Mensagem</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td>texto onde se espera número</td><td><code>invalid input syntax for type
+integer</code></td><td>converter na origem ou usar cast, se o texto for numérico</td></tr>
+<tr><td>texto onde se espera dinheiro</td><td><code>invalid input syntax for type
+numeric</code></td><td>tirar símbolo e trocar vírgula por ponto</td></tr>
+<tr><td>texto onde se espera data</td><td><code>invalid input syntax for type
+timestamp</code></td><td>usar formato ISO (<code>2026-12-25</code>)</td></tr>
+<tr><td>data com dia e mês trocados</td><td><code>date/time field value out of
+range</code></td><td>conferir o <code>DateStyle</code> e preferir ISO</td></tr>
+<tr><td>soma entre texto e número</td><td><code>operator does not exist: text +
+integer</code></td><td>usar a coluna numérica ou converter com <code>::</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Quando a mensagem não parece fazer sentido, existe um recurso do psql que mostra o código do erro — o
+SQLSTATE — junto com a frase. Ele é o que você pesquisa, e o que soletra a família do problema. A transcrição
+abaixo é de um servidor real; a linha <code>LOCATION</code>, que vem depois e cita o arquivo-fonte do
+PostgreSQL, foi cortada aqui:</p>
+
+<pre class="term">loja=# \set VERBOSITY verbose
+loja=# select * from pedidos where cliente_id = 'abc';
+ERROR:  22P02: invalid input syntax for type integer: "abc"
+LINE 1: select * from pedidos where cliente_id = 'abc'
+                                                 ^</pre>
+
+<p><code>22P02</code> é o código de “texto com formato inválido”, e é o mesmo para inteiro, numérico ou data.
+Famílias vizinhas: <code>22P02</code> formato inválido, <code>22003</code> valor fora da faixa,
+<code>22007</code> data/hora com formato inválido, <code>22008</code> data fora do intervalo. Nenhum deles é
+erro de escrita: todos são erro de dado, e todos se resolvem na origem ou num cast consciente.</p>
+
+<p>Sobre o <code>::</code>, um cuidado que evita erro novo: converter nem sempre dá certo, e quando não dá o
+erro é o mesmo <code>invalid input syntax</code>, agora apontando o cast. Converter texto em número é uma
+operação que pode falhar por natureza — por isso ela é explícita. Já converter número em texto nunca falha:
+<code>42::text</code> é <code>'42'</code>. Quando a conversão é segura, o banco não reclama; quando é
+arriscada, ele cobra que você escreva.</p>
+
+<h2>9. O mapa rápido e o exercício</h2>
+
+<p>Duas mensagens dominam o dia a dia, e vale saber diferenciá-las de cabeça.
+<code>invalid input syntax</code> é sobre o <em>valor</em>: apareceu um texto que não vira o tipo pedido, e o
+erro depende do dado. <code>operator does not exist</code> é sobre a <em>expressão</em>: a combinação de
+tipos não tem operação definida, e o erro independe do dado — aconteceria com a tabela vazia.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde olhar em cada pedaço da mensagem de tipo</caption>
+<thead><tr><th>Pedaço</th><th>O que revela</th><th>Como usar</th></tr></thead>
+<tbody>
+<tr><td><code>for type X</code></td><td>o tipo que o banco esperava</td><td>comparar com o tipo da coluna no
+<code>\d</code></td></tr>
+<tr><td>o valor entre aspas</td><td>o texto que não converteu</td><td>procurar esse valor na origem</td></tr>
+<tr><td>o caret</td><td>onde o valor aparece na consulta</td><td>trocar só aquele trecho</td></tr>
+<tr><td><code>HINT</code></td><td>o conserto sugerido pelo servidor</td><td>seguir quando for conversão
+intencional</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O exercício é o do literal desconhecido: o texto <code>'10'</code> só vira número se alguém disser isso a
+ele. Complete o cast que faz a soma funcionar.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o cast</p>
+<div class="ex-code">select '10'::<input data-answer="integer"> + 1;</div>
+<p class="ex-dica">Dica: é o tipo dos <code>id</code> e das quantidades. Com <code>::text</code>, o banco
+responde <code>operator does not exist: text + integer</code>.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<p>Erro de tipo não é erro de escrita: a frase está certa e o valor é que não serve. As duas mensagens que
+você vai ver mais são <code>invalid input syntax for type X: "valor"</code>, quando o texto não vira o tipo
+esperado, e <code>operator does not exist: A + B</code>, quando a combinação de tipos não tem operação
+definida. A primeira depende do dado; a segunda, só da consulta.</p>
+
+<p>O literal entre aspas simples é “desconhecido” até encontrar contexto, e é por isso que
+<code>'10'</code> soma e <code>'abc'</code> não. O cast explícito (<code>::integer</code> ou
+<code>cast(… as integer)</code>) é como você assume a conversão — e como assume também o risco dela. Datas
+pedem formato ISO; dinheiro pede ponto decimal, sem símbolo.</p>
+
+<p>E o conserto quase nunca é no banco: é na borda, onde o dado entra. Validar ali evita que um
+<code>abc</code> chegue à consulta e que um <code>R$ 4,50</code> derrube uma carga inteira na linha 837. A
+próxima aula trata do caso em que o valor tem o tipo certo e mesmo assim é recusado: a regra
+<code>NOT NULL</code>.</p>
+
+<h2>Resumo</h2>
+
+<p>Todo valor no PostgreSQL tem tipo, e a coluna define qual. <code>invalid input syntax for type X:
+"valor"</code> significa que o texto recebido não pode ser convertido no tipo X; o caret aponta o valor, não
+a coluna. <code>operator does not exist: text + integer</code> significa que a operação não existe entre
+aqueles tipos, e o <code>HINT</code> sugere um cast.</p>
+
+<p>O literal entre aspas simples nasce “desconhecido” e ganha tipo pelo contexto: por isso
+<code>'10' + 1</code> funciona e <code>'10'::text + 1</code> não. <code>::integer</code> e
+<code>cast('10' as integer)</code> são a mesma conversão explícita, e o erro quando ela falha é o mesmo
+<code>invalid input syntax</code>, agora no cast.</p>
+
+<p>Datas em ISO (<code>2026-12-25</code>) funcionam em qualquer configuração; <code>25/12/2026</code> depende
+do <code>DateStyle</code> e falha com <code>date/time field value out of range</code>. Dinheiro vai sem
+símbolo e com ponto: <code>4.50</code>, não <code>R$ 4,50</code>. E a rigidez do banco é o que mantém o
+índice útil e o dado confiável.</p>
+
+<p>O método: leia o tipo esperado, leia o valor recebido, descubra de onde ele veio e decida entre converter
+(cast explícito) e consertar a origem. Na dúvida, conserte a origem — o cast esconde o problema para a
+próxima linha do arquivo.</p>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. <code>where cliente_id = 'abc'</code> produz
+<code>invalid input syntax for type integer</code> porque…</p>
+<label><input type="radio" name="q1"> a coluna <code>cliente_id</code> é do tipo texto</label>
+<label><input type="radio" name="q1"> falta um cast de <code>cliente_id</code> para
+<code>text</code></label>
+<label><input type="radio" name="q1"> o texto <code>abc</code> não pode virar
+<code>integer</code></label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. <code>operator does not exist: text + integer</code>
+aparece porque…</p>
+<label><input type="radio" name="q2"> a tabela está vazia</label>
+<label><input type="radio" name="q2"> não existe soma definida entre texto e
+número</label>
+<label><input type="radio" name="q2"> o número 1 está escrito sem aspas</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual formato de data funciona sem depender da configuração
+do servidor?</p>
+<label><input type="radio" name="q3"> <code>2026-12-25</code>, no formato ISO</label>
+<label><input type="radio" name="q3"> <code>25/12/2026</code>, no formato brasileiro</label>
+<label><input type="radio" name="q3"> <code>Dezembro 25, 2026</code>, por extenso</label>
+</div>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

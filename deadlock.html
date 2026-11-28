@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadlock | Guia PostgreSQL</title>
+<meta name="description" content="Deadlock no PostgreSQL: a espera circular entre duas transações, a mensagem deadlock detected, a vítima escolhida pelo banco e a ordem que evita o problema.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Deadlock</span></h1>
+<p class="intro">Duas atendentes, dois potes, um impasse. A Ana está com o pote de farinha na mão e precisa dos
+ovos; a Bia está com o pote de ovos e precisa da farinha. Cada uma espera pela outra, e nenhuma larga o que já
+pegou — porque no banco de dados não existe “largar”: o que uma transação travou fica travado até ela terminar.
+Esse abraço mortal tem nome, <code>deadlock</code>, e o PostgreSQL não deixa a padaria parar por causa dele: ele
+detecta o ciclo, escolhe uma das duas e derruba. O que você precisa saber é reconhecer a mensagem, entender por
+que a vítima foi escolhida e escrever o código de um jeito que o ciclo nem se forme.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é uma espera circular e por que ela não se resolve sozinha.</li>
+  <li>Como ler a mensagem <code>deadlock detected</code> e o <code>DETAIL</code> dela.</li>
+  <li>O que o banco faz com a vítima — e o que a aplicação tem de fazer depois.</li>
+  <li>Os dois relógios que controlam a espera: <code>deadlock_timeout</code> e <code>lock_timeout</code>.</li>
+  <li>A regra da ordem canônica: toque nas linhas sempre na mesma sequência.</li>
+  <li>Como contar deadlocks e onde procurar o rastro deles.</li>
+  <li>Como usar <code>nowait</code> e <code>skip locked</code> para não ficar esperando.</li>
+</ul>
+</div>
+
+<h2>1. A cena: os dois potes de farinha</h2>
+
+<p>A padaria tem um fluxo simples para fazer bolo: separar a farinha e separar os ovos, nessa ordem. Duas
+atendentes começaram dois pedidos ao mesmo tempo. A Ana pegou a farinha e foi buscar os ovos; a Bia pegou os
+ovos e foi buscar a farinha. Na cozinha de verdade, uma delas largaria o pote e iria fazer outra coisa. No banco
+de dados, não: cada transação segura o que já travou até o <code>commit</code> ou o <code>rollback</code>. Ana
+espera os ovos que a Bia tem; Bia espera a farinha que a Ana tem. Ninguém solta, ninguém termina, e a espera é
+circular.</p>
+
+<p>Se o banco simplesmente esperasse, o sistema inteiro travaria: as duas conexões ficariam paradas para
+sempre, ocupando recursos, e um cliente esperaria por um pedido que nunca sai. Por isso o PostgreSQL não
+espera indefinidamente: de tempos em tempos, quando uma transação está demorando para conseguir um lock, ele
+verifica se existe um ciclo de espera. Achou, escolhe uma transação e a mata com um erro. A outra destrava,
+termina o trabalho e a vida segue — com uma vítima pelo caminho.</p>
+
+<p>É importante separar duas coisas: o deadlock é um problema de <em>ordem</em>, não de volume. Uma padaria com
+duas vendas por dia pode ter deadlock; uma com dez mil pode nunca ter, se todas as transações tocarem nas
+mesmas linhas na mesma sequência. E o contrário também: aumentar o <code>deadlock_timeout</code> não resolve
+nada, só faz o sistema esperar mais antes de admitir o impasse.</p>
+
+<h2>2. O que é um deadlock, em detalhe</h2>
+
+<p>Um deadlock precisa de quatro ingredientes: duas ou mais transações, dois ou mais recursos (linhas, tabelas,
+índices), cada transação segurando um recurso e querendo outro, e um ciclo fechado. Tirando qualquer um dos
+quatro, o impasse não acontece. É por isso que a solução mais usada no mundo real é atacar o último: se todas
+as transações pedem os recursos na mesma ordem, o ciclo não tem como se fechar.</p>
+
+<dl class="anatomy">
+<dt>lock</dt>
+<dd>A marca que uma transação põe numa linha ou tabela. Impede que outra transação faça algo incompatível até o fim da transação.</dd>
+<dt>espera</dt>
+<dd>A segunda transação não é recusada: ela fica na fila, dormindo, até o lock ser liberado ou o tempo estourar.</dd>
+<dt>espera circular</dt>
+<dd>A condição do deadlock: A espera um recurso de B, B espera um recurso de A. Não existe ordem de término possível.</dd>
+<dt>deadlock_timeout</dt>
+<dd>Quanto tempo o banco espera antes de checar se há ciclo. Padrão: <code>1s</code>. Não é o tempo do deadlock em si.</dd>
+<dt>vítima</dt>
+<dd>A transação que o banco escolhe para morrer e liberar o ciclo. Normalmente a que fechou o ciclo.</dd>
+<dt>deadlock detected</dt>
+<dd>A mensagem que a vítima recebe, com <code>DETAIL</code> mostrando quem espera por quem.</dd>
+<dt>pg_stat_database</dt>
+<dd>O catálogo onde o contador <code>deadlocks</code> acumula desde o último reinício do servidor.</dd>
+<dt>ordem canônica</dt>
+<dd>Uma sequência fixa para travar linhas — por exemplo, sempre em ordem crescente de <code>id</code>.</dd>
+<dt>nowait</dt>
+<dd>Opção do <code>for update</code>: em vez de esperar, falha na hora se a linha estiver travada.</dd>
+<dt>skip locked</dt>
+<dd>Opção do <code>for update</code>: pula as linhas travadas por outra transação e segue com as livres.</dd>
+<dt>lock_timeout</dt>
+<dd>Tempo máximo que uma transação aceita esperar por um lock. Padrão: <code>0</code>, que significa “sem limite”.</dd>
+<dt>retry</dt>
+<dd>Repetir a transação inteira, do começo, depois de receber o erro. É o que a vítima deve fazer.</dd>
+</dl>
+
+<p>Vale entender por que o banco não consegue “só resolver” o impasse escolhendo uma ordem. Ele poderia
+liberar o lock da Ana na farinha e deixar a Bia seguir, mas aí o trabalho da Ana estaria pela metade — e a
+atomicidade, que é a promessa central da transação, iria embora. Matar uma das duas é a única saída que
+mantém a promessa: a vítima perde tudo o que fez, como se nunca tivesse começado.</p>
+
+<h2>3. A mensagem real, linha por linha</h2>
+
+<p>O que a vítima vê no terminal é curto e direto. Abaixo, a transcrição de um servidor real com dois
+terminais abertos: a sessão 1 trava o produto 1 e pede o 3; a sessão 2 trava o 3 e pede o 1. A segunda a
+fechar o ciclo é a que recebe o erro.</p>
+
+<pre class="term">sessão 1                             sessão 2
+loja=# begin;                        loja=# begin;
+BEGIN                                BEGIN
+loja=# update produtos               loja=# update produtos
+loja-#   set estoque = estoque - 1   loja-#   set estoque = estoque - 1
+loja-#   where id = 1;               loja-#   where id = 3;
+UPDATE 1                             UPDATE 1
+
+loja=# update produtos
+loja-#   set estoque = estoque - 1
+loja-#   where id = 3;               loja=# update produtos
+                                     loja-#   set estoque = estoque - 1
+                                     loja-#   where id = 1;
+                                     ERROR:  deadlock detected
+                                     DETAIL:  Process 4211 waits for ShareLock
+                                     on transaction 872; blocked by process 4188.
+                                     Process 4188 waits for ShareLock on
+                                     transaction 873; blocked by process 4211.
+                                     HINT:  See server log for query details.
+                                     CONTEXT:  while updating tuple (0,2) in
+                                     relation "produtos"
+UPDATE 1
+loja=# commit;
+COMMIT</pre>
+
+<p>Transcrição de um servidor real, com as quebras de linha ajustadas para caber na tela (o
+<code>DETAIL</code> de verdade também lista as consultas de cada processo). O que cada pedaço diz:</p>
+
+<p><strong><code>deadlock detected</code></strong> é o diagnóstico: existe um ciclo. <strong><code>DETAIL</code></strong>
+é o mapa do ciclo, em duas linhas: o processo 4211 espera um lock que o 4188 segura, e o 4188 espera um lock
+que o 4211 segura. Os números são identificadores de processo do servidor — não são seus, e mudam a cada
+conexão. <strong><code>HINT</code></strong> manda olhar o log do servidor, onde a consulta completa aparece.
+<strong><code>CONTEXT</code></strong> diz onde o comando estava quando morreu: atualizando uma tupla da tabela
+<code>produtos</code>.</p>
+
+<p>Repare no final: a sessão 1, que estava esperando, recebeu <code>UPDATE 1</code> e seguiu como se nada
+tivesse acontecido. O banco não avisa a sobrevivente — ela nem sabe que houve um deadlock. Quem precisa saber é
+a aplicação que estava do outro lado, e ela descobre pelo erro.</p>
+
+<h2>4. O que acontece com a vítima</h2>
+
+<p>A vítima não perde só o comando que falhou: perde a transação inteira. Tudo o que ela tinha feito até ali é
+descartado, os locks são liberados, e o banco devolve a mensagem. No terminal, o prompt do <code>psql</code>
+fica com <code>!</code> em vez de <code>*</code> e qualquer comando seguinte responde <code>current
+transaction is aborted, commands ignored until end of transaction block</code> — a transação está condenada e
+só resta <code>rollback</code>.</p>
+
+<p>Para a aplicação, isso significa que o trabalho tem de ser refeito do zero: reler os dados, refazer as
+contas, reescrever as linhas. Não adianta repetir só o <code>update</code> que deu erro, porque as leituras que
+fundamentaram a decisão foram feitas num retrato que já não vale. E não adianta fingir que deu certo: o pedido
+não foi gravado.</p>
+
+<p>O erro tem código SQLSTATE <code>40P01</code> (<code>deadlock_detected</code>). O erro de serialização da
+aula anterior é <code>40001</code>. Os dois são da classe <code>40</code> — “falha de transação” — e os dois
+pedem o mesmo tratamento: esperar um pouco, repetir a transação inteira, com limite de tentativas e um
+pequeno sorteio no tempo de espera para as transações não se encontrarem de novo.</p>
+
+<h2>5. Os dois relógios: deadlock_timeout e lock_timeout</h2>
+
+<p>Existem dois tempos diferentes envolvidos, e confundi-los leva a configurar a coisa errada.
+<code>deadlock_timeout</code> (padrão <code>1s</code>) é quanto o banco espera antes de <em>verificar</em> se há
+ciclo. Ele não impede o deadlock: ele decide quanto tempo o impasse dura antes de alguém morrer. Baixar para
+<code>500ms</code> faz a vítima ser escolhida mais rápido; subir deixa o sistema esperando mais — e não há
+motivo para valores grandes.</p>
+
+<p><code>lock_timeout</code> (padrão <code>0</code>, ou seja, sem limite) é outra coisa: é a sua paciência. Se
+uma transação não consegue o lock em tanto tempo, ela mesma desiste, com <code>canceling statement due to lock
+timeout</code>. Esse é o ajuste que protege a aplicação de ficar pendurada atrás de uma transação esquecida
+aberta em outra janela.</p>
+
+<div class="trypg" data-goal="valor:show deadlock_timeout=500ms;;valor:show lock_timeout=3s">
+  <p class="try-task">Os dois relógios estão no padrão: deadlock a cada <code>1s</code> de espera e lock sem
+  limite. Configure <code>deadlock_timeout</code> para <code>500ms</code> e <code>lock_timeout</code> para
+  <code>3s</code>, e rode de novo.</p>
+<pre class="sql">show deadlock_timeout;
+show lock_timeout;</pre>
+<pre class="out">
+deadlock_timeout
+----------------
+1s
+(1 row)
+lock_timeout
+------------
+0
+(1 row)
+</pre>
+<pre class="solucao">set deadlock_timeout = '500ms';
+set lock_timeout = '3s';
+
+show deadlock_timeout;
+show lock_timeout;</pre>
+</div>
+
+<p>Os dois comandos valem para a sessão em que rodam — na aplicação, o caminho é configurar a conexão ou
+executar o <code>set</code> logo depois de pegar uma conexão do pool. E note o que o <code>lock_timeout</code>
+faz: ele não evita o deadlock, mas evita que uma transação espere para sempre por um lock que talvez nunca
+venha.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os quatro relógios da concorrência</caption>
+<thead><tr><th>Parâmetro</th><th>Padrão</th><th>O que controla</th></tr></thead>
+<tbody>
+<tr><td><code>deadlock_timeout</code></td><td><code>1s</code></td><td>quanto esperar antes de checar ciclo de
+espera; define quando o deadlock é declarado</td></tr>
+<tr><td><code>lock_timeout</code></td><td><code>0</code> (sem limite)</td><td>quanto uma transação aceita esperar
+por um lock antes de desistir sozinha</td></tr>
+<tr><td><code>statement_timeout</code></td><td><code>0</code> (sem limite)</td><td>quanto um comando pode rodar no
+total, incluindo espera por lock</td></tr>
+<tr><td><code>idle_in_transaction_session_timeout</code></td><td><code>0</code> (sem limite)</td><td>quanto uma
+sessão pode ficar com transação aberta sem fazer nada</td></tr>
+<tr><td><code>log_lock_waits</code></td><td><code>off</code></td><td>registra no log toda espera maior que
+<code>deadlock_timeout</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O último é o mais subestimado da lista. Com <code>log_lock_waits = on</code>, cada vez que uma consulta
+espera mais que o <code>deadlock_timeout</code> por um lock, o servidor escreve no log quanto tempo esperou e
+por quem. É ali que se descobre o deadlock que ainda não aconteceu — o quase-acidente que só custou dois
+segundos de fila.</p>
+
+<pre class="term">sessão 1                             sessão 2
+loja=# begin;                        loja=# set lock_timeout = '3s';
+BEGIN                                SET
+loja=# update produtos               loja=# update produtos
+loja-#   set estoque = 199           loja-#   set estoque = 199
+loja-#   where id = 1;               loja-#   where id = 1;
+UPDATE 1                             ERROR:  canceling statement due to
+                                     lock timeout
+                                     loja=# select nome from produtos
+                                     loja-#   where id = 1
+                                     loja-#   for update nowait;
+                                     ERROR:  could not obtain lock on row
+                                     in relation "produtos"
+loja=# commit;
+COMMIT</pre>
+
+<p>Outra transcrição de servidor real, agora com os dois limites em ação. Na primeira tentativa, a sessão 2
+espera três segundos e desiste sozinha: <code>canceling statement due to lock timeout</code>. Na segunda, o
+<code>nowait</code> nem espera — falha na hora com <code>could not obtain lock on row in relation
+"produtos"</code>, que é a mensagem que a aplicação deve tratar como “ocupado, tentar de novo depois”. Note que
+nada disso é deadlock: é espera comum, com limite. O deadlock só existiria se as duas sessões ficassem
+esperando uma pela outra, em ciclo.</p>
+
+<h2>6. A ordem que evita</h2>
+
+<p>Volte à cena: Ana pega farinha e depois ovos; Bia pega ovos e depois farinha. Se as duas tivessem combinado
+“primeiro farinha, depois ovos”, a segunda simplesmente esperaria pela primeira e tudo terminaria em fila, sem
+ciclo. No banco é igual: defina uma ordem para tocar nas linhas e use essa ordem em <em>todas</em> as
+transações que mexem nelas. A mais comum é ordem crescente de chave primária.</p>
+
+<p>Numa venda que desconta estoque de dois produtos, a tentação é atualizar na ordem em que o cliente escolheu.
+O certo é atualizar sempre por <code>id</code>: primeiro o menor, depois o maior. Em SQL, isso pode ser um
+único <code>update</code> com <code>where id in (…)</code> — o banco trava as linhas na ordem física do índice e
+o problema desaparece — ou um <code>select … order by id for update</code> antes dos <code>update</code>, que
+reserva todas as linhas de uma vez, na ordem combinada.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from pg_locks where relation = 'produtos'::regclass and mode = 'RowExclusiveLock'=0;;valor:select estoque from produtos where id = 1=190;;valor:select estoque from produtos where id = 3=11">
+  <p class="try-task">Esta venda desconta um pão e um bolo, mas a transação ficou aberta: os locks continuam
+  presos e qualquer outra venda desses produtos vai esperar. Feche a transação no fim, mantendo a ordem
+  crescente de <code>id</code>, e rode de novo.</p>
+<pre class="sql">begin;
+
+update produtos
+set estoque = estoque - 10
+where id = 1;
+
+update produtos
+set estoque = estoque - 1
+where id = 3;</pre>
+<pre class="out">
+BEGIN
+UPDATE 1
+UPDATE 1
+</pre>
+<pre class="solucao">begin;
+
+update produtos
+set estoque = estoque - 10
+where id = 1;
+
+update produtos
+set estoque = estoque - 1
+where id = 3;
+
+commit;</pre>
+</div>
+
+<p>O verificador olha duas coisas: os estoques ficaram com os valores certos (<code>190</code> e
+<code>11</code>) e nenhum lock sobrou na tabela. Na primeira versão, a transação aberta segura um
+<code>RowExclusiveLock</code> — exatamente o estado em que uma sessão esquecida deixa o sistema à beira de um
+deadlock. Enquanto a transação vive, ela trava; quando termina, solta.</p>
+
+<h2>7. Como descobrir que está acontecendo</h2>
+
+<p>Deadlock que ninguém vê é deadlock que volta. O contador oficial fica em
+<code>pg_stat_database</code>, na coluna <code>deadlocks</code>, por banco e desde o último reinício. Se esse
+número sobe, existe transação brigando por ordem — e o log, com <code>log_lock_waits</code> ligado, guarda o
+rastro de quem esperou por quem. E guardar esse número uma vez por dia numa tabela é o começo de qualquer
+painel de saúde — é o que a caixa abaixo faz.</p>
+
+<div class="trypg" data-goal="valor:select count(*) from saude_do_banco=1;;valor:select deadlocks from saude_do_banco=0">
+  <p class="try-task">Grave o contador do banco numa tabela de acompanhamento. Do jeito que está, o
+  <code>insert</code> tenta gravar uma linha por banco do servidor e bate na chave primária. Restrinja ao banco
+  em que você está conectado e rode de novo.</p>
+<pre class="sql">create table saude_do_banco (
+  dia date primary key,
+  deadlocks int not null
+);
+
+insert into saude_do_banco
+select current_date, deadlocks
+from pg_stat_database;</pre>
+<pre class="out">
+CREATE TABLE
+ERROR:  duplicate key value violates unique constraint "saude_do_banco_pkey"
+DETAIL:  Key (dia)=(2026-11-28) already exists.
+</pre>
+<pre class="solucao">create table saude_do_banco (
+  dia date primary key,
+  deadlocks int not null
+);
+
+insert into saude_do_banco
+select current_date, deadlocks
+from pg_stat_database
+where datname=current_database();</pre>
+</div>
+
+<p>A versão corrigida grava uma linha só, com o contador do banco <code>postgres</code> — o banco em que o
+painel trabalha. Note o <code>0</code> no valor: desde que este servidor subiu, nenhum deadlock foi declarado
+aqui. É esse número que você acompanha num painel de monitoramento, junto com a taxa de erros
+<code>40P01</code> e <code>40001</code> que a aplicação registra.</p>
+
+<p>Quando o deadlock está acontecendo <em>agora</em>, a janela é outra: <code>pg_stat_activity</code> mostra as
+sessões e a coluna <code>wait_event_type</code> traz <code>Lock</code> para quem está esperando. Uma consulta
+com <code>state = 'active'</code> e <code>wait_event_type = 'Lock'</code> há mais de um segundo é candidata a
+estar num ciclo ou atrás de uma transação esquecida. O painel deste guia tem uma sessão só, então ali você vê
+apenas a si mesmo: essas consultas valem no servidor de verdade.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A importação em ordem de planilha</p>
+<p>Um script atualizava preços na ordem em que apareciam na planilha do fornecedor, e a planilha mudava de
+ordem a cada semana. Nos dias em que dois produtos apareciam invertidos em relação à tela de cadastro, o
+sistema tinha deadlock. A correção foi ordenar por <code>id</code> dentro do lote: a planilha pode vir como
+quiser, o banco recebe sempre na mesma sequência.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O caixa e o site no mesmo cliente</p>
+<p>O caixa atualizava o pedido e depois o cliente; o site fazia o contrário. Com o mesmo cliente comprando nos
+dois canais ao mesmo tempo, o ciclo se fechava. Não era volume: era ordem. Padronizar “pedido antes de
+cliente” nos dois lados resolveu, e ninguém precisou mexer em índice ou em memória.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O lock_timeout que salvou o almoço</p>
+<p>Numa sexta-feira, uma transação de relatório ficou aberta com um <code>update</code> pendente e a tabela de
+produtos passou a responder devagar. Com <code>lock_timeout = 3s</code> na aplicação, os pedidos passaram a
+falhar rápido e visível em vez de pendurar a fila do servidor web. O deadlock não era o problema; a espera sem
+limite era.</p>
+</div>
+
+<h2>9. As mensagens de espera, traduzidas</h2>
+
+<p>Quase todas as mensagens desta aula dizem o mesmo em dialetos diferentes: alguém está esperando um lock.
+Saber qual é qual muda a reação — repetir, aumentar limite, ou investigar quem está segurando.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Mensagens de lock e deadlock</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td><code>deadlock detected</code></td><td>ciclo de espera; o banco matou esta transação</td><td>repetir a
+transação inteira, com limite e espera crescente</td></tr>
+<tr><td><code>canceling statement due to lock timeout</code></td><td>o <code>lock_timeout</code> estourou esperando
+um lock</td><td>repetir depois; investigar quem segura o lock</td></tr>
+<tr><td><code>could not obtain lock on row in relation "produtos"</code></td><td><code>for update nowait</code>
+achou a linha travada</td><td>tratar como “ocupado” e tentar outra linha ou mais tarde</td></tr>
+<tr><td><code>canceling statement due to statement timeout</code></td><td>o comando passou do
+<code>statement_timeout</code></td><td>reduzir o trabalho por comando; conferir o plano</td></tr>
+<tr><td><code>current transaction is aborted, commands ignored</code></td><td>um erro anterior condenou a
+transação</td><td><code>rollback</code> e recomeçar</td></tr>
+<tr><td><code>terminating connection due to idle-in-transaction timeout</code></td><td>a sessão ficou com
+transação aberta sem fazer nada</td><td>fechar a transação antes de conversar com o mundo</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>As duas primeiras são da classe <code>40</code> e pedem retry. As duas do meio são de espera e pedem decisão
+— repetir, desistir ou trocar de estratégia. As duas últimas são sintoma de transação mal fechada, o que nos
+leva ao assunto da próxima aula: onde exatamente o <code>commit</code> deve ficar.</p>
+
+<h2>10. Um exercício e três perguntas</h2>
+
+<p>A tradução, de novo. “Duas transações ficaram esperando uma à outra” é deadlock. “Quero que a vítima seja
+escolhida rápido” é <code>deadlock_timeout</code> baixo. “Não quero esperar mais de três segundos por um lock”
+é <code>lock_timeout</code>. E “quero que o ciclo não se forme” é ordem: a mesma sequência em todo mundo. O
+exercício pede a cláusula que garante a ordem antes de travar as linhas.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Reserve as duas linhas na ordem certa</p>
+<div class="ex-code">begin;
+
+select id from produtos
+where id in (3, 1)
+order by <input data-answer="id">
+for update;
+
+update produtos set estoque = estoque - 1
+where id in (3, 1);
+
+commit;</div>
+<p class="ex-dica">Dica: o <code>order by</code> aqui não é estética — é o que faz o <code>for update</code>
+travar primeiro a linha 1 e depois a 3, sempre na mesma ordem, em qualquer sessão que use este código.</p>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que é um deadlock?</p>
+<label><input type="radio" name="q1"> uma transação que demora mais que o normal</label>
+<label><input type="radio" name="q1"> duas transações esperando uma pela outra, num ciclo fechado</label>
+<label><input type="radio" name="q1"> um erro de sintaxe que só aparece com <code>join</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. A aplicação recebeu <code>deadlock detected</code>. Qual é a
+resposta certa?</p>
+<label><input type="radio" name="q2"> ignorar o erro e seguir, porque o banco já resolveu</label>
+<label><input type="radio" name="q2"> repetir só o comando que falhou, com os mesmos valores</label>
+<label><input type="radio" name="q2"> repetir a transação inteira, com limite de tentativas e espera
+crescente</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. O que evita que o ciclo se forme entre transações que mexem
+nas mesmas linhas?</p>
+<label><input type="radio" name="q3"> tocar nas linhas sempre na mesma ordem, por exemplo por
+<code>id</code></label>
+<label><input type="radio" name="q3"> aumentar o <code>deadlock_timeout</code></label>
+<label><input type="radio" name="q3"> criar mais índices na tabela</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Deadlock é espera circular: cada transação segura um recurso e quer outro, e nenhuma pode terminar. O
+PostgreSQL não deixa o sistema travado — depois de <code>deadlock_timeout</code> (padrão <code>1s</code>) ele
+verifica o ciclo e mata uma das transações, que recebe <code>deadlock detected</code> com
+<code>DETAIL</code> mostrando quem espera por quem. A vítima perde a transação inteira; a sobrevivente segue sem
+nem saber.</p>
+
+<p>A defesa principal é a ordem: todas as transações que mexem nas mesmas linhas devem tocá-las na mesma
+sequência, em geral por <code>id</code> crescente. Um único <code>update</code> com <code>where id in (…)</code>
+ou um <code>select … order by id for update</code> resolvem o caso clássico. A segunda defesa é o limite de
+espera: <code>lock_timeout</code> diferente de <code>0</code> faz a transação desistir em vez de pendurar a
+fila, e <code>for update nowait</code> ou <code>skip locked</code> evitam a espera quando existe alternativa.</p>
+
+<p>Para acompanhar, <code>pg_stat_database.deadlocks</code> conta os casos por banco,
+<code>log_lock_waits</code> registra as esperas longas e <code>pg_stat_activity</code> mostra quem está
+esperando agora. E, na aplicação, <code>40P01</code> e <code>40001</code> pedem sempre a mesma coisa: repetir a
+transação inteira. Na próxima aula, o assunto é o mecanismo por trás de tudo isso — os locks, seus modos e o
+que exatamente cada comando trava.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

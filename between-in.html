@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BETWEEN e IN | Guia PostgreSQL</title>
+<meta name="description" content="Intervalos e listas no PostgreSQL: como o BETWEEN inclui as duas pontas, por que ele perde o último dia com timestamp e o que o NULL faz com o NOT IN.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>BETWEEN e <span class="hl">IN</span></h1>
+<p class="intro">A Ana precisa de dois relatórios que parecem simples: “quanto vendemos entre os dias 20 e
+23?” e “quais pedidos estão abertos ou cancelados?”. O primeiro é um <em>intervalo</em>; o segundo é uma
+<em>lista</em>. O SQL tem um atalho para cada um — <code>BETWEEN</code> e <code>IN</code> — e os dois
+escondem a mesma pegadinha: eles só funcionam se você souber exatamente o que está dentro e o que está
+fora. Nesta aula a Ana escreve os dois, vê o pedido do dia 23 desaparecer do relatório sem nenhum erro na
+tela, e descobre por que uma lista com um único <code>NULL</code> consegue zerar o resultado inteiro.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que <code>BETWEEN</code> faz por dentro: duas comparações, com as duas pontas incluídas.</li>
+  <li>Por que <code>between 10 and 5</code> devolve zero linhas sem reclamar.</li>
+  <li>A armadilha do <code>BETWEEN</code> com data e hora — e o intervalo semântico
+  <code>&gt;=</code> / <code>&lt;</code> que a resolve.</li>
+  <li>Como o <code>IN</code> é uma lista de <code>OR</code>s, inclusive com subconsulta e com pares de
+  valores.</li>
+  <li>Por que <code>NOT IN</code> com <code>NULL</code> na lista devolve zero linhas.</li>
+  <li>Quando trocar os dois por outra construção (subconsulta, <code>EXISTS</code>, junção).</li>
+</ul>
+</div>
+
+<h2>1. Dois atalhos com a mesma lógica</h2>
+
+<p>Antes de existir atalho, o SQL já sabia fazer as duas coisas. Um intervalo é só um par de comparações
+ligadas por <code>AND</code>: maior ou igual ao começo <em>e</em> menor ou igual ao fim. Uma lista é só um
+monte de igualdades ligadas por <code>OR</code>: é este <em>ou</em> aquele <em>ou</em> aquele outro. O
+<code>BETWEEN</code> e o <code>IN</code> não acrescentam poder nenhum à linguagem — eles acrescentam
+<em>legibilidade</em>, e é por isso que valem a pena: uma consulta que cabe na cabeça de quem lê é uma
+consulta que não vira bug.</p>
+
+<p>A diferença é que atalho também esconde decisão. Quando você escreve
+<code>preco between 5 and 10</code>, está dizendo quatro coisas de uma vez: o cinco entra, o dez entra, o
+que está entre entra, e a ordem das pontas importa. Quando escreve
+<code>status in ('aberto', 'cancelado')</code>, está dizendo: qualquer um destes valores, exatamente, sem
+intervalo e sem “parecido”. Se a lista tiver um valor nulo, ou se as pontas estiverem invertidas, o banco
+não adivinha a sua intenção — ele faz o que a regra manda, e o resultado é uma tabela vazia ou uma linha
+faltando.</p>
+
+<p>O jeito de não se perder é sempre traduzir o atalho na forma longa, na cabeça, antes de rodar. “Entre
+cinco e dez” vira <code>preco &gt;= 5 and preco &lt;= 10</code>. “Aberto ou cancelado” vira
+<code>status = 'aberto' or status = 'cancelado'</code>. Se a forma longa não expressa o que você quer, o
+atalho também não expressa. E há um caso em que a forma longa é obrigatória: quando uma das pontas é uma
+data com hora, como a seção 4 mostra.</p>
+
+<h2>2. BETWEEN: as duas pontas entram</h2>
+
+<p>O <code>BETWEEN</code> é inclusivo nas duas pontas. Na padaria, <code>preco between 5 and 10</code>
+devolve o <strong>Café coado</strong> (6,00) e o <strong>Suco de laranja</strong> (9,90). Se algum
+produto custasse exatamente 5,00 ou exatamente 10,00, ele também entraria — não existe “até dez, mas não
+dez”. Quem quer o dez de fora escreve <code>preco &gt;= 5 and preco &lt; 10</code>, e aí voltamos à forma
+longa: o atalho não tem como expressar “fechado embaixo, aberto em cima”.</p>
+
+<p>O <code>NOT BETWEEN</code> é o contrário, e é onde a coisa fica interessante para relatório. Na tabela
+da padaria, <code>preco not between 5 and 10</code> devolve o <strong>Pão francês</strong> (0,90) e o
+<strong>Bolo de fubá</strong> (18,50) — os dois extremos, um abaixo e um acima. Repare que o resultado não
+vem ordenado por preço; se a ordem importa, o <code>ORDER BY</code> continua sendo seu trabalho. E repare
+também que <code>not between</code> <em>não</em> é a mesma coisa que “fora da faixa incluindo os
+nulos”: se a coluna for nula, a comparação é nula, e a linha fica de fora dos dois lados. Esse assunto
+volta na seção 6.</p>
+
+<p>Um detalhe de tipos que pega quem vem de outras linguagens: o <code>BETWEEN</code> não converte as
+pontas para o tipo da coluna por boa vontade. Ele compara o que você deu com o que está na coluna, e o
+PostgreSQL escolhe um tipo comum. Se a coluna é <code>numeric</code> e você escreve
+<code>between '5' and '10'</code>, com aspas, ele converte o texto em número e funciona; se escrever
+<code>between 'cinco' and 'dez'</code>, ele tenta converter e falha com
+<code>invalid input syntax for type numeric</code>. Números vão sem aspas — é mais legível e não depende
+de conversão.</p>
+
+<dl class="anatomy">
+<dt>preco between 5 and 10</dt>
+<dd>O atalho do intervalo: vale <code>preco &gt;= 5 and preco &lt;= 10</code>, com as duas pontas
+incluídas.</dd>
+<dt>5 and 10</dt>
+<dd>As pontas do intervalo, sempre na ordem menor → maior. Invertidas, o resultado é vazio e não há
+erro.</dd>
+<dt>status in ('aberto', 'cancelado')</dt>
+<dd>O atalho da lista: verdadeiro quando o valor é igual a qualquer um dos itens.</dd>
+<dt>('aberto', 'cancelado')</dt>
+<dd>A lista entre parênteses. A vírgula separa os valores; texto vai entre aspas simples, número vai sem
+aspas.</dd>
+<dt>not in</dt>
+<dd>A negação da lista. É a peça que sofre com <code>NULL</code>: um nulo na lista zera o resultado.</dd>
+<dt>and</dt>
+<dd>O que liga os dois atalhos num filtro só: os dois lados têm de ser verdadeiros para a linha passar.</dd>
+</dl>
+
+<h2>3. A caixa 1: quando as pontas se invertem</h2>
+
+<p>A Ana abre o painel e escreve o relatório com as pontas trocadas. Não aparece erro, não aparece aviso:
+aparece uma tabela com zero linhas. É o comportamento mais perigoso do <code>BETWEEN</code>, porque um erro
+vermelho a gente conserta, e uma tabela vazia a gente interpreta como “não vendemos nada nessa faixa” —
+que é uma conclusão completamente diferente.</p>
+
+<div class="trypg" data-goal="texto:Café coado;;texto:Suco de laranja;;texto:(2 rows)">
+  <p class="try-task">Conserte o intervalo para trazer os produtos entre cinco e dez reais — os dois, do
+  mais barato para o mais caro.</p>
+<pre class="sql">select nome, preco
+from produtos
+where preco between 10 and 5
+order by preco;</pre>
+<pre class="out">
+nome | preco
+-----+------
+(0 rows)
+</pre>
+<pre class="solucao">select nome, preco
+from produtos
+where preco between 5 and 10
+order by preco;</pre>
+</div>
+
+<p>O conserto é trocar a ordem, e o hábito que evita o problema é escrever sempre da ponta menor para a
+maior, mesmo quando as duas são literais óbvios. Quando as pontas vêm de variáveis — um formulário, um
+relatório com data inicial e final —, a validação tem de acontecer antes: se a data final for menor que a
+inicial, ou você troca as duas ou devolve “período inválido” para quem pediu. O banco não vai fazer isso
+por você, e é bom que não faça: ele não sabe se você quer um intervalo vazio de propósito.</p>
+
+<p>Vale notar o que o planejador faz com o atalho: ele transforma <code>between</code> nas duas
+comparações e, se houver índice na coluna, usa o índice como usaria em qualquer intervalo. Ou seja, o
+<code>BETWEEN</code> não é “mais lento” nem “mais rápido” que a forma longa — é o mesmo plano, escrito
+mais curto. O que muda o plano é a existência do índice e a seletividade, não o atalho.</p>
+
+<h2>4. A armadilha do timestamp</h2>
+
+<p>Agora o caso que custa caro de verdade. A Ana quer os pedidos “de 20 a 23 de novembro”. Ela escreve
+<code>feito_em between '2026-11-20' and '2026-11-23'</code> e recebe dois pedidos: o do dia 20 e o do dia
+22. O pedido do dia 23, às 08:05, ficou de fora. Nenhum erro, nenhum aviso. O que aconteceu foi que o
+literal <code>'2026-11-23'</code>, comparado com uma coluna <code>timestamptz</code>, virou
+<em>meia-noite</em> do dia 23 — e o pedido das 08:05 é maior que a meia-noite. O <code>BETWEEN</code>
+incluiu o primeiro instante do dia 23 e excluiu todos os outros.</p>
+
+<pre class="term">loja=# show timezone;
+      TimeZone
+---------------------
+ America/Sao_Paulo
+(1 row)
+
+loja=# select '2026-11-23'::timestamptz as meia_noite;
+      meia_noite
+------------------------
+ 2026-11-23 00:00:00-03
+(1 row)
+
+loja=# select id, feito_em from pedidos
+loja-# where feito_em between '2026-11-20' and '2026-11-23'
+loja-# order by id;
+ id |        feito_em
+----+------------------------
+  1 | 2026-11-20 09:15:00-03
+  2 | 2026-11-22 15:40:00-03
+(2 rows)
+</pre>
+
+<p>Essa é uma transcrição de um servidor real — o painel mostra a mesma coisa, porque o motor é o
+PostgreSQL de verdade e o fuso dele também é <code>America/Sao_Paulo</code>. A lição vale para qualquer
+coluna de data com hora: <code>timestamp</code>, <code>timestamptz</code>, <code>date</code> não tem esse
+problema porque não tem hora para perder. Quando o tipo é data pura, <code>between '2026-11-20' and
+'2026-11-23'</code> inclui o dia 23 inteiro, porque o dia 23 é o valor, não um instante dentro dele.</p>
+
+<div class="trypg" data-goal="texto:2026-11-23 08:05:00-03;;texto:(3 rows)">
+  <p class="try-task">Faça o relatório incluir o pedido do dia 23 (o das 08:05), sem incluir o pedido do
+  dia 25.</p>
+<pre class="sql">select id, feito_em
+from pedidos
+where feito_em between
+  '2026-11-20' and '2026-11-23'
+order by id;</pre>
+<pre class="out">
+id | feito_em
+---+-----------------------
+ 1 | 2026-11-20 09:15:00-03
+ 2 | 2026-11-22 15:40:00-03
+(2 rows)
+</pre>
+<pre class="solucao">select id, feito_em
+from pedidos
+where feito_em &gt;= '2026-11-20'
+  and feito_em &lt; '2026-11-24'
+order by id;</pre>
+</div>
+
+<p>O conserto é o intervalo <em>semifechado</em>: maior ou igual ao começo, menor que o dia seguinte ao
+fim. Repare no <code>&lt;</code> e no <code>24</code>: você não está “excluindo o dia 23”, está dizendo
+“tudo o que for antes de o dia 24 começar”. Essa forma funciona com qualquer hora, em qualquer fuso, e
+não precisa de <code>23:59:59</code> — que é o remendo mais comum e que erra nos milésimos. O
+<code>23:59:59</code> até funciona para dados com precisão de segundo, mas basta uma coluna com
+microssegundos para o último segundo do dia ficar de fora.</p>
+
+<pre class="term">loja=# select date '2026-11-23' between '2026-11-20' and '2026-11-23' as dia_inteiro;
+ dia_inteiro
+-------------
+ t
+(1 row)
+
+loja=# select '2026-11-23 08:05'::timestamptz
+loja-#   between '2026-11-20' and '2026-11-23' as com_hora;
+ com_hora
+----------
+ f
+(1 row)
+</pre>
+
+<p>Essas duas consultas são o resumo da seção em quatro linhas: o mesmo par de literais, respostas
+opostas, e a diferença é só o tipo do lado esquerdo. Se você guarda a lição de uma coisa só desta aula,
+guarde esta: <strong>com hora, use <code>&gt;=</code> e <code>&lt;</code>; com data pura,
+<code>BETWEEN</code> está de bom tamanho</strong>. E diga o intervalo para quem lê o relatório — “de 20 a
+23” é ambíguo até para humano.</p>
+
+<h2>5. IN: a lista de convidados</h2>
+
+<p>O <code>IN</code> resolve o outro formato de pergunta: “está nesta lista?”. Na padaria,
+<code>status in ('aberto', 'cancelado')</code> devolve o pedido 4, o único aberto — e se houvesse um
+cancelado, ele viria junto. A lista pode ter quantos valores você quiser, e a ordem não importa:
+<code>in ('aberto', 'cancelado')</code> é o mesmo que <code>in ('cancelado', 'aberto')</code>. O que
+importa é o tipo dos valores, e que cada um seja escrito exatamente como está na coluna: texto entre
+aspas simples, número sem aspas.</p>
+
+<p>Duas variações que economizam muita escrita. A primeira é a lista de <em>pares</em>, que compara duas
+colunas de uma vez: <code>where (categoria, preco) in (('padaria', 0.90), ('bebidas', 9.90))</code>
+devolve o <strong>Pão francês</strong> e o <strong>Suco de laranja</strong> — os dois pares exatos, sem
+precisar de dois <code>AND</code>s e dois <code>OR</code>s aninhados. A segunda é a lista que vem de uma
+consulta: <code>where produto_id in (select id from produtos where categoria = 'padaria')</code>. O banco
+executa a subconsulta uma vez e compara; você não precisa copiar os ids à mão — e não corre o risco de
+copiar um id errado.</p>
+
+<p>O <code>NOT IN</code> é a negação, e é onde a maior parte dos bugs mora. A regra é a mesma do
+<code>NOT BETWEEN</code>: ele responde “não está na lista” para cada valor, e o resultado é verdadeiro só
+quando <em>todas</em> as comparações são falsas. Se uma delas for nula, o resultado vira nulo — e nulo não
+passa no filtro do <code>WHERE</code>. É o assunto da próxima seção, e ele merece uma caixa própria.</p>
+
+<h2>6. A caixa 3: o NULL que zera o NOT IN</h2>
+
+<p>A Ana cadastrou a Dora, uma cliente que ainda não informou a cidade. Agora ela quer a lista de quem
+<em>não</em> é de Campinas, para mandar a promoção regional. A consulta com <code>not in ('Campinas')</code>
+traz a Ana e o Caio, e deixa a Dora de fora — o que já é estranho, porque a Dora não é de Campinas. Pior:
+se a lista de cidades vier de uma subconsulta e incluir o nulo da Dora, a resposta vira zero linhas. O
+banco não está errado; ele está aplicando a lógica de três valores que o SQL usa desde sempre.</p>
+
+<div class="trypg" data-goal="texto:Dora;;texto:(3 rows)">
+  <p class="try-task">Traga também a cliente que está sem cidade: a lista tem de ter três nomes, em ordem
+  alfabética.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Dora', null, null);
+
+select nome
+from clientes
+where cidade not in ('Campinas')
+order by nome;</pre>
+<pre class="out">
+INSERT 0 1
+nome
+----
+Ana
+Caio
+(2 rows)
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Dora', null, null);
+
+select nome
+from clientes
+where cidade is null
+   or cidade not in ('Campinas')
+order by nome;</pre>
+</div>
+
+<p>A explicação curta: <code>NULL</code> não é um valor, é a ausência de valor. Comparar qualquer coisa
+com <code>NULL</code> não dá verdadeiro nem falso, dá <em>desconhecido</em>. O <code>WHERE</code> só deixa
+passar o que é verdadeiro, então a linha com comparação desconhecida fica de fora. No
+<code>NOT IN</code>, basta um elemento nulo na lista para que a resposta de cada linha possa virar
+desconhecida — e aí nenhuma linha passa. No painel, é fácil ver isso sem filtro nenhum:</p>
+
+<p><code>select 1 in (1, null)</code> devolve <code>t</code>, porque o um está na lista;
+<code>select 2 in (1, null)</code> devolve uma célula vazia, porque não está e o nulo impede dizer “não
+está”; e <code>select 2 not in (1, null)</code> devolve vazio também. Traduzindo: o banco sabe dizer
+“sim” quando acha, mas não sabe dizer “não” quando há um nulo no meio.</p>
+
+<p>As saídas para o dia a dia são três. A primeira é filtrar o nulo na origem:
+<code>where cidade not in (select cidade from clientes where cidade is not null)</code> — resolve quando o
+nulo não interessa. A segunda é tratar o nulo explicitamente, como a solução da caixa faz, com
+<code>is null or</code>. A terceira é trocar o <code>NOT IN</code> por <code>NOT EXISTS</code>, que
+pergunta “existe alguma linha que satisfaça?” e não sofre do problema porque nunca compara com nulo — é a
+forma que eu recomendo quando a lista vem de outra tabela e você não controla o conteúdo dela.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório do mês perdeu o último dia</p>
+<p>É a caixa 2. O filtro <code>between '2026-11-01' and '2026-11-30'</code> inclui a meia-noite do dia 30
+e exclui o resto do dia. Troque por <code>&gt;= '2026-11-01'</code> e
+<code>&lt; '2026-12-01'</code>, ou passe a coluna por <code>::date</code> se a hora não interessa:
+<code>where feito_em::date between '2026-11-01' and '2026-11-30'</code>. O <code>::date</code> funciona,
+mas impede o uso do índice comum; prefira o intervalo semifechado em tabela grande.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A lista “não é nenhuma destas” voltou vazia</p>
+<p>Procure um <code>NULL</code> na lista — quase sempre ele veio de uma subconsulta numa coluna que aceita
+nulo. Confira rodando a subconsulta sozinha e olhando as linhas em branco. Conserte com
+<code>where coluna is not null</code> dentro da subconsulta, com <code>is null or</code> no filtro de
+fora, ou troque por <code>not exists</code>.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O BETWEEN devolveu zero e não deu erro</p>
+<p>Confira a ordem das pontas e o tipo delas. <code>between 10 and 5</code> é sempre vazio;
+<code>between '2026-11-23' and '2026-11-20'</code> também. Se as pontas vêm de um formulário, valide
+antes de consultar e mostre uma mensagem clara para quem pediu — o banco não tem como saber que a pessoa
+só trocou os campos.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar com pressa</h2>
+
+<p>A primeira tabela é a tradução dos dois atalhos para a forma longa — é assim que você confere a lógica
+antes de rodar. A segunda junta as armadilhas que já apareceram nesta aula, com o sintoma e o conserto.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Atalho, forma longa e o que ele inclui</caption>
+<thead><tr><th>Atalho</th><th>Forma longa equivalente</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td><code>between a and b</code></td><td><code>&gt;= a and &lt;= b</code></td><td>As duas pontas entram; <code>a</code> tem de ser menor que <code>b</code></td></tr>
+<tr><td><code>not between a and b</code></td><td><code>&lt; a or &gt; b</code></td><td>Linha nula fica fora dos dois lados</td></tr>
+<tr><td><code>in (1, 2, 3)</code></td><td><code>= 1 or = 2 or = 3</code></td><td>Lista vazia é erro de sintaxe</td></tr>
+<tr><td><code>in (select …)</code></td><td><code>= any (select …)</code></td><td>Se a subconsulta devolver nulo, o <code>not in</code> quebra</td></tr>
+<tr><td><code>not in (…)</code></td><td><code>&lt;&gt; all (…)</code></td><td>Um nulo na lista zera o resultado</td></tr>
+<tr><td><code>(a, b) in ((1, 2), (3, 4))</code></td><td><code>(a = 1 and b = 2) or (a = 3 and b = 4)</code></td><td>Os pares têm de ter a mesma quantidade de colunas</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Armadilhas: o sintoma e o conserto</caption>
+<thead><tr><th>Sintoma</th><th>Causa</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td>Intervalo sempre vazio</td><td>Pontas invertidas</td><td>Ordenar antes de montar a consulta</td></tr>
+<tr><td>Falta o último dia do período</td><td>Coluna com hora e literal só com data</td><td><code>&gt;= início and &lt; dia seguinte</code></td></tr>
+<tr><td><code>not in</code> devolve zero linhas</td><td><code>NULL</code> na lista</td><td><code>is not null</code>, <code>is null or</code> ou <code>not exists</code></td></tr>
+<tr><td><code>invalid input syntax for type numeric</code></td><td>Texto com vírgula decimal ou palavra no lugar de número</td><td>Número sem aspas, ponto decimal</td></tr>
+<tr><td>Lista com mil valores ficou lenta</td><td><code>IN</code> gigante montado à mão</td><td>Subconsulta, <code>= any (array)</code> ou tabela temporária</td></tr>
+<tr><td>Resultado fora de ordem</td><td><code>BETWEEN</code> e <code>IN</code> não ordenam</td><td><code>order by</code> explícito</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A Ana quer os pedidos com total entre dez e trinta reais — os dois que ela sabe que existem, o de 24,90
+e o de 12,00. A consulta já está quase pronta; falta o número que fecha o intervalo. Use o atalho, não a
+forma longa: o exercício é justamente para fixar o formato.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a consulta</p>
+<div class="ex-code">select id, total from pedidos
+where total between 10 and <input data-answer="30">
+order by id;</div>
+<p class="ex-dica">Dica: é o limite de cima, sem aspas e sem cifrão. Se você inverter os dois números, a
+consulta não dá erro — devolve zero linhas, e a Ana perde o relatório do dia.</p>
+</div>
+
+<p>Depois de completar, vale experimentar duas coisas no painel: trocar o <code>between</code> pela forma
+longa <code>total &gt;= 10 and total &lt;= 30</code> e conferir que a saída é idêntica; e rodar
+<code>select 2 not in (1, null)</code> para ver a célula vazia com os próprios olhos. Ver o nulo acontecer
+uma vez vale mais do que ler sobre ele três vezes.</p>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p><code>BETWEEN</code> é um par de comparações com as duas pontas incluídas, e <code>IN</code> é uma
+lista de igualdades ligadas por <code>OR</code>. Os dois são açúcar sintático: não mudam o plano, não
+ordenam nada e não perdoam pontas invertidas. Com números, o <code>BETWEEN</code> é seguro; com data e
+hora, ele engana, porque o literal sem hora vira meia-noite e o dia inteiro fica de fora — use
+<code>&gt;=</code> e <code>&lt;</code> com o dia seguinte. O <code>IN</code> aceita subconsulta e pares de
+valores, e o <code>NOT IN</code> tem um calcanhar de Aquiles chamado <code>NULL</code>: um único nulo na
+lista faz a resposta virar desconhecida e o filtro descartar tudo. Na próxima aula é justamente esse
+personagem que ganha o palco: o <code>NULL</code> nas consultas, com <code>COALESCE</code>,
+<code>NULLIF</code> e a diferença entre <code>count(*)</code> e <code>count(coluna)</code>.</p>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. O que <code>where preco between 10 and 5</code>
+devolve?</p>
+<label><input type="radio" name="q1"> zero linhas, sem mensagem de erro</label>
+<label><input type="radio" name="q1"> todos os produtos, porque o banco ordena as pontas</label>
+<label><input type="radio" name="q1"> um erro de sintaxe</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">2. Por que <code>feito_em between '2026-11-20' and
+'2026-11-23'</code> deixa o pedido das 08:05 do dia 23 de fora?</p>
+<label><input type="radio" name="q2"> porque o <code>between</code> nunca inclui o último dia</label>
+<label><input type="radio" name="q2"> porque o literal sem hora vira meia-noite do dia 23, e 08:05 é maior que isso</label>
+<label><input type="radio" name="q2"> porque a coluna está com o fuso errado</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">3. A consulta <code>where cidade not in ('Campinas',
+null)</code> devolve o quê?</p>
+<label><input type="radio" name="q3"> todos os clientes que não são de Campinas</label>
+<label><input type="radio" name="q3"> um erro, porque <code>null</code> não pode entrar numa lista</label>
+<label><input type="radio" name="q3"> zero linhas: a comparação com o nulo vira desconhecida e nenhuma linha passa</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p><code>BETWEEN a AND b</code> equivale a <code>&gt;= a AND &lt;= b</code>: as duas pontas entram, e a
+ordem importa — invertidas, o resultado é vazio sem erro. <code>NOT BETWEEN</code> é
+<code>&lt; a OR &gt; b</code>. Com colunas que têm hora, o literal só com data vira meia-noite, e o
+relatório perde o último dia; o intervalo semifechado <code>&gt;= início AND &lt; dia seguinte</code>
+resolve e continua usando índice. <code>IN</code> é uma lista de igualdades: aceita valores soltos, pares
+entre parênteses e subconsultas. <code>NOT IN</code> com um <code>NULL</code> na lista devolve zero linhas,
+porque a comparação vira desconhecida; filtre o nulo na origem, trate com <code>is null or</code> ou troque
+por <code>NOT EXISTS</code>. Nenhum dos dois atalhos ordena o resultado — isso continua sendo trabalho do
+<code>ORDER BY</code>. A próxima aula é sobre o <code>NULL</code> nas consultas.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

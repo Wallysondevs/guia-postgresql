@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Segurança de dados | Guia PostgreSQL</title>
+<meta name="description" content="Segurança de dados no PostgreSQL: privilégios por coluna, row level security com policy, view que mascara o e-mail e o que a criptografia em repouso protege.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Segurança de dados</span></h1>
+<p class="intro">A Ana contratou uma atendente para o balcão e deu a ela um login no sistema. Duas semanas
+depois, percebeu que a moça conseguia ver o e-mail de todas as clientes — e que o relatório do contador
+trazia telefones que ninguém precisava ali. Nesta aula ela aprende a fechar o banco por dentro: permissão
+por coluna, política de linha e uma view que mostra só o que precisa ser visto.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>As camadas da segurança: acesso, visibilidade, repouso e backup.</li>
+  <li>Como dar permissão em colunas escolhidas e por que o <code>select *</code> passa a falhar.</li>
+  <li>Row level security: cada sessão vê só as linhas que a política permite.</li>
+  <li>Como escrever uma <code>policy</code> e o que <code>force</code> muda (e não muda).</li>
+  <li>A view como máscara: mostrar o domínio do e-mail sem mostrar a pessoa.</li>
+  <li>O que “criptografia em repouso” resolve — e o que ela não resolve.</li>
+  <li>Qual é o dado sensível da padaria e o que fazer com ele.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o e-mail que ninguém precisava ver</h2>
+
+<p>O sistema da padaria tem uma tabela de clientes com nome, e-mail, cidade e a data do cadastro. A
+atendente precisa de duas dessas informações para trabalhar: o nome, para chamar a cliente, e a cidade,
+para saber se a entrega é no mesmo bairro. O e-mail não serve para nada no balcão — mas estava lá, na tela,
+porque o programa fazia <code>select * from clientes</code> e o banco entregava tudo o que existia.</p>
+
+<p>O erro não é do programa: é do banco, que estava configurado para entregar tudo. Enquanto só a Ana usava
+o sistema, isso não era problema — ela é a dona do negócio e vê tudo. A partir do momento em que outra
+pessoa entra, cada informação precisa de uma decisão: quem pode ler, quem pode alterar, e o que acontece
+quando alguém tenta ler o que não pode. É esse conjunto de decisões que se chama segurança de dados.</p>
+
+<h2>2. As camadas: não existe uma só</h2>
+
+<p>Segurança de dados não é uma tranca, é uma escada. Na base, o login: sem usuário e senha válidos, ninguém
+entra. Acima, o privilégio: o que aquele usuário pode fazer em cada objeto. Depois, a visibilidade: mesmo
+com permissão na tabela, quais linhas aquela sessão enxerga. E, por fora de tudo, o repouso: o que acontece
+com o dado quando ele está parado no disco e no backup. Cada degrau protege de uma coisa diferente, e pular
+um deles não é compensado pelos outros.</p>
+
+<dl class="anatomy">
+<dt>role</dt>
+<dd>Um usuário ou um grupo de usuários do banco, criado com <code>create role</code>. É a identidade usada
+nas permissões.</dd>
+<dt>privilégio</dt>
+<dd>O direito de fazer algo num objeto: <code>select</code>, <code>insert</code>, <code>update</code>,
+<code>delete</code>. Concedido com <code>grant</code> e retirado com <code>revoke</code>.</dd>
+<dt>permissão por coluna</dt>
+<dd>Permissão que vale só para colunas escolhidas: <code>grant select (nome, cidade) on clientes</code>.
+Quem não tem a coluna não consegue lê-la.</dd>
+<dt>row level security (RLS)</dt>
+<dd>O recurso que filtra <em>linhas</em> por sessão: a tabela tem tudo, e cada usuário vê o subconjunto que
+a política permite.</dd>
+<dt>policy</dt>
+<dd>A regra do RLS, escrita com uma expressão SQL: <code>using (cliente_id = 1)</code>. Sem política, com
+RLS ligado, ninguém vê nada.</dd>
+<dt>criptografia em repouso</dt>
+<dd>Guardar o arquivo do banco e o backup cifrados, para que o dado não seja legível fora do servidor
+ligado.</dd>
+</dl>
+
+<p>A tabela abaixo resume onde o dado vaza e qual camada responde por cada caso — vale guardar, porque a
+maioria dos incidentes nasce de uma linha esquecida:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Onde o dado vaza, e quem responde</caption>
+<thead><tr><th>O vazamento</th><th>Camada que resolve</th><th>Não resolve</th></tr></thead>
+<tbody>
+<tr><td>Atendente lê e-mail de todas as clientes</td><td>Permissão por coluna ou view com máscara</td><td>Senha forte da atendente</td></tr>
+<tr><td>Atendente vê os pedidos de outros clientes</td><td>Row level security com <code>policy</code></td><td>Permissão por coluna</td></tr>
+<tr><td>Backup copiado para um pen drive</td><td>Criptografia em repouso e do backup</td><td>RLS e <code>grant</code></td></tr>
+<tr><td>Senha do sistema guardada em texto</td><td>Hash (<code>scram-sha-256</code>)</td><td>Permissão de tabela</td></tr>
+<tr><td>Tráfego espiado na rede da loja</td><td>TLS na conexão (<code>ssl = on</code>)</td><td>Criptografia do disco</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>3. Permissão por coluna: dar só o que serve</h2>
+
+<p>O primeiro degrau que a Ana precisa subir é o mais simples. Em vez de dar <code>select</code> na tabela
+inteira, ela dá <code>select</code> nas colunas que o balcão usa. A atendente continua lendo as clientes —
+mas só o nome e a cidade. O e-mail deixa de existir para ela, e o programa que faz
+<code>select *</code> passa a receber um erro em vez de dados.</p>
+
+<div class="trypg" data-goal="erro:permission denied for table clientes">
+  <p class="try-task">Dê à <code>atendente</code> acesso apenas ao nome e à cidade das clientes. A consulta
+  que pede o e-mail tem de ser recusada com <code>permission denied</code>, e a que pede só as duas colunas
+  permitidas tem de continuar funcionando.</p>
+<pre class="sql">create role atendente;
+
+grant usage on schema public
+  to atendente;
+
+grant select on clientes
+  to atendente;
+
+set role atendente;
+
+select nome, email, cidade
+from clientes;
+
+reset role;
+</pre>
+<pre class="out">
+CREATE TABLE
+GRANT
+GRANT
+SET
+nome | email          | cidade
+-----+----------------+----------
+Ana  | ana@loja.test  | São Paulo
+Bia  | bia@loja.test  | Campinas
+Caio | caio@loja.test | São Paulo
+(3 rows)
+RESET
+</pre>
+<pre class="solucao">create role atendente;
+
+grant usage on schema public
+  to atendente;
+
+grant select (nome, cidade)
+  on clientes to atendente;
+
+set role atendente;
+
+select nome, cidade from clientes;
+
+select nome, email, cidade
+from clientes;
+
+reset role;
+</pre>
+</div>
+
+<p>Repare no <code>grant usage on schema public</code>: sem ele, a atendente não consegue nem resolver o
+nome da tabela, e o erro é enganoso — <code>relation "clientes" does not exist</code>, como se a tabela não
+existisse. Ela existe; falta a permissão de <em>entrar no schema</em>, que é separada da permissão de ler a
+tabela. É um dos erros mais confusos do PostgreSQL e vale reconhecer: quando o objeto “não existe” para um
+usuário e existe para outro, procure <code>usage</code> antes de procurar o nome.</p>
+
+<p>O <code>set role atendente</code> é o jeito de testar sem sair da sessão: dali em diante você é a
+atendente — e só volta a ser você com <code>reset role;</code>, que é a última linha da caixa e não é
+enfeite. Sem esse <code>reset</code>, a sessão continua como a atendente e os comandos seguintes herdam as
+permissões dela, o que rende confusão do tipo “deu erro agora e antes funcionava”.</p>
+
+<p>O fim da caixa mostra o efeito colateral que surpreende: a primeira consulta, que pede só nome e cidade,
+devolve três linhas; a segunda, que pede o <code>email</code> junto, é recusada por inteiro com
+<code>ERROR: permission denied for table clientes</code>. Não é a coluna que falha — a consulta toda é
+recusada. E o mesmo vale para o <code>select *</code>: como o asterisco inclui o <code>email</code>, ele
+passa a falhar no dia em que a coluna for protegida. Todo programa que use <code>select *</code> em tabela
+com dado pessoal quebra nesse dia, e isso é um argumento a favor de escrever as colunas por nome desde o
+começo.</p>
+
+<p>Para conferir as permissões sem adivinhar, o banco tem funções próprias e uma view do padrão SQL. A saída
+abaixo é do próprio painel, depois de rodar a solução da caixa:</p>
+
+<pre class="term">grantee   | column_name | privilege_type
+----------+-------------+---------------
+atendente | cidade      | SELECT
+atendente | nome        | SELECT
+(2 rows)
+
+email | nome
+------+------
+f     | t
+(1 row)</pre>
+
+<p>A primeira consulta é
+<code>select grantee, column_name, privilege_type from information_schema.column_privileges where table_name = 'clientes'</code>;
+a segunda é <code>select has_column_privilege('atendente','clientes','email','select')</code> e a mesma
+coisa para <code>nome</code>. O resultado <code>f | t</code> diz, em duas letras: sem acesso ao e-mail, com
+acesso ao nome. Use <code>has_column_privilege</code> em teste automatizado — é mais legível do que ler a
+view.</p>
+
+<h2>4. Row level security: a linha certa para cada sessão</h2>
+
+<p>Permissão por coluna resolve “quais campos”. O problema seguinte é “quais linhas”. A atendente precisa
+ver os pedidos — mas só os do cliente que está na frente dela, não os da padaria inteira. Não dá para
+resolver isso com <code>grant</code>: a permissão é por objeto, não por conteúdo. A resposta é o
+<strong>row level security</strong>, que liga um filtro invisível em toda consulta à tabela.</p>
+
+<div class="trypg" data-goal="texto:(2 rows)">
+  <p class="try-task">Faça o <code>entregador</code> enxergar somente os pedidos do cliente 1. Com a política
+  ligada, a consulta de pedidos tem de devolver 2 linhas em vez das 4 da tabela.</p>
+<pre class="sql">create role entregador;
+
+grant usage on schema public
+  to entregador;
+
+grant select on pedidos
+  to entregador;
+
+set role entregador;
+
+select id, total from pedidos
+order by id;
+
+reset role;
+</pre>
+<pre class="out">
+CREATE TABLE
+GRANT
+GRANT
+SET
+id | total
+---+------
+ 1 | 24.90
+ 2 | 12.00
+ 3 | 37.00
+ 4 |  9.90
+(4 rows)
+RESET
+</pre>
+<pre class="solucao">create role entregador;
+
+grant usage on schema public
+  to entregador;
+
+grant select on pedidos
+  to entregador;
+
+alter table pedidos
+  enable row level security;
+
+create policy vejo_o_meu
+  on pedidos
+  using (cliente_id = 1);
+
+set role entregador;
+
+select id, total from pedidos
+order by id;
+
+reset role;
+</pre>
+</div>
+
+<p>Sem a política, o entregador vê as quatro linhas: o <code>grant</code> deu a ele a tabela inteira. Com o
+RLS ligado e a política <code>using (cliente_id = 1)</code>, a mesma consulta devolve duas. O filtro não
+está na consulta — está na tabela, e vale para toda consulta que aquela sessão fizer, inclusive as que você
+esquecer de revisar. É essa a força do recurso: não depende de o programador lembrar.</p>
+
+<p>Três detalhes que decidem se o RLS vai funcionar na prática. O primeiro: <strong>ligar o RLS sem criar
+política não libera nada</strong> — a tabela passa a devolver zero linhas para todos os que não são donos
+dela. O segundo: o RLS não substitui o <code>grant</code>. A política filtra linhas, e a permissão decide se
+a sessão pode tocar na tabela; sem as duas coisas, não há acesso. O terceiro: o <strong>dono da tabela
+ignora as políticas</strong>, por desenho — ele é quem administra. Para obrigar o dono a obedecer existe
+<code>alter table … force row level security</code>, mas nem isso vale para superusuário: superusuário
+ignora RLS sempre. No painel do guia a conexão é de superusuário, e é por isso que o teste do efeito se faz
+com <code>set role</code>, como na caixa.</p>
+
+<p>Quem escreve política costuma precisar das duas cláusulas. <code>using</code> decide quais linhas
+existentes podem ser lidas (e alteradas ou apagadas). <code>with check</code> decide o que pode ser
+<em>gravado</em>: sem ela, um <code>insert</code> pode criar uma linha que a própria sessão não veria
+depois. Quando as duas expressões são a mesma, basta <code>using</code> e o PostgreSQL usa a mesma regra
+para escrita. E há a forma por comando, quando as regras diferem:
+<code>create policy so_leitura on pedidos for select using (…)</code>, ou
+<code>for insert with check (…)</code>.</p>
+
+<h2>5. A view como máscara</h2>
+
+<p>Nem tudo se resolve escondendo a coluna inteira. No caso da Ana, o balcão às vezes precisa confirmar o
+e-mail da cliente — “é este mesmo?” — sem que o conferente saia da loja com a lista de endereços. A solução
+elegante é uma <strong>view</strong> que mostra o e-mail mascarado: o domínio aparece, a pessoa não.</p>
+
+<div class="trypg" data-goal="texto:***@loja.test">
+  <p class="try-task">Crie a view <code>clientes_publico</code> com id, nome, cidade e o e-mail mascarado no
+  formato <code>***@dominio</code>, dê acesso a ela para o <code>conferente</code> e confira o que ele
+  vê.</p>
+<pre class="sql">create role conferente;
+
+grant usage on schema public
+  to conferente;
+
+create view clientes_publico as
+select id, nome, cidade, email
+from clientes;
+
+grant select on clientes_publico
+  to conferente;
+
+set role conferente;
+
+select * from clientes_publico
+order by id;
+
+reset role;
+</pre>
+<pre class="out">
+ERROR:  role "conferente" already exists
+GRANT
+CREATE TABLE
+GRANT
+SET
+id | nome | cidade    | email
+---+------+-----------+---------------
+ 1 | Ana  | São Paulo | ana@loja.test
+ 2 | Bia  | Campinas  | bia@loja.test
+ 3 | Caio | São Paulo | caio@loja.test
+(3 rows)
+RESET
+</pre>
+<pre class="solucao">create role conferente;
+
+grant usage on schema public
+  to conferente;
+
+create view clientes_publico as
+select id, nome, cidade,
+       '***@' ||
+         split_part(email, '@', 2)
+         as email
+from clientes;
+
+grant select on clientes_publico
+  to conferente;
+
+set role conferente;
+
+select * from clientes_publico
+order by id;
+
+reset role;
+</pre>
+</div>
+
+<p>O que a view faz é guardar uma consulta com nome. O <code>split_part(email, '@', 2)</code> pega o pedaço
+depois do arroba — o domínio —, e o <code>'***@' ||</code> cola o texto na frente. O resultado,
+<code>***@loja.test</code>, confirma “é do domínio loja.test” sem revelar <code>ana</code>,
+<code>bia</code> ou <code>caio</code>.</p>
+
+<p>A vantagem sobre a permissão por coluna é que a view <em>pode</em> ser concedida inteira: o conferente pode
+rodar <code>select * from clientes_publico</code> sem quebrar, porque o <code>*</code> ali já é a lista
+mascarada. A desvantagem é a manutenção: quem alterar a view pode reintroduzir a coluna crua sem que
+ninguém perceba, e um teste automatizado que confira o <code>select *</code> é a única defesa confiável. Uma
+regra prática que funciona bem: dê à aplicação acesso só a views, e mantenha as tabelas com dados pessoais
+fora do alcance dela.</p>
+
+<h2>6. Criptografia em repouso: o que ela protege</h2>
+
+<p>As três camadas acima controlam quem <em>vê</em> pela conexão do banco. Falta a camada que quase todo
+mundo esquece: o dado parado no disco. Um backup do banco copiado para um pen drive, um HD descartado sem
+apagar, um snapshot de máquina virtual esquecido — em todos esses casos o RLS e o <code>grant</code> não
+fazem diferença nenhuma, porque o invasor não passa pelo banco: ele lê o arquivo.</p>
+
+<p>É para isso que existe a criptografia em repouso: o arquivo do banco (ou o volume em que ele mora) fica
+cifrado, e sem a chave o conteúdo é ruído. A chave fica com o serviço de nuvem, com o sistema operacional ou
+com um cofre de senhas — nunca junto do arquivo. Vale entender o que ela cobre e o que não cobre:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Criptografia em repouso: alcance</caption>
+<thead><tr><th>Protege contra</th><th>Não protege contra</th></tr></thead>
+<tbody>
+<tr><td>Disco ou backup roubado</td><td>Usuário logado com <code>select</code> na tabela</td></tr>
+<tr><td>HD descartado sem apagar</td><td>Programa com a senha do banco no código</td></tr>
+<tr><td>Snapshot de máquina vazado</td><td>Consulta mal escrita que mostra o que não devia</td></tr>
+<tr><td>Rede de armazenamento comprometida</td><td>Administrador do banco, que tem a chave</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>O mesmo raciocínio vale para o caminho entre o programa e o banco. Numa conexão sem TLS, o que trafega
+pode ser lido por quem estiver na mesma rede — e a rede da loja é a rede da loja. O painel do guia mostra a
+configuração dele, e nela o TLS está desligado porque não há rede:</p>
+
+<pre class="term">ssl
+---
+off
+(1 row)</pre>
+
+<p>Num servidor de produção, o esperado é <code>ssl = on</code> com certificado válido, e a aplicação
+conectada com <code>sslmode=require</code> (ou <code>verify-full</code>, que também confere o nome do
+servidor). Vale a honestidade: <code>off</code> aqui não é recomendação, é o retrato de um banco embutido
+que roda dentro da página, sem rede e sem senha.</p>
+
+<p>E uma última camada que o banco já faz por você: a senha dos usuários é guardada como hash
+<code>scram-sha-256</code>, nunca em texto. O que ele <em>não</em> faz sozinho é cifrar uma coluna
+específica — para isso existem funções como <code>pgp_sym_encrypt</code>, da extensão
+<code>pgcrypto</code>. Cifrar uma coluna parece tentador e cobra caro: a coluna cifrada não aceita
+<code>like</code>, não ordena e não indexa como texto, e a chave passa a morar dentro da consulta. Na
+maioria dos casos, o caminho é proteger a coluna com as camadas anteriores e cifrar o disco e o
+backup.</p>
+
+<h2>7. O dado sensível da padaria</h2>
+
+<p>Segurança de dados começa com uma lista, não com um comando. A Ana precisa saber o que, na base dela, é
+sensível: o que identifica uma pessoa, o que revela hábito e o que, se vazar, cria um problema real para
+alguém. Numa padaria, a lista é curta e clara:</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>O dado sensível e o tratamento</caption>
+<thead><tr><th>Dado</th><th>Por que é sensível</th><th>O que fazer</th></tr></thead>
+<tbody>
+<tr><td>E-mail e telefone</td><td>Identificam a pessoa e servem para golpe</td><td>Permissão por coluna ou view mascarada</td></tr>
+<tr><td>Endereço de entrega</td><td>Diz onde a pessoa mora</td><td>Só o setor de entrega; RLS por região, se preciso</td></tr>
+<tr><td>Histórico de compras</td><td>Revela hábito e condição</td><td>Relatórios agregados, sem nome</td></tr>
+<tr><td>Senha do sistema</td><td>Dá acesso a tudo</td><td>Hash no banco; nunca em texto nem em planilha</td></tr>
+<tr><td>Dados de cartão</td><td>Prejuízo direto</td><td>Não guardar: deixar com o meio de pagamento</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A última linha é a mais importante e a mais ignorada. O princípio se chama minimização: <strong>não
+guarde o que você não precisa</strong>. Se o sistema não usa o número do cartão para nada depois da
+autorização, guardá-lo é criar um risco sem contrapartida. O mesmo vale para o CPF na nota, para o telefone
+no cadastro e para o campo “observações” que alguém um dia encheu de anotação pessoal: cada coluna a mais é
+uma coluna que pode vazar.</p>
+
+<p>Um exercício que vale a tarde: liste as colunas que a operação realmente usa, marque as que identificam
+pessoas, e dê a cada grupo de usuários o mínimo necessário. A atendente precisa de nome e cidade. O setor de
+entrega precisa de endereço e telefone. O contador precisa de total e data, sem nome. A Ana precisa de tudo
+— e é justamente por isso que ela deve usar um login diferente do login do site: se o site for invadido, o
+invasor herda as permissões dele, não as dela.</p>
+
+<h2>8. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório semanal quebrou depois da mudança</p>
+<p>A equipe protegeu a coluna de e-mail e, na segunda-feira, o relatório do contador parou com
+<code>permission denied for table clientes</code>. O relatório usava <code>select *</code>. O conserto não é
+voltar atrás na permissão: é reescrever o relatório listando as colunas que ele realmente usa — e, se ele
+precisa de e-mail, dar a permissão à role do contador, que é outra. Foi a consulta preguiçosa que quebrou,
+não a segurança.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O RLS não filtrava nada para a aplicação</p>
+<p>A equipe ligou o RLS, criou a política e testou com o usuário de testes: funcionou. Em produção, o sistema
+continuou vendo tudo — porque a aplicação conectava como <strong>dono</strong> da tabela, e o dono ignora
+políticas. A correção é ter uma role própria para a aplicação, sem ser dona de nada, e conceder só os
+privilégios necessários. Se for inevitável usar o dono,
+<code>alter table … force row level security</code> resolve — mas só para donos de verdade: superusuário
+continua ignorando.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O backup vazou com os dados intactos</p>
+<p>A empresa fez tudo certo no banco: permissões, políticas, views. Um dia, um notebook com um dump do banco
+foi roubado. O RLS não estava no arquivo — o arquivo tem as tabelas inteiras. A lição: as camadas protegem
+o acesso pela conexão, e o backup precisa da camada de repouso. Guarde dumps cifrados, apague o que não
+precisa mais e trate o arquivo de backup como você trata o servidor: ele é o servidor, congelado.</p>
+</div>
+
+<h2>9. O que o banco não decide por você</h2>
+
+<p>Vale fechar a parte conceitual com o que nenhum comando resolve. Quem tem acesso ao quê é uma decisão de
+negócio, não de SQL: o banco executa o que você mandar. Se a atendente precisa do e-mail para avisar que o
+pão saiu, nenhuma permissão vai adivinhar isso — a decisão é da Ana, e ela precisa estar escrita em algum
+lugar, não na cabeça de quem programou.</p>
+
+<p>Também não há comando que impeça alguém com a senha certa de fazer besteira. O banco registra o que
+aconteceu, se as consultas estiverem no log; ele não impede o erro humano. Por isso as três perguntas que
+valem antes de qualquer <code>grant</code>: quem precisa dessa informação para trabalhar, o que acontece se
+essa pessoa virar ex-funcionária, e como você descobre, depois, quem leu o quê. As três têm resposta no
+banco — role por função, <code>revoke</code> na saída, e log de auditoria — mas a decisão de desenhar assim
+é sua.</p>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. O que <code>grant select (nome, cidade) on clientes to
+atendente</code> provoca num <code>select * from clientes</code> feito pela atendente?</p>
+<label><input type="radio" name="q1"> devolve só as duas colunas permitidas, sem erro</label>
+<label><input type="radio" name="q1"> devolve todas as colunas, mas com o e-mail em branco</label>
+<label><input type="radio" name="q1"> é recusado com <code>permission denied for table clientes</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. O que a política <code>using (cliente_id = 1)</code> faz
+com o RLS ligado?</p>
+<label><input type="radio" name="q2"> cada sessão só vê (e altera) as linhas em que <code>cliente_id = 1</code></label>
+<label><input type="radio" name="q2"> apaga as linhas dos outros clientes da tabela</label>
+<label><input type="radio" name="q2"> esconde a coluna <code>cliente_id</code> de quem consulta</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Contra o que a criptografia em repouso protege?</p>
+<label><input type="radio" name="q3"> contra um usuário logado que tem <code>select</code> na tabela</label>
+<label><input type="radio" name="q3"> contra o disco ou o backup do banco ser lido fora do servidor</label>
+<label><input type="radio" name="q3"> contra uma consulta com <code>select *</code> mostrar colunas demais</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<p>A Ana já criou a política da tabela de pedidos; falta ligar o recurso na tabela. Complete o comando.</p>
+<div class="ex-code">alter table pedidos
+  <input data-answer="enable" placeholder="..."> row level security;</div>
+<p class="ex-dica">Dica: seis letras, em inglês. O contrário é <code>disable</code>, e você vai encontrá-lo
+em receitas de blog justamente quando alguém quer “resolver” um problema de RLS desligando tudo.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Segurança de dados é uma escada de camadas. O <code>grant</code> decide o que cada role pode fazer em
+cada objeto, e a forma por coluna — <code>grant select (nome, cidade)</code> — é o jeito mais direto de
+esconder o e-mail; o preço é que <code>select *</code> passa a falhar por inteiro. O RLS filtra
+<strong>linhas</strong>: com <code>alter table … enable row level security</code> e uma
+<code>policy</code> com <code>using (cliente_id = 1)</code>, a mesma tabela mostra 4 linhas para o dono e 2
+para a atendente. O RLS não substitui o <code>grant</code>, e o dono da tabela (e o superusuário) ignora as
+políticas.</p>
+
+<p>A view é a terceira ferramenta: uma consulta com nome que pode ser concedida inteira e que, com
+<code>split_part</code> e <code>||</code>, mostra <code>***@loja.test</code> em vez do endereço completo.
+Nenhuma dessas camadas protege o arquivo do banco — para isso existe a criptografia em repouso, que também é
+a única defesa do backup, e o TLS, que protege o caminho entre o programa e o servidor.</p>
+
+<p>E o começo de tudo não é comando, é lista: o que é sensível, quem precisa ver, e o que a padaria pode
+simplesmente não guardar. Com isso, a última pergunta da aula fica para você: o seu banco hoje entrega o
+e-mail de todas as clientes para quem faz <code>select *</code>? Se a resposta for sim, você já sabe o
+primeiro <code>grant</code> a escrever.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

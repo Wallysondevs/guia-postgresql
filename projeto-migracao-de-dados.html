@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Migração de dados | Guia PostgreSQL</title>
+<meta name="description" content="Projeto guiado: importar o caderno sujo da padaria, limpar com btrim, regexp_replace, replace e to_date, e carregar no esquema novo sem perder nenhuma linha.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Migração de <span class="hl">dados</span></h1>
+<p class="intro">A Ana digitalizou o caderno de clientes: uma planilha com quatro linhas virada em
+tabela. Está tudo lá — mas do jeito que o ser humano escreve, não do jeito que o banco entende. Nome com
+espaço sobrando, telefone com parênteses, cidade em maiúscula, e-mail com letra grande, dinheiro como
+&quot;R$ 24,90&quot; e data como &quot;20/11/2026&quot;. Neste projeto ela transforma esse material em
+dado de verdade: tudo em colunas com tipo certo, sem perder nenhuma linha e sem duplicar cliente.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que a tabela antiga é toda <code>text</code> e o que isso esconde.</li>
+  <li>Como limpar texto com <code>btrim</code>, <code>lower</code>, <code>regexp_replace</code> e
+  <code>replace</code>.</li>
+  <li>Como converter &quot;20/11/2026&quot; em data com <code>to_date</code>.</li>
+  <li>Como carregar com <code>insert … select</code> e converter tipos com <code>::</code>.</li>
+  <li>Como não duplicar cliente usando <code>on conflict do nothing</code>.</li>
+  <li>Como provar, com uma consulta, que nenhuma linha ficou para trás.</li>
+</ul>
+</div>
+
+<h2>1. O que você vai construir</h2>
+
+<p>Uma migração em três camadas. Na primeira, duas tabelas: <code>caderno_antigo</code>, que é o retrato
+fiel da planilha (tudo texto, tudo solto, nada obrigatório) e <code>vendas_novo</code>, que é o destino —
+com <code>numeric</code> para dinheiro, <code>date</code> para data, e as regras que o dado bom precisa
+cumprir. Na segunda camada, a limpeza: um <code>update</code> que arruma cada coluna no lugar. Na
+terceira, a mudança de casa: um <code>insert … select</code> que leva as linhas limpas para a tabela
+nova.</p>
+
+<p>O resultado tem de ser três clientes na tabela nova, quatro linhas no caderno e zero linhas perdidas.
+Parece pouco — quatro linhas —, mas o raciocínio é idêntico ao de uma migração de quatro milhões: copiar,
+limpar, carregar e conferir. Quem aprende com quatro linhas não se assusta com quatro milhões; quem
+aprende só na teoria se assusta nos dois casos.</p>
+
+<p>Cada caixa começa do banco vazio, então a tabela antiga é recriada a cada rodada. Isso é de propósito:
+migração se testa muitas vezes, sempre do mesmo ponto de partida. E se dá errado, você roda de novo — em
+produção, é para isso que existe backup, como você vai ver.</p>
+
+<h2>2. O problema da padaria</h2>
+
+<p>O caderno de clientes da Ana tem quatro linhas escritas ao longo de dois anos. A primeira linha é a
+dona de casa que compra todo dia; a terceira é a mesma pessoa, escrita de novo quando ela passou a
+encomendar bolo. Duas linhas, uma cliente. Se a Ana jogar isso no banco do jeito que está, ela vai
+mandar dois e-mails de promoção para a mesma pessoa — ou, pior, vai cobrar duas vezes no sistema de
+fiado.</p>
+
+<p>O segundo problema é o tipo. Na planilha, tudo é texto — inclusive o valor e a data. O banco não
+reclama de guardar &quot;R$ 24,90&quot; numa coluna de texto: para ele, é uma frase. O problema aparece
+quando alguém pede a soma: <code>sum()</code> em cima de texto não soma nada, e a ordenação põe
+&quot;9,90&quot; depois de &quot;24,90&quot;, porque texto é comparado letra por letra. Guardar número
+como texto é guardar a aparência do número, não o número.</p>
+
+<p>O terceiro problema é a inconsistência. &quot;São Paulo&quot;, &quot;são paulo&quot; e &quot;SAO
+PAULO&quot; são a mesma cidade para quem mora lá e três cidades diferentes para o banco. Isso não é
+preciosismo: é o que faz um relatório por cidade devolver três linhas em vez de uma. Migração de dados é,
+na maior parte do tempo, exatamente esse trabalho de padronizar o que a vida escreveu de vários
+jeitos.</p>
+
+<p>E tem o telefone: <code>(11) 99999-0001</code> com parênteses, espaço e hífen; outro sem parênteses;
+outro em branco. Para o banco, cada formato é um valor distinto. Para o discador da padaria, todos são o
+mesmo número. Antes de carregar, alguém precisa decidir qual é o formato oficial — e a decisão da Ana foi
+simples: só os dígitos, sem máscara.</p>
+
+<h2>3. Antes de começar: as três camadas da migração</h2>
+
+<p>Migração séria nunca acontece num passo só, e o motivo é o mesmo de arrumar a casa antes de pintar: se
+você tentar converter e mover ao mesmo tempo, quando algo der errado não vai saber se o problema foi a
+limpeza ou o transporte. Por isso as três camadas, sempre nesta ordem: <strong>copiar</strong> (trazer o
+material para uma tabela de trabalho), <strong>limpar</strong> (arrumar cada coluna, conferindo linha por
+linha) e <strong>carregar</strong> (mover para o esquema novo com os tipos certos).</p>
+
+<dl class="anatomy">
+<dt>tabela legada</dt>
+<dd>A tabela que veio do sistema antigo ou da planilha. Normalmente tudo <code>text</code> e sem
+regra — o retrato do passado, não o ideal.</dd>
+<dt>tabela de destino</dt>
+<dd>A tabela nova, com os tipos e as constraints que o dado bom precisa. É para cá que as linhas
+vão.</dd>
+<dt>cast</dt>
+<dd>A conversão explícita de tipo, escrita com <code>::</code>: <code>valor::numeric</code>,
+<code>data_venda::date</code>. Sem ela, o banco não adivinha.</dd>
+<dt>normalizar</dt>
+<dd>Deixar no formato oficial: sem espaço nas pontas, minúsculo, só dígitos, data no padrão
+internacional.</dd>
+<dt>deduplicar</dt>
+<dd>Garantir que a mesma pessoa não entre duas vezes. O critério é uma coluna única — aqui, o
+e-mail.</dd>
+<dt>reconciliar</dt>
+<dd>Comparar a origem com o destino no fim: quantas linhas havia, quantas chegaram, quantas se
+perderam. Tem de dar zero perdidas.</dd>
+</dl>
+
+<p>A ordem tem uma consequência prática que vale entender agora: limpar no lugar (com
+<code>update</code>) é bom para conferir, mas não é o que faz a migração acontecer. O que leva os dados
+de uma tabela para outra é o <code>insert … select</code>, e nele a limpeza vira expressão. Ou seja: a
+limpeza que você escreveu no <code>update</code> vai ser reescrita dentro do <code>select</code>. É
+assim que se faz na vida real — o <code>update</code> é o laboratório, o <code>select</code> é a
+produção.</p>
+
+<p>Um aviso de tamanho: com quatro linhas, tudo isso é instantâneo. Com quatro milhões, cada
+<code>update</code> desses reescreve a tabela inteira e leva horas. Por isso a migração de verdade carrega
+direto com o <code>insert … select</code> já limpo, sem passar pela fase de arrumar no lugar — é o que
+você vai fazer no passo 3. A camada de limpeza existe para aprender e para quando a origem é pequena ou
+precisa continuar utilizável durante a transição.</p>
+
+<h2>4. Passo 1 — as duas tabelas</h2>
+
+<p>Comece colocando os dois lados no papel. A legada é fiel ao que existe: sete colunas de texto, uma
+linha por linha do caderno, e o número da linha como chave para você conseguir falar de uma linha
+específica depois. O destino é o que a Ana gostaria de ter tido desde o começo: <code>nome</code>
+obrigatório, <code>email</code> único e obrigatório, <code>valor</code> numérico com <code>check</code>
+de positivo, <code>vendido_em</code> como <code>date</code>.</p>
+
+<p>A caixa do passo 1 cria as duas, mas a de destino nasceu &quot;torta&quot;: <code>valor</code> como
+texto, <code>vendido_em</code> como texto, sem as regras. Conserte os tipos e as constraints. Repare que
+a meta confere o tipo de verdade, consultando o catálogo do banco — não basta o nome da coluna estar
+certo.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="existe:tabela:caderno_antigo;;valor:select count(*) from caderno_antigo=4;;existe:tabela:vendas_novo;;existe:constraint:vendas_novo_email_key;;existe:constraint:vendas_novo_valor_check;;valor:select data_type from information_schema.columns where table_name = 'vendas_novo' and column_name = 'valor'=numeric">
+  <p class="try-task">Dê à tabela de destino os tipos e as regras que faltam: <code>valor</code> como
+  <code>numeric(8,2)</code> com <code>check (valor &gt; 0)</code>, <code>vendido_em</code> como
+  <code>date</code>, <code>email</code> único e <code>nome</code> obrigatório.</p>
+<pre class="sql">create table caderno_antigo (
+  linha int primary key,
+  nome text,
+  fone text,
+  cidade text,
+  e_mail text,
+  valor text,
+  data_venda text
+);
+
+insert into caderno_antigo values
+  (1, '  ana souza ', '(11) 99999-0001', 'são paulo', 'ANA@loja.test ', 'R$ 24,90', '20/11/2026'),
+  (2, 'bia lima', '11 98888-0002', 'Campinas', 'bia@loja.test', 'R$ 12,00', '22/11/2026'),
+  (3, 'ana souza', '(11) 99999-0001', 'são paulo', 'ana@loja.test', 'R$ 24,90', '20/11/2026'),
+  (4, 'caio', null, 'SAO PAULO', 'caio@loja.test', '9,90', '25/11/2026');
+
+create table vendas_novo (
+  id serial primary key,
+  nome text,
+  telefone text,
+  cidade text,
+  email text,
+  valor text,
+  vendido_em text
+);
+
+select * from caderno_antigo;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 4
+CREATE TABLE
+linha | nome         | fone            | cidade    | e_mail         | valor    | data_venda
+------+--------------+-----------------+-----------+----------------+----------+-----------
+    1 |   ana souza  | (11) 99999-0001 | são paulo | ANA@loja.test  | R$ 24,90 | 20/11/2026
+    2 | bia lima     | 11 98888-0002   | Campinas  | bia@loja.test  | R$ 12,00 | 22/11/2026
+    3 | ana souza    | (11) 99999-0001 | são paulo | ana@loja.test  | R$ 24,90 | 20/11/2026
+    4 | caio         |                 | SAO PAULO | caio@loja.test | 9,90     | 25/11/2026
+(4 rows)
+</pre>
+<pre class="solucao">create table caderno_antigo (
+  linha int primary key,
+  nome text,
+  fone text,
+  cidade text,
+  e_mail text,
+  valor text,
+  data_venda text
+);
+
+insert into caderno_antigo values
+  (1, '  ana souza ', '(11) 99999-0001', 'são paulo', 'ANA@loja.test ', 'R$ 24,90', '20/11/2026'),
+  (2, 'bia lima', '11 98888-0002', 'Campinas', 'bia@loja.test', 'R$ 12,00', '22/11/2026'),
+  (3, 'ana souza', '(11) 99999-0001', 'são paulo', 'ana@loja.test', 'R$ 24,90', '20/11/2026'),
+  (4, 'caio', null, 'SAO PAULO', 'caio@loja.test', '9,90', '25/11/2026');
+
+create table vendas_novo (
+  id serial primary key,
+  nome text not null,
+  telefone text,
+  cidade text,
+  email text unique not null,
+  valor numeric(8,2) not null check (valor &gt; 0),
+  vendido_em date not null
+);
+
+select * from caderno_antigo;</pre>
+</div>
+
+<p>Rodar o inicial mostra o material bruto: os espaços aparecem como espaço mesmo, e dá para ver a linha
+3 repetindo a 1 (mesma pessoa, e-mail com maiúscula). É o retrato honesto da planilha. Guarde esses
+quatro nomes de defeito, porque a limpeza vai atacá-los um por um: espaço nas pontas, maiúscula, formato
+de dinheiro e formato de data.</p>
+
+<p>No mundo real, essa primeira etapa costuma nem ser feita no banco: os dados chegam por arquivo, e
+quem joga o arquivo dentro de uma tabela é o psql, com <code>\copy</code>. O painel do guia não executa
+<code>\copy</code>, então o trecho abaixo é uma transcrição de um servidor de verdade — repare no
+<code>COPY 4</code> no fim, que é a contagem de linhas importadas:</p>
+
+<pre class="term">loja=# \copy caderno_antigo from '/home/ana/caderno.csv' with (format csv, header true)
+COPY 4
+loja=# select count(*) from caderno_antigo;
+ count
+-------
+     4
+(1 row)</pre>
+
+<h2>5. Passo 2 — limpar no lugar</h2>
+
+<p>Agora o laboratório. Cada defeito tem uma função própria, e o nome da função em inglês conta o que ela
+faz. <code>btrim</code> tira espaço das duas pontas (<em>trim</em> é aparar). <code>lower</code> deixa
+tudo minúsculo. <code>regexp_replace</code> troca tudo que casa com um padrão — perfeito para arrancar
+parênteses, espaço e hífen do telefone. <code>replace</code> troca um texto por outro, e serve para
+tirar o &quot;R$ &quot; e virar a vírgula em ponto. <code>to_date</code> lê uma data escrita em
+português e devolve data de verdade.</p>
+
+<p>O jeito de usar é sempre o mesmo: <code>update tabela set coluna = função(coluna)</code>. Nada é
+destrutivo até você mandar — e mesmo depois dá para conferir com um <code>select</code>. A caixa abaixo
+tem o caderno cru e pede a limpeza completa. Vá coluna por coluna; se errar uma, dá para rodar de novo
+que a limpeza é idempotente (limpar duas vezes dá o mesmo resultado que limpar uma).</p>
+
+<div class="trypg" data-seed="vazio" data-goal="valor:select nome from caderno_antigo where linha = 1=ana souza;;valor:select fone from caderno_antigo where linha = 1=11999990001;;valor:select e_mail from caderno_antigo where linha = 1=ana@loja.test;;valor:select valor from caderno_antigo where linha = 4=9.90;;valor:select data_venda from caderno_antigo where linha = 1=2026-11-20">
+  <p class="try-task">Limpe as colunas do caderno: nome sem espaço e minúsculo, telefone só com
+  dígitos, e-mail minúsculo e sem espaço, valor sem &quot;R$&quot; e com ponto no lugar da vírgula,
+  cidade minúscula e sem espaço, e a data no padrão <code>2026-11-20</code>.</p>
+<pre class="sql">create table caderno_antigo (
+  linha int primary key,
+  nome text,
+  fone text,
+  cidade text,
+  e_mail text,
+  valor text,
+  data_venda text
+);
+
+insert into caderno_antigo values
+  (1, '  ana souza ', '(11) 99999-0001', 'são paulo', 'ANA@loja.test ', 'R$ 24,90', '20/11/2026'),
+  (2, 'bia lima', '11 98888-0002', 'Campinas', 'bia@loja.test', 'R$ 12,00', '22/11/2026'),
+  (3, 'ana souza', '(11) 99999-0001', 'são paulo', 'ana@loja.test', 'R$ 24,90', '20/11/2026'),
+  (4, 'caio', null, 'SAO PAULO', 'caio@loja.test', '9,90', '25/11/2026');
+
+select * from caderno_antigo;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 4
+linha | nome         | fone            | cidade    | e_mail         | valor    | data_venda
+------+--------------+-----------------+-----------+----------------+----------+-----------
+    1 |   ana souza  | (11) 99999-0001 | são paulo | ANA@loja.test  | R$ 24,90 | 20/11/2026
+    2 | bia lima     | 11 98888-0002   | Campinas  | bia@loja.test  | R$ 12,00 | 22/11/2026
+    3 | ana souza    | (11) 99999-0001 | são paulo | ana@loja.test  | R$ 24,90 | 20/11/2026
+    4 | caio         |                 | SAO PAULO | caio@loja.test | 9,90     | 25/11/2026
+(4 rows)
+</pre>
+<pre class="solucao">create table caderno_antigo (
+  linha int primary key,
+  nome text,
+  fone text,
+  cidade text,
+  e_mail text,
+  valor text,
+  data_venda text
+);
+
+insert into caderno_antigo values
+  (1, '  ana souza ', '(11) 99999-0001', 'são paulo', 'ANA@loja.test ', 'R$ 24,90', '20/11/2026'),
+  (2, 'bia lima', '11 98888-0002', 'Campinas', 'bia@loja.test', 'R$ 12,00', '22/11/2026'),
+  (3, 'ana souza', '(11) 99999-0001', 'são paulo', 'ana@loja.test', 'R$ 24,90', '20/11/2026'),
+  (4, 'caio', null, 'SAO PAULO', 'caio@loja.test', '9,90', '25/11/2026');
+
+update caderno_antigo set nome = lower(btrim(nome));
+update caderno_antigo set fone = regexp_replace(fone, '[^0-9]', '', 'g');
+update caderno_antigo set cidade = lower(btrim(cidade));
+update caderno_antigo set e_mail = lower(btrim(e_mail));
+update caderno_antigo set valor = replace(replace(valor, 'R$ ', ''), ',', '.');
+update caderno_antigo
+set data_venda = to_char(to_date(data_venda, 'DD/MM/YYYY'), 'YYYY-MM-DD');
+
+select * from caderno_antigo;</pre>
+</div>
+
+<p>Três observações sobre o que você acabou de escrever. A primeira: <code>regexp_replace</code> com
+<code>'[^0-9]'</code> quer dizer &quot;tudo que não é dígito&quot;, e o <code>'g'</code> no fim manda
+trocar todas as ocorrências, não só a primeira — sem ele, o telefone vira
+<code>1199999-0001</code> e você não entende por quê. A segunda: o <code>update</code> da data grava
+texto no formato internacional, porque a coluna ainda é texto; a conversão para <code>date</code>
+acontece no carregamento, com <code>::date</code>. A terceira: a cidade da linha 4 continua
+<code>sao paulo</code>, sem acento, porque <code>lower</code> não inventa acento que não está lá. Isso é
+limite de função, não bug — e a decisão de padronizar acento é humana, não automática.</p>
+
+<h2>6. Passo 3 — mover para o esquema novo</h2>
+
+<p>Aqui é onde a migração acontece de verdade. O comando é <code>insert into destino select … from
+origem</code>: ele lê a origem, transforma na hora e grava no destino. Cada coluna do
+<code>select</code> precisa produzir o tipo da coluna de destino — e é por isso que o
+<code>::numeric</code>, o <code>::date</code> e o <code>lower</code> aparecem no caminho.</p>
+
+<p>O outro problema é a duplicata. As linhas 1 e 3 do caderno são a mesma cliente. Se você inserir as
+quatro, a terceira esbarra no <code>unique</code> do e-mail e o banco recusa o comando inteiro — nenhuma
+linha entra, e o erro fala de &quot;duplicate key&quot;. A saída elegante é
+<code>on conflict (email) do nothing</code>: &quot;se já existe cliente com esse e-mail, siga em
+frente&quot;. O resultado é <code>INSERT 0 3</code> — três linhas entraram, uma foi descartada por já
+existir.</p>
+
+<div class="trypg" data-seed="vazio" data-goal="texto:INSERT 0 3;;valor:select count(*) from vendas_novo=3;;valor:select count(*) from caderno_antigo=4;;valor:select count(*) from caderno_antigo c where not exists (select 1 from vendas_novo v where v.email = lower(btrim(c.e_mail)))=0">
+  <p class="try-task">Carregue o caderno em <code>vendas_novo</code> com os tipos convertidos e sem
+  duplicar cliente (use <code>on conflict (email) do nothing</code>). No fim, rode a consulta de
+  reconciliação: 4 linhas na origem, 3 no destino, 0 perdidas.</p>
+<pre class="sql">create table caderno_antigo (
+  linha int primary key,
+  nome text,
+  fone text,
+  cidade text,
+  e_mail text,
+  valor text,
+  data_venda text
+);
+
+insert into caderno_antigo values
+  (1, '  ana souza ', '(11) 99999-0001', 'são paulo', 'ANA@loja.test ', 'R$ 24,90', '20/11/2026'),
+  (2, 'bia lima', '11 98888-0002', 'Campinas', 'bia@loja.test', 'R$ 12,00', '22/11/2026'),
+  (3, 'ana souza', '(11) 99999-0001', 'são paulo', 'ana@loja.test', 'R$ 24,90', '20/11/2026'),
+  (4, 'caio', null, 'SAO PAULO', 'caio@loja.test', '9,90', '25/11/2026');
+
+create table vendas_novo (
+  id serial primary key,
+  nome text not null,
+  telefone text,
+  cidade text,
+  email text unique not null,
+  valor numeric(8,2) not null check (valor &gt; 0),
+  vendido_em date not null
+);
+
+insert into vendas_novo (nome, telefone, cidade, email, valor, vendido_em)
+select nome, fone, cidade, e_mail, valor, data_venda
+from caderno_antigo;
+
+select count(*) from vendas_novo;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 4
+CREATE TABLE
+ERROR:  column "valor" is of type numeric but expression is of type text
+HINT:  You will need to rewrite or cast the expression.
+LINE 2: select nome, fone, cidade, e_mail, valor, data_venda
+                                           ^
+count
+-----
+    0
+(1 row)
+</pre>
+<pre class="solucao">create table caderno_antigo (
+  linha int primary key,
+  nome text,
+  fone text,
+  cidade text,
+  e_mail text,
+  valor text,
+  data_venda text
+);
+
+insert into caderno_antigo values
+  (1, '  ana souza ', '(11) 99999-0001', 'são paulo', 'ANA@loja.test ', 'R$ 24,90', '20/11/2026'),
+  (2, 'bia lima', '11 98888-0002', 'Campinas', 'bia@loja.test', 'R$ 12,00', '22/11/2026'),
+  (3, 'ana souza', '(11) 99999-0001', 'são paulo', 'ana@loja.test', 'R$ 24,90', '20/11/2026'),
+  (4, 'caio', null, 'SAO PAULO', 'caio@loja.test', '9,90', '25/11/2026');
+
+create table vendas_novo (
+  id serial primary key,
+  nome text not null,
+  telefone text,
+  cidade text,
+  email text unique not null,
+  valor numeric(8,2) not null check (valor &gt; 0),
+  vendido_em date not null
+);
+
+insert into vendas_novo (nome, telefone, cidade, email, valor, vendido_em)
+select lower(btrim(nome)),
+       regexp_replace(fone, '[^0-9]', '', 'g'),
+       lower(btrim(cidade)),
+       lower(btrim(e_mail)),
+       replace(replace(valor, 'R$ ', ''), ',', '.')::numeric(8,2),
+       to_date(data_venda, 'DD/MM/YYYY')
+from caderno_antigo
+on conflict (email) do nothing;
+
+select * from vendas_novo order by id;
+
+select
+  (select count(*) from caderno_antigo) as linhas_no_caderno,
+  (select count(*) from vendas_novo) as clientes_no_novo,
+  (select count(*) from caderno_antigo c
+     where not exists (select 1 from vendas_novo v
+                       where v.email = lower(btrim(c.e_mail)))) as perdidas;</pre>
+</div>
+
+<p>Rodando o inicial, você vê o erro do tipo — <code>column &quot;valor&quot; is of type numeric but
+expression is of type text</code> — e a contagem em zero. O banco não converte texto em número sozinho:
+ele precisa que você diga, com <code>::</code>. Na solução, <code>INSERT 0 3</code> e três linhas no
+destino, com o telefone sem máscara e a data em formato de data.</p>
+
+<p>Repare que a solução repete a limpeza <em>dentro do select</em>, e não conta com os
+<code>update</code> do passo 2. Isso é o que eu tinha avisado: numa migração de verdade, a origem não é
+limpa no lugar — ela é lida e transformada na hora. Assim você pode rodar a migração quantas vezes
+quiser, sempre sobre o material original, sem risco de limpar duas vezes e bagunçar o que já estava
+certo.</p>
+
+<h2>7. Conferindo a migração</h2>
+
+<p>A pergunta final de toda migração é uma só: <strong>perdi alguma linha?</strong> A resposta não é
+&quot;acho que não&quot;. É uma consulta que compara a origem com o destino e conta quantas linhas da
+origem não encontraram par no destino. Se der zero, nada se perdeu. Se der qualquer outro número, você
+sabe exatamente quantas e pode investigar antes de dizer que a migração terminou.</p>
+
+<pre class="term">loja=# select (select count(*) from caderno_antigo) as linhas_no_caderno,
+loja-#        (select count(*) from vendas_novo) as clientes_no_novo,
+loja-#        (select count(*) from caderno_antigo c
+loja(#           where not exists (select 1 from vendas_novo v
+loja(#                             where v.email = lower(btrim(c.e_mail)))) as perdidas;
+ linhas_no_caderno | clientes_no_novo | perdidas
+-------------------+------------------+----------
+                 4 |                3 |        0
+(1 row)</pre>
+
+<p>Quatro linhas no caderno, três clientes no destino, zero perdidas. A diferença entre 4 e 3 não é
+perda: é a duplicata que o <code>on conflict</code> descartou, e ela está contada porque a linha 1 e a
+linha 3 têm o mesmo e-mail. Se o número de perdidas fosse 1, você saberia que uma <em>pessoa
+diferente</em> não entrou — e aí a investigação é achar qual e-mail ficou de fora.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>A reconciliação em três números</caption>
+<thead><tr><th>Medida</th><th>Consulta</th><th>Esperado</th></tr></thead>
+<tbody>
+<tr><td>linhas na origem</td><td><code>select count(*) from caderno_antigo;</code></td><td>4</td></tr>
+<tr><td>linhas no destino</td><td><code>select count(*) from vendas_novo;</code></td><td>3</td></tr>
+<tr><td>linhas perdidas</td><td>a consulta com <code>not exists</code></td><td>0</td></tr>
+<tr><td>duplicatas descartadas</td><td>origem menos destino</td><td>1</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>As funções de limpeza merecem uma tabela própria, porque você vai usar as cinco em qualquer migração
+futura. Repare que nenhuma delas &quot;adivinha&quot;: todas fazem exatamente o que o padrão manda, e por
+isso é você quem decide o padrão.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>As cinco funções da limpeza</caption>
+<thead><tr><th>Função</th><th>O que faz</th><th>Exemplo real do caderno</th></tr></thead>
+<tbody>
+<tr><td><code>btrim</code></td><td>tira espaço do começo e do fim</td><td><code>'  ana souza '</code> vira <code>'ana souza'</code></td></tr>
+<tr><td><code>lower</code></td><td>deixa tudo minúsculo</td><td><code>'ANA@loja.test '</code> vira <code>'ana@loja.test'</code></td></tr>
+<tr><td><code>regexp_replace</code></td><td>troca o que casa com o padrão</td><td><code>'(11) 99999-0001'</code> vira <code>'11999990001'</code></td></tr>
+<tr><td><code>replace</code></td><td>troca um texto exato por outro</td><td><code>'R$ 24,90'</code> vira <code>'24.90'</code></td></tr>
+<tr><td><code>to_date</code></td><td>lê data escrita e devolve data</td><td><code>'20/11/2026'</code> vira <code>2026-11-20</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<dl class="anatomy">
+<dt>número da linha</dt>
+<dd>A coluna <code>linha</code> da tabela legada. Não serve para o sistema novo, mas é o que permite
+dizer &quot;a linha 3 está repetida&quot; sem ambiguidade.</dd>
+<dt>chave da deduplicação</dt>
+<dd>O critério para dizer que duas linhas são a mesma pessoa. Aqui, o e-mail normalizado — não o
+nome, que duas pessoas podem ter igual.</dd>
+<dt>valor nulo</dt>
+<dd>A linha 4 não tem telefone. No caderno é vazio; no banco é <code>NULL</code>. Coluna opcional
+aceita, coluna obrigatória recusa.</dd>
+<dt>idempotência</dt>
+<dd>Rodar de novo dá o mesmo resultado. Limpar e migrar com <code>on conflict</code> são
+idempotentes; inserir sem proteção, não.</dd>
+</dl>
+
+<h2>8. Quando não funciona</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O texto não entra no número</p>
+<p>O primeiro erro de toda migração é esse: <code>column &quot;valor&quot; is of type numeric but
+expression is of type text</code>. A causa é tentar passar texto para uma coluna numérica sem converter.
+O conserto é dizer o tipo na hora, com <code>::numeric</code>, e antes disso limpar o texto — porque o
+próprio <code>cast</code> recusa &quot;R$ 24,90&quot; com <code>invalid input syntax for type
+numeric</code>. Limpar, depois converter. Sempre nessa ordem.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A data entra como 2026-20-11</p>
+<p>Ela usou <code>::date</code> direto em <code>'20/11/2026'</code> e o banco recusou, ou pior: leu
+errado em algum formato parecido. Data escrita por humano precisa de formato declarado:
+<code>to_date(data_venda, 'DD/MM/YYYY')</code>. E se o caderno tiver formato misturado (um dia
+<code>20/11/2026</code>, outro <code>2026-11-20</code>), você precisa de duas regras e um
+<code>case</code> — ou de uma coluna de erro que guarde as linhas que não casaram com nenhum
+formato.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A migração parou no meio</p>
+<p>Com quatro linhas, ou entra tudo, ou não entra nada: o <code>insert</code> é uma transação. Mas se
+você rodar a migração em pedaços, ou se o programa travar no meio, o destino pode ficar pela metade. É
+por isso que se confere a contagem sempre depois — e por isso que, antes de qualquer migração de verdade,
+se faz um backup. O comando abaixo é uma transcrição de um servidor real, porque o painel do guia não
+tem <code>pg_dump</code>:</p>
+</div>
+
+<pre class="term">ana@notebook:~$ pg_dump -h localhost -U ana -d loja -Fc -f /home/ana/loja-antes-da-migracao.dump
+ana@notebook:~$ ls -lh /home/ana/loja-antes-da-migracao.dump
+-rw-r----- 1 ana ana 128K nov 27 10:42 /home/ana/loja-antes-da-migracao.dump</pre>
+
+<p>O <code>-Fc</code> é o formato comprimido, que o <code>pg_restore</code> lê e que permite restaurar
+uma tabela só. Antes de migrar, backup; depois de migrar, reconciliação. As duas coisas levam dois
+minutos e evitam a conversa mais desagradável do ofício, que é explicar por que os dados de dois anos
+sumiram. No painel deste guia, o equivalente é a caixa que começa do banco vazio: você sempre pode rodar
+de novo do zero.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Erros de migração, traduzidos</caption>
+<thead><tr><th>Mensagem</th><th>O que aconteceu</th><th>Como consertar</th></tr></thead>
+<tbody>
+<tr><td><code>is of type numeric but expression is of type text</code></td><td>faltou o <code>::</code></td><td>converter no <code>select</code>: <code>valor::numeric</code></td></tr>
+<tr><td><code>invalid input syntax for type numeric</code></td><td>tentou converter texto sujo</td><td>limpar antes: <code>replace</code> e vírgula para ponto</td></tr>
+<tr><td><code>duplicate key value violates unique constraint</code></td><td>a duplicata entrou junto</td><td><code>on conflict (email) do nothing</code></td></tr>
+<tr><td><code>null value in column &quot;email&quot; violates not-null constraint</code></td><td>linha sem e-mail no caderno</td><td>decidir: descartar, ou preencher com regra</td></tr>
+<tr><td><code>invalid input syntax for type date</code></td><td>data fora do formato esperado</td><td><code>to_date(campo, 'DD/MM/YYYY')</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. O que ficou de aprendizado</h2>
+
+<p>Você migrou quatro linhas e, no caminho, fez tudo o que uma migração grande exige: tabela de trabalho
+fiel à origem, destino com tipos e constraints, limpeza com função certa para cada defeito, carga com
+<code>insert … select</code>, deduplicação com <code>on conflict</code> e reconciliação com contagem. A
+ordem é sempre a mesma — copiar, limpar, carregar —, e a conferência é sempre a mesma: quantas linhas
+havia, quantas chegaram, quantas se perderam.</p>
+
+<p>Ficou também a lição sobre tipos, que vale para qualquer importação: <strong>texto guarda a
+aparência, tipo guarda o valor</strong>. Enquanto o dinheiro é texto, ele não soma; enquanto a data é
+texto, ela não ordena; enquanto a cidade é texto livre, ela não agrupa. Converter é o que transforma uma
+lista de linhas numa tabela que responde perguntas.</p>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Por que a tabela legada tem todas as colunas como
+<code>text</code>?</p>
+<label><input type="radio" name="q1"> porque texto ocupa menos espaço</label>
+<label><input type="radio" name="q1"> porque ela é o retrato fiel da planilha, que não tinha tipo
+nenhum</label>
+<label><input type="radio" name="q1"> porque o PostgreSQL não aceita outro tipo na importação</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>on conflict (email) do nothing</code>
+faz?</p>
+<label><input type="radio" name="q2"> apaga o cliente antigo e grava o novo</label>
+<label><input type="radio" name="q2"> junta os dois clientes numa linha só</label>
+<label><input type="radio" name="q2"> pula a linha cujo e-mail já existe, sem dar erro</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Como se prova que nenhuma linha se perdeu?</p>
+<label><input type="radio" name="q3"> contando a origem, o destino e as linhas sem par no destino</label>
+<label><input type="radio" name="q3"> conferindo a lista de tabelas com <code>\dt</code></label>
+<label><input type="radio" name="q3"> olhando as primeiras linhas do destino</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a conversão</p>
+<div class="ex-code">insert into vendas_novo (nome, telefone, cidade, email, valor, vendido_em)
+select lower(btrim(nome)),
+       regexp_replace(fone, '[^0-9]', '', 'g'),
+       lower(btrim(cidade)),
+       lower(btrim(e_mail)),
+       replace(replace(valor, 'R$ ', ''), ',', '.')::<input data-answer="numeric">,
+       to_date(data_venda, 'DD/MM/YYYY')
+from caderno_antigo
+on conflict (email) do nothing;</div>
+<p class="ex-dica">Dica: é o tipo de dinheiro com casas decimais — o mesmo que a coluna de destino usa.
+Sem o <code>::</code> e o tipo, o banco recusa o texto.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Migração é copiar, limpar e carregar, nesta ordem, com conferência no fim. A tabela legada guarda tudo
+como texto porque é o retrato da planilha; o destino usa <code>numeric</code>, <code>date</code> e as
+constraints que o dado bom precisa. A limpeza tem uma função para cada defeito —
+<code>btrim</code> para espaço, <code>lower</code> para maiúscula, <code>regexp_replace</code> para
+máscara, <code>replace</code> para dinheiro e <code>to_date</code> para data — e, numa migração de
+verdade, ela acontece dentro do <code>select</code>, não em <code>update</code>s espalhados. A carga é
+<code>insert … select</code> com <code>::</code> convertendo cada coluna, e a duplicata se resolve com
+<code>on conflict (email) do nothing</code>, que transforma o erro em uma linha descartada de propósito.
+No fim, a reconciliação responde a única pergunta que importa: 4 na origem, 3 no destino, 0 perdidas.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

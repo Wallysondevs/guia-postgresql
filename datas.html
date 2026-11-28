@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Datas | Guia PostgreSQL</title>
+<meta name="description" content="Datas no PostgreSQL: date, timestamp e timestamptz, current_date e now, date_trunc, extract e to_char — com o fuso que muda a conta e a comparação certa.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Datas</span></h1>
+<p class="intro">No primeiro dia do mês, a Ana abre o relatório de vendas e encontra um pedido de 31 de
+outubro no meio dos de novembro. No dia seguinte, o mesmo pedido aparece no dia 1. Nada foi editado: o que
+mudou foi o fuso horário com que a sessão olhava para o mesmo instante. Datas são o tipo de dado que parece
+simples até você precisar responder “quantos pedidos fizemos ontem?”. Nesta aula a Ana aprende os três tipos
+de data do PostgreSQL, como cortar um instante no começo do dia ou do mês, como tirar pedaços e como
+formatar tudo isso para o relatório.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>A diferença entre <code>date</code>, <code>timestamp</code> e <code>timestamptz</code>.</li>
+  <li>O que <code>current_date</code> e <code>now()</code> devolvem — e por que um muda e o outro não.</li>
+  <li>Cortar um instante no começo do dia, do mês ou do ano com <code>date_trunc</code>.</li>
+  <li>Puxar ano, mês, dia e dia da semana com <code>extract</code>.</li>
+  <li>Formatar para o relatório com <code>to_char</code> e as máscaras <code>DD/MM/YYYY</code>.</li>
+  <li>Comparar datas do jeito certo: com intervalo semiaberto, não com igualdade.</li>
+</ul>
+</div>
+
+<h2>1. A cena: o pedido que muda de dia</h2>
+
+<p>O banco da padaria guarda a data de cada pedido na coluna <code>feito_em</code>, do tipo
+<code>timestamp with time zone</code>. A Ana mora em São Paulo e o servidor está configurado para o fuso
+<code>America/Sao_Paulo</code>, então tudo bate. Mas o relatório mensal é gerado por um script que roda num
+servidor em outro fuso, e ali o pedido das 22h de 31 de outubro aparece como 1º de novembro.</p>
+
+<p>Isso não é bug: é a diferença entre <strong>instante</strong> e <strong>hora de parede</strong>. Um pedido
+feito às 22h em São Paulo é o mesmo instante que 1h da manhã do dia seguinte em Londres. O banco guarda o
+instante; a hora que você vê depende do fuso de quem pergunta. Quem não escolhe o fuso acaba escolhendo um
+sem saber.</p>
+
+<p>Nesta aula a Ana separa as três coisas que costumam andar juntas na cabeça: o <em>tipo</em> que guarda o
+dado, a <em>função</em> que corta ou extrai pedaços e o <em>formato</em> que aparece na tela. São decisões
+diferentes, e errar uma delas dá aquele relatório que “muda sozinho” de um dia para o outro.</p>
+
+<h2>2. Três jeitos de guardar um instante</h2>
+
+<p>O PostgreSQL tem três tipos de data que você vai encontrar em qualquer esquema. O <code>date</code> guarda
+só o dia, sem hora: serve para aniversário, vencimento, dia de feriado. O <code>timestamp</code> — chamado de
+“sem fuso” — guarda data e hora de parede, como se fosse a foto de um relógio de parede: 20/11/2026 às 09:15,
+sem dizer <em>onde</em> no mundo. E o <code>timestamptz</code>, cujo nome completo é
+<code>timestamp with time zone</code>, guarda um instante: internamente em UTC, exibido no fuso da
+sessão.</p>
+
+<dl class="anatomy">
+<dt>date</dt>
+<dd>Só o dia, sem hora: <code>2026-11-20</code>. Ocupa 4 bytes e não sabe nada de fuso.</dd>
+<dt>timestamp</dt>
+<dd>Data e hora de parede, sem fuso. Bom para “a loja abre às 8h”, que é local por natureza.</dd>
+<dt>timestamptz</dt>
+<dd>Um instante no tempo. O banco guarda em UTC e mostra no fuso da sessão, com o deslocamento no
+fim.</dd>
+<dt>fuso (time zone)</dt>
+<dd>A regra de conversão entre instante e hora local. Muda com o horário de verão e com a região.</dd>
+<dt>date_trunc</dt>
+<dd>Corta um instante no começo do período pedido: dia, mês, ano, hora.</dd>
+<dt>extract</dt>
+<dd>Puxa um pedaço da data como número: ano, mês, dia, dia da semana, época Unix.</dd>
+<dt>to_char</dt>
+<dd>Transforma data ou número em texto, segundo uma máscara de formatação.</dd>
+<dt>epoch</dt>
+<dd>Segundos desde 1970-01-01 00:00 UTC. É o jeito independente de fuso de guardar um instante em
+número.</dd>
+</dl>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os três tipos, lado a lado</caption>
+<thead><tr><th></th><th><code>date</code></th><th><code>timestamp</code></th><th><code>timestamptz</code></th></tr></thead>
+<tbody>
+<tr><td>Guarda</td><td>o dia</td><td>data e hora de parede</td><td>o instante (UTC por dentro)</td></tr>
+<tr><td>Exemplo</td><td><code>2026-11-20</code></td><td><code>2026-11-20 09:15:00</code></td><td><code>2026-11-20 09:15:00-03</code></td></tr>
+<tr><td>Sabe o fuso?</td><td>não</td><td>não</td><td>sim, o da sessão</td></tr>
+<tr><td>Bom para</td><td>vencimento, feriado</td><td>horário local fixo</td><td>o que aconteceu, quando</td></tr>
+<tr><td>No banco da padaria</td><td>—</td><td>—</td><td><code>pedidos.feito_em</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A escolha da padaria foi <code>timestamptz</code> para <code>feito_em</code>, e é a escolha certa para
+qualquer coisa que registre um acontecimento: um pedido, um pagamento, um login. O instante é único; a hora
+de parede é uma interpretação. Já para “a padaria abre às 6h”, <code>timestamp</code> ou até
+<code>time</code> fazem mais sentido, porque a regra é local e não muda com o fuso de quem lê.</p>
+
+<pre class="term">loja=# \d+ pedidos
+                                              Table "public.pedidos"
+  Column    |           Type           | Collation | Nullable |              Default              | Storage  | Compression | Stats target | Description
+------------+--------------------------+-----------+----------+-----------------------------------+----------+-------------+--------------+-------------
+ id         | integer                  |           | not null | nextval('pedidos_id_seq'::regclass) | plain |    |              |
+ cliente_id | integer                  |           | not null |                                   | plain    |    |              |
+ feito_em   | timestamp with time zone |           | not null | now()                             | plain    |    |              |
+ status     | text                     |           | not null | 'aberto'::text                    | extended |    |              |
+ total      | numeric(10,2)            |           | not null | 0.00                              | main     |    |              |
+Indexes:
+    "pedidos_pkey" PRIMARY KEY, btree (id)
+Foreign-key constraints:
+    "pedidos_cliente_id_fkey" FOREIGN KEY (cliente_id) REFERENCES clientes(id)
+Check constraints:
+    "pedidos_status_check" CHECK (status = ANY (ARRAY['aberto'::text, 'pago'::text, 'entregue'::text, 'cancelado'::text]))
+Access method: heap</pre>
+
+<p>Duas coisas nessa saída valem o comentário. A primeira é o tipo escrito por extenso,
+<code>timestamp with time zone</code>: é assim que o <code>\d</code> mostra o <code>timestamptz</code>. A
+segunda é o <code>Default: now()</code>, que aparece em toda tabela com data de criação — quem não informa a
+data, recebe a da transação. É o mesmo <code>now()</code> que você vai usar nas consultas.</p>
+
+<h2>3. O “agora” e o relógio da transação</h2>
+
+<p>Existem três jeitos de perguntar as horas, e eles respondem coisas ligeiramente diferentes.
+<code>current_date</code> devolve um <code>date</code> — só o dia, sem hora. <code>now()</code> devolve um
+<code>timestamptz</code> e é sinônimo de <code>current_timestamp</code>: o instante em que a
+<em>transação</em> começou. E <code>clock_timestamp()</code> devolve o instante exato da chamada, que muda
+durante a transação.</p>
+
+<p>A diferença importa mais do que parece. Numa transação que roda por dez segundos, <code>now()</code>
+devolve o mesmo valor no começo e no fim — o que é ótimo, porque todas as linhas gravadas ficam com a mesma
+data de criação. Já <code>clock_timestamp()</code> muda a cada chamada, e serve para medir duração. Se você
+usar um onde queria o outro, o relatório ganha linhas com datas diferentes para o mesmo lote.</p>
+
+<p>Há ainda <code>current_time</code>, que devolve só a hora com fuso, e <code>localtime</code>, sem fuso.
+São menos usados, mas aparecem em consulta de terceiros. A regra: para registrar quando algo aconteceu, use
+<code>now()</code> ou deixe o <code>default</code> da coluna fazer isso; para medir tempo de execução, use
+<code>clock_timestamp()</code>.</p>
+
+<p>Uma armadilha de leitura: <code>now()</code> não é “a hora do meu computador”. É a hora do
+<strong>servidor</strong>, no fuso configurado nele, convertida para o fuso da sessão. Numa máquina com
+relógio errado, todo registro nasce errado — e nenhuma consulta conserta isso depois. Vale conferir
+<code>show timezone</code> e a hora do servidor antes de confiar em qualquer relatório de “hoje”.</p>
+
+<h2>4. date_trunc: o começo do período</h2>
+
+<p>Quase todo relatório precisa agrupar por período, e agrupar exige que todos os instantes do mesmo mês virem
+o mesmo valor. É isso que <code>date_trunc</code> faz: dado um instante e uma unidade, devolve o começo
+daquele período. Um pedido às 15h40 do dia 22, cortado em <code>'day'</code>, vira o dia 22 às 00:00; cortado
+em <code>'month'</code>, vira 1º de novembro às 00:00.</p>
+
+<p>As unidades mais usadas são <code>'year'</code>, <code>'quarter'</code>, <code>'month'</code>,
+<code>'week'</code>, <code>'day'</code>, <code>'hour'</code> e <code>'minute'</code>. O nome vai entre
+aspas simples e em inglês — e é aí que a caixa abaixo quebra, com a unidade traduzida por hábito.</p>
+
+<div class="trypg" data-goal="conta:select * from resumo_mes=1;;valor:select pedidos from resumo_mes=4">
+  <p class="try-task">Crie a tabela <code>resumo_mes</code> com um mês e a contagem de pedidos. A meta pede
+  uma linha com <code>4</code> pedidos: corrija a unidade do <code>date_trunc</code> e rode.</p>
+<pre class="sql">create table resumo_mes as
+select
+  date_trunc('mes', feito_em)
+    as mes,
+  count(*) as pedidos
+from pedidos
+group by 1;
+
+select * from resumo_mes;</pre>
+<pre class="out">
+ERROR:  unit "mes" not recognized for type timestamp with time zone
+ERROR:  relation "resumo_mes" does not exist
+LINE 1: select * from resumo_mes
+                      ^
+</pre>
+<pre class="solucao">create table resumo_mes as
+select
+  date_trunc('month', feito_em)
+    as mes,
+  count(*) as pedidos
+from pedidos
+group by 1;
+
+select * from resumo_mes;</pre>
+</div>
+
+<p>O erro é curto e específico: <code>unit "mes" not recognized for type timestamp with time zone</code>. Ele
+não sugere a unidade certa, mas a lista é curta e o nome em inglês é o mesmo que você usa em
+<code>extract</code> e em intervalo. Com <code>'month'</code>, a tabela nasce com uma linha:
+<code>2026-11-01 00:00:00-03</code> e <code>4</code>.</p>
+
+<p>Repare que o resultado continua sendo <code>timestamptz</code>, mesmo sendo meia-noite: o
+<code>-03</code> no fim mostra que o banco está pensando no fuso de São Paulo. Se você cortar em
+<code>'day'</code> e comparar com um <code>date</code>, o PostgreSQL converte um para o outro — mas essa
+conversão depende do fuso, e é o assunto da seção 7.</p>
+
+<h2>5. extract: os pedaços da data</h2>
+
+<p>Quando a pergunta é “quantos pedidos em cada dia da semana?”, não adianta agrupar por data inteira: é
+preciso puxar o pedaço. <code>extract(campo from valor)</code> devolve um número. Os campos são os mesmos
+nomes do <code>date_trunc</code>, mais alguns: <code>year</code>, <code>month</code>, <code>day</code>,
+<code>hour</code>, <code>minute</code>, <code>dow</code> (dia da semana, 0 = domingo), <code>doy</code> (dia
+do ano) e <code>epoch</code> (segundos desde 1970).</p>
+
+<p>O tipo do resultado é <code>numeric</code>, o que às vezes surpreende: <code>extract(month from ...)</code>
+devolve <code>11</code> e não <code>11</code> inteiro. Para comparar com texto, converta; para somar e
+agrupar, funciona direto. Existe também <code>date_part('month', valor)</code>, que faz o mesmo e devolve
+<code>float8</code> — herança de versões antigas, ainda muito encontrada por aí.</p>
+
+<p>No banco da padaria, os quatro pedidos caem em novembro de 2026. Extraindo o dia da semana do pedido 1
+(sexta-feira, 20/11) você recebe <code>5</code>; do pedido 2 (domingo, 22/11), <code>0</code>. Essa
+numeração — domingo zero — é a origem de metade dos relatórios de “vendas no fim de semana” que começam no
+sábado por engano.</p>
+
+<p>Para o dia da semana em texto, o caminho é <code>to_char</code>, que vem a seguir. E há um detalhe de
+compatibilidade que vale saber: <code>extract</code> é SQL padrão e devolve <code>numeric</code> desde a
+versão 14; <code>date_part</code> é a função antiga do PostgreSQL, devolve <code>float8</code> e continua
+funcionando. Escolha uma e seja consistente no projeto.</p>
+
+<h2>6. to_char: a data como texto</h2>
+
+<p>Guardar é uma coisa; mostrar é outra. O relatório que vai para o cliente não mostra
+<code>2026-11-20 09:15:00-03</code>: mostra <code>20/11/2026</code>. Quem faz essa tradução é
+<code>to_char</code>, com uma máscara feita de letras. <code>DD</code> é o dia com dois dígitos,
+<code>MM</code> o mês, <code>YYYY</code> o ano com quatro, <code>HH24</code> a hora em 24 horas,
+<code>MI</code> os minutos e <code>SS</code> os segundos.</p>
+
+<p>Existem também as versões por extenso: <code>Month</code> escreve o mês, <code>Mon</code> a abreviação e
+<code>Dy</code> o dia da semana abreviado — em inglês, porque o idioma vem da configuração
+<code>lc_time</code> do servidor, não da sua consulta. Em servidor com locale <code>C</code>, é inglês mesmo
+que o relatório seja em português. Guarde isso: máscara não traduz.</p>
+
+<p>O erro clássico é a máscara curta. <code>YY</code> devolve dois dígitos do ano, e o relatório de 2026 passa
+a mostrar <code>26</code> — que parece 1926 para quem lê. A caixa abaixo tem esse caso: a tabela
+<code>etiquetas</code> nasce com a data no formato errado, e a meta pede o ano com quatro dígitos.</p>
+
+<div class="trypg" data-goal="valor:select dia from etiquetas where id = 1=20/11/2026">
+  <p class="try-task">A etiqueta do pedido 1 tem de sair como <code>20/11/2026</code>. Corrija a máscara do
+  <code>to_char</code>, recrie a tabela e rode.</p>
+<pre class="sql">create table etiquetas as
+select id,
+  to_char(feito_em,
+    'DD/MM/YY') as dia
+from pedidos;
+
+select * from etiquetas
+ order by id;</pre>
+<pre class="out">
+SELECT 0
+id | dia
+---+---------
+ 1 | 20/11/26
+ 2 | 22/11/26
+ 3 | 23/11/26
+ 4 | 25/11/26
+(4 rows)
+</pre>
+<pre class="solucao">create table etiquetas as
+select id,
+  to_char(feito_em,
+    'DD/MM/YYYY') as dia
+from pedidos;
+
+select * from etiquetas
+ order by id;</pre>
+</div>
+
+<p>Antes, o pedido 1 aparece como <code>20/11/26</code> e a meta falha. Depois, como
+<code>20/11/2026</code>. Note que <code>to_char</code> devolve <code>text</code>: a coluna criada por
+<code>create table as</code> nasce como <code>text</code>, e não como data. Isso é proposital — o texto
+formatado é para exibir, não para calcular. Se precisar calcular, guarde a data e formate só na saída.</p>
+
+<p>Uma dica de relatório: formate na consulta final, nunca no meio. Tabela intermediária com data em texto
+não aceita <code>order by</code> cronológico direito, não aceita comparação de intervalo e Quebra no dia em
+que você precisar somar um mês. Data é data até a última linha.</p>
+
+<h2>7. Comparando datas: o intervalo semiaberto</h2>
+
+<p>A pergunta mais comum é “quantos pedidos no dia 22?”. A resposta errada mais comum é
+<code>where feito_em = '2026-11-22'</code>. O PostgreSQL converte o texto para <code>timestamptz</code> à
+meia-noite e compara instantes: só casaria um pedido feito exatamente às 00:00:00. O pedido das 15h40 fica de
+fora, e o resultado é zero.</p>
+
+<p>O jeito certo é o intervalo semiaberto: do começo do dia até o começo do dia seguinte, incluindo o
+primeiro e excluindo o segundo. <code>&gt;= '2026-11-22' and &lt; '2026-11-23'</code> pega tudo o que
+aconteceu no dia 22, em qualquer fuso que a sessão esteja usando, e não precisa saber se o dia tem 23, 24 ou
+25 horas (o horário de verão já mudou essas contas no passado).</p>
+
+<div class="trypg" data-goal="valor:select count(*) from dia_22=1">
+  <p class="try-task">A tabela <code>dia_22</code> tem de conter o pedido do dia 22/11/2026. Troque a
+  igualdade pelo intervalo semiaberto e rode.</p>
+<pre class="sql">create table dia_22 as
+select * from pedidos
+ where feito_em =
+       '2026-11-22';
+
+select count(*) as n
+  from dia_22;</pre>
+<pre class="out">
+SELECT 0
+n
+-
+0
+(1 row)
+</pre>
+<pre class="solucao">create table dia_22 as
+select * from pedidos
+ where feito_em &gt;= '2026-11-22'
+   and feito_em &lt; '2026-11-23';
+
+select count(*) as n
+  from dia_22;</pre>
+</div>
+
+<p>Com a igualdade, a contagem é <code>0</code>; com o intervalo, <code>1</code>. O painel mostra as duas
+coisas: a mensagem <code>SELECT 0</code> da criação da tabela e o número final. É um erro silencioso — nenhuma
+mensagem, só um relatório vazio que alguém vai interpretar como “não houve pedido”.</p>
+
+<p>E onde entra o fuso nessa história? O texto <code>'2026-11-22'</code> é convertido para
+<code>timestamptz</code> usando o fuso da sessão. Se a sessão está em <code>America/Sao_Paulo</code>, o
+intervalo começa à meia-noite de São Paulo. Se está em UTC, começa três horas antes — e um pedido das 22h do
+dia 21 entra na conta. Em servidor de relatório, vale fixar o fuso no começo do script:
+<code>set time zone 'America/Sao_Paulo'</code>.</p>
+
+<p>Esta é uma transcrição de um servidor real, mostrando o mesmo instante em dois fusos. Repare que o valor
+não muda: muda a hora de parede com que ele é exibido.</p>
+
+<pre class="term">ana@notebook:~$ psql -d loja
+loja=# select feito_em from pedidos where id = 1;
+         feito_em
+---------------------------
+ 2026-11-20 09:15:00-03
+(1 row)
+
+loja=# set time zone 'UTC';
+SET
+loja=# select feito_em from pedidos where id = 1;
+         feito_em
+---------------------------
+ 2026-11-20 12:15:00+00
+(1 row)</pre>
+
+<p>No painel do guia, o <code>timestamptz</code> aparece sempre no fuso <code>America/Sao_Paulo</code> — é uma
+limitação do simulador, que formata a exibição com fuso fixo. O <code>to_char</code>, por outro lado, respeita
+o <code>set time zone</code> da sessão: rode <code>set time zone 'UTC'</code> e o mesmo pedido sai como
+<code>12:15</code>. É a forma mais rápida de ver a conversão acontecendo dentro da caixa.</p>
+
+<h2>8. Duas referências rápidas</h2>
+
+<p>A tabela abaixo junta as funções desta aula com o resultado real no banco da padaria. Use como cola: são
+seis funções que resolvem quase toda pergunta de data do dia a dia.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Funções de data, com resultado no banco da padaria</caption>
+<thead><tr><th>Chamada</th><th>Devolve</th><th>Exemplo real</th></tr></thead>
+<tbody>
+<tr><td><code>current_date</code></td><td>o dia de hoje</td><td><code>2026-11-27</code></td></tr>
+<tr><td><code>now()</code></td><td>instante do início da transação</td><td><code>2026-11-27 18:39:36-03</code></td></tr>
+<tr><td><code>date_trunc('month', feito_em)</code></td><td>o começo do mês</td><td><code>2026-11-01 00:00:00-03</code></td></tr>
+<tr><td><code>extract(dow from feito_em)</code></td><td>dia da semana (0 = domingo)</td><td><code>5</code> para sexta</td></tr>
+<tr><td><code>to_char(feito_em, 'DD/MM/YYYY')</code></td><td>data em texto brasileiro</td><td><code>20/11/2026</code></td></tr>
+<tr><td><code>feito_em::date</code></td><td>só o dia, no fuso da sessão</td><td><code>2026-11-20</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Um alerta sobre a última linha: <code>feito_em::date</code> parece inofensivo e é a maior fonte de erro de
+fuso em relatório. Ele corta o instante no fuso da sessão; se a sessão estiver em UTC, o pedido das 22h de
+São Paulo vira o dia seguinte. Prefira o intervalo semiaberto quando a pergunta for “o dia tal” e deixe o
+<code>::date</code> para quando você já fixou o fuso.</p>
+
+<p>As três primeiras linhas têm outra diferença importante: <code>current_date</code> e <code>now()</code>
+mudam a cada consulta. Isso significa que um teste automatizado que compara com “hoje” envelhece mal. Em
+lugar de cravar a data, compare com <code>current_date</code> na própria consulta ou congele o relógio do
+teste.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O fechamento que pega pedido do mês anterior</p>
+<p>O relatório usava <code>where extract(month from feito_em) = 11</code>, o que pega novembro de qualquer ano
+— inclusive o de 2025. O conserto foi o intervalo semiaberto de mês:
+<code>feito_em &gt;= '2026-11-01' and feito_em &lt; '2026-12-01'</code>. Além de correto, ele usa o índice da
+coluna, o que o <code>extract</code> não faz.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O aniversário que virou um dia antes</p>
+<p>A coluna de nascimento era <code>timestamptz</code>, gravada à meia-noite local. Quando o sistema passou a
+rodar em UTC, todos os aniversariantes começaram a aparecer um dia antes. A correção foi mudar a coluna para
+<code>date</code>: aniversário é dia, não instante, e não deveria ter fuso nenhum.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A etiqueta com ano de dois dígitos</p>
+<p>A etiqueta impressa mostrava <code>20/11/26</code> e o cliente perguntou se era 1926. A máscara estava com
+<code>YY</code> em vez de <code>YYYY</code>. O conserto foi de uma letra, mas o prejuízo foi de uma tiragem
+inteira de etiquetas — daí a regra de revisar máscara antes de imprimir.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. Qual tipo guarda o <em>instante</em>, independente do fuso de quem lê?</p>
+<label><input type="radio" name="q1"> <code>date</code></label>
+<label><input type="radio" name="q1"> <code>timestamp with time zone</code></label>
+<label><input type="radio" name="q1"> <code>timestamp without time zone</code></label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. O que <code>date_trunc('month', feito_em)</code> devolve para um pedido de 22/11/2026 às 15h40?</p>
+<label><input type="radio" name="q2"> <code>2026-11-22 00:00:00-03</code></label>
+<label><input type="radio" name="q2"> <code>2026-11-01 15:40:00-03</code></label>
+<label><input type="radio" name="q2"> <code>2026-11-01 00:00:00-03</code></label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Qual filtro pega todos os pedidos do dia 22/11/2026?</p>
+<label><input type="radio" name="q3"> <code>feito_em &gt;= '2026-11-22' and feito_em &lt; '2026-11-23'</code></label>
+<label><input type="radio" name="q3"> <code>feito_em = '2026-11-22'</code></label>
+<label><input type="radio" name="q3"> <code>feito_em::text like '22/11%'</code></label>
+</div>
+
+<p>Para fechar, o exercício: a Ana quer a lista de pedidos com a data no formato do relatório e a hora
+separada. Complete a máscara que mostra horas e minutos em 24 horas.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a máscara do relatório</p>
+<div class="ex-code">select id,
+       to_char(feito_em, 'DD/MM/YYYY') as dia,
+       to_char(feito_em, '<input data-answer="HH24:MI">') as hora
+  from pedidos
+ order by id;</div>
+<p class="ex-dica">Dica: <code>HH24</code> é hora em 24 horas, <code>MI</code> é minuto. Vão separados por
+dois-pontos dentro da mesma máscara.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>O PostgreSQL tem três tipos para tempo: <code>date</code> (o dia), <code>timestamp</code> (hora de parede,
+sem fuso) e <code>timestamptz</code> (o instante, exibido no fuso da sessão). Para registrar acontecimentos,
+use <code>timestamptz</code>; para regras locais e aniversários, use <code>date</code>.</p>
+
+<p><code>current_date</code> dá o dia de hoje e <code>now()</code> dá o instante em que a transação começou —
+o mesmo durante toda a transação, o que é bom para lote e ruim para medir duração.
+<code>date_trunc</code> corta no começo do período, <code>extract</code> puxa pedaços como
+<code>year</code>, <code>month</code> e <code>dow</code>, e <code>to_char</code> transforma tudo em texto
+com máscara — lembrando que <code>YY</code> é ano de dois dígitos e <code>YYYY</code> é o de quatro.</p>
+
+<p>E a regra que evita a maior parte dos problemas: compare datas com intervalo semiaberto
+(<code>&gt;=</code> início, <code>&lt;</code> fim do período), nunca com igualdade, e fixe o fuso no começo
+de qualquer script de relatório. Na próxima aula a Ana continua no tempo, mas do outro lado: os intervalos —
+quanto tempo entre um pedido e a entrega, e como somar prazos sem errar o dia.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

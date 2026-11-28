@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Concatenação e COALESCE | Guia PostgreSQL</title>
+<meta name="description" content="Juntar texto sem perder linha: o operador de concatenação, concat() e concat_ws(), o nulo que engole tudo, e como COALESCE e NULLIF limpam o vazio.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Concatenação e <span class="hl">COALESCE</span></h1>
+<p class="intro">A Ana precisa montar a etiqueta que vai colada na sacola: nome do cliente, cidade e o total do
+pedido, numa linha só. O primeiro comando parece certo e produz um resultado estranho — a cliente que não
+informou a cidade some da etiqueta inteira, como se o nome dela também não existisse. É o nulo engolindo o
+texto na concatenação. Nesta aula a Ana junta pedaços com <code>||</code>, com <code>concat</code> e com
+<code>concat_ws</code>, entende por que os três se comportam diferente na frente de um nulo, e usa
+<code>coalesce</code> e <code>nullif</code> para limpar o dado antes de montar o texto.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Como colar textos com o operador <code>||</code>.</li>
+  <li>Por que um único nulo apaga a linha inteira da concatenação.</li>
+  <li>Quando usar <code>concat()</code> e <code>concat_ws()</code> no lugar do operador.</li>
+  <li><code>coalesce</code>: o primeiro valor que não é nulo.</li>
+  <li><code>nullif</code>: transformar um valor específico em nulo.</li>
+  <li>A dupla <code>coalesce(nullif(…))</code> que limpa texto vazio e dado faltando.</li>
+</ul>
+</div>
+
+<h2>1. A cena: a etiqueta que sai sem o nome</h2>
+
+<p>Toda sexta a padaria entrega pedidos com uma etiqueta simples: “Ana — São Paulo — R$ 24,90”. A Ana monta
+isso no <code>SELECT</code>, com o operador de concatenação, e confere as três primeiras linhas: tudo bonito.
+Na semana em que a Dora se cadastrou sem informar a cidade, a etiqueta dela saiu em branco. Não saiu “Dora — —
+R$ 12,00”: saiu <em>nada</em>.</p>
+
+<p>O motivo é uma regra do SQL que surpreende todo mundo: qualquer conta que envolva nulo resulta em nulo.
+Somar nulo com um número dá nulo; concatenar nulo com texto dá nulo. O nulo não é “vazio”, é “desconhecido” —
+e o banco não inventa o pedaço que falta. Ele responde, honestamente, que o resultado também é
+desconhecido.</p>
+
+<p>Resolver isso é metade desta aula; a outra metade é limpar o que já está sujo. O banco da padaria nasceu
+com dados de planilha, então tem cidade em branco, espaço sobrando e o texto “N/A” onde ninguém sabia o que
+pôr. <code>coalesce</code> e <code>nullif</code> são as duas funções que transformam esse material em algo
+apresentável.</p>
+
+<h2>2. O operador <code>||</code>: colando texto</h2>
+
+<p>Em SQL, colar texto é juntar dois valores com <code>||</code>. Dois “pipes” verticais, que na maioria dos
+teclados ficam no <code>Shift</code> da barra invertida. A operação é simples: o resultado é o texto da
+esquerda seguido do texto da direita. Você pode encadear quantos quiser, e o banco junta na ordem em que
+aparecem.</p>
+
+<p>A analogia da fita adesiva funciona: cada <code>||</code> é um pedaço de fita ligando dois papéis. Você
+monta a etiqueta colando pedaços fixos (o hífen, o “R$”) com pedaços que vêm da tabela (o nome, o preço). O
+resultado é um texto novo, calculado na hora, que não existe em coluna nenhuma.</p>
+
+<dl class="anatomy">
+<dt>||</dt>
+<dd>O operador de concatenação: cola o valor da esquerda com o da direita.</dd>
+<dt>' - '</dt>
+<dd>O separador. Literal de texto, sempre entre aspas simples; sem ele, as palavras ficam grudadas.</dd>
+<dt>coalesce</dt>
+<dd>Devolve o primeiro argumento que não é nulo. É o “plano B” do SQL.</dd>
+<dt>nullif</dt>
+<dd>Devolve nulo quando os dois argumentos são iguais; senão, devolve o primeiro.</dd>
+<dt>concat</dt>
+<dd>Função que junta vários argumentos e <em>ignora</em> os nulos, em vez de apagar tudo.</dd>
+<dt>concat_ws</dt>
+<dd>Junta com um separador (o primeiro argumento) e ignora os nulos, sem deixar separador sobrando.</dd>
+</dl>
+
+<p>Uma atenção de tipo: os dois lados do <code>||</code> precisam ser “compatíveis”. Texto com texto funciona
+sempre; número com texto funciona porque o PostgreSQL converte o número para texto; dois números, sem texto
+nenhum, não têm operador e dão erro. Na dúvida, garanta que pelo menos um dos lados seja texto — o literal
+<code>'R$ '</code> já resolve.</p>
+
+<h2>3. O nulo engole o texto</h2>
+
+<p>Aqui está o comportamento que produz a etiqueta em branco. O <code>||</code> segue a regra do nulo: se
+qualquer pedaço for desconhecido, o todo é desconhecido. Não existe “cole o que der”: a expressão inteira vira
+<code>null</code>, e o <code>psql</code> mostra um espaço em branco no lugar.</p>
+
+<pre class="term">id | nome | cidade    | com_cidade
+---+------+-----------+---------------
+ 1 | Ana  | São Paulo | São Paulo (SP)
+ 2 | Bia  | Campinas  | Campinas (SP)
+ 3 | Caio | São Paulo | São Paulo (SP)
+ 4 | Dora |           |
+(4 rows)</pre>
+
+<p>Repare na última coluna da Dora: em branco, não vazio, não “null”. É a ausência de resultado. E repare que
+a coluna toda se comporta bem nas outras três linhas — o problema aparece só onde falta o pedaço. Em relatório,
+é esse tipo de linha que some quando alguém filtra por “diferente de vazio”.</p>
+
+<p>A caixa abaixo reproduz o caso. Cadastre a Dora sem cidade, monte a ficha com <code>||</code> e veja a
+linha dela sair em branco; depois defenda a concatenação com <code>coalesce</code> e rode de novo.</p>
+
+<div class="trypg" data-goal="texto:sem cidade;;texto:Ana - São Paulo">
+  <p class="try-task">A ficha é <code>nome - cidade</code>. Faça a cliente sem cidade sair como
+  <code>sem cidade</code> em vez de linha em branco. O painel tem de mostrar “Ana - São Paulo” e
+  “sem cidade”.</p>
+<pre class="sql">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', null);
+
+select nome,
+  nome || ' - ' || cidade as ficha
+from clientes order by id;</pre>
+<pre class="out">
+INSERT 0 1
+nome | ficha
+-----+-----------------
+Ana  | Ana - São Paulo
+Bia  | Bia - Campinas
+Caio | Caio - São Paulo
+Dora |
+(4 rows)
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', null);
+
+select nome,
+  nome || ' - ' ||
+    coalesce(cidade, 'sem cidade')
+    as ficha
+from clientes order by id;</pre>
+</div>
+
+<p>Com o <code>coalesce</code>, a Dora passa a ter cidade “sem cidade” na hora de montar o texto, e a ficha
+sai completa. Note que o dado gravado não mudou: a tabela continua com <code>null</code> na cidade dela. O que
+mudou foi a leitura — e essa diferença entre “consertar o dado” e “consertar a leitura” é uma decisão que
+volta em toda limpeza de texto.</p>
+
+<p>Se você preferir que a linha inteira desapareça quando falta um pedaço, o <code>||</code> puro já faz isso —
+e às vezes é o que se quer, em cálculo de preço ou de saldo, onde valor desconhecido tem de aparecer como
+desconhecido. O erro é não escolher: deixar o nulo decidir sozinho e descobrir no relatório.</p>
+
+<h2>4. concat() e concat_ws(): os primos que ignoram o nulo</h2>
+
+<p>O PostgreSQL tem duas funções que fazem concatenação com outra regra. <code>concat(a, b, c)</code> junta
+todos os argumentos e <strong>ignora os nulos</strong>: se a cidade é nula, o resultado é o nome seguido do
+separador e do nada — sem virar nulo. Já <code>concat_ws(separador, a, b, c)</code> junta com o separador no
+meio e também pula os nulos, mas com um cuidado extra: ele não deixa separador sobrando quando um pedaço
+falta.</p>
+
+<p>A diferença aparece na prática. Com <code>concat('Ana', ' - ', null)</code>, o resultado é
+<code>'Ana - '</code> — com o hífen pendurado no fim, porque o separador era um argumento como outro
+qualquer. Com <code>concat_ws(' - ', 'Ana', null)</code>, o resultado é <code>'Ana'</code>, limpo. Por isso a
+regra prática é: <strong>separador fixo entre pedaços, use <code>concat_ws</code>; pedaços que já incluem o
+próprio formato, use <code>concat</code></strong>.</p>
+
+<div class="trypg" data-goal="texto:Ana, São Paulo, ana@loja.test;;texto:Dora, dora@loja.test">
+  <p class="try-task">Monte uma linha de relatório com nome, cidade e e-mail separados por vírgula e espaço.
+  A cliente sem cidade não pode deixar vírgula sobrando. O painel tem de mostrar
+  “Ana, São Paulo, ana@loja.test” e “Dora, dora@loja.test”.</p>
+<pre class="sql">select nome || ', ' || cidade ||
+  ', ' || email as linha
+from clientes order by id;</pre>
+<pre class="out">
+linha
+-------------------------------
+Ana, São Paulo, ana@loja.test
+Bia, Campinas, bia@loja.test
+Caio, São Paulo, caio@loja.test
+(3 rows)
+</pre>
+<pre class="solucao">insert into clientes
+  (nome, email, cidade)
+values ('Dora',
+  'dora@loja.test', null);
+
+select concat_ws(', ',
+  nome, cidade, email) as linha
+from clientes order by id;</pre>
+</div>
+
+<p>A primeira versão funciona nas três primeiras linhas e apaga a Dora por inteiro. A segunda usa
+<code>concat_ws</code> e produz as quatro linhas pedidas, com a Dora sem vírgula sobrando. O separador é o
+primeiro argumento e não entra na conta dos nulos: ele aparece só entre os pedaços que existem.</p>
+
+<p>Uma observação de tipo que vale para as duas funções: <code>concat</code> e <code>concat_ws</code> aceitam
+qualquer tipo e convertem para texto, então <code>concat('Total: ', 24.90)</code> funciona sem
+<code>cast</code>. Isso as torna práticas para montar mensagem; e um pouco perigosas, porque escondem conversão
+que, em outro contexto, você precisaria fazer de propósito.</p>
+
+<h2>5. COALESCE: o primeiro que existe</h2>
+
+<p><code>coalesce(a, b, c, …)</code> devolve o primeiro argumento que não é nulo. Se todos forem nulos, devolve
+nulo. É a função do plano B: “use o telefone; se não tiver, o celular; se não tiver, o e-mail; se não tiver
+nada, ‘sem contato’”. Ela não escolhe o maior nem o melhor — escolhe o primeiro que existe, na ordem em que
+você escreveu.</p>
+
+<p>Duas propriedades importam. A primeira é que a ordem é sua: <code>coalesce(cidade, 'sem cidade')</code> e
+<code>coalesce('sem cidade', cidade)</code> são coisas diferentes — a segunda sempre devolve “sem cidade”,
+porque o primeiro argumento nunca é nulo. A segunda é que todos os argumentos precisam ter tipo compatível:
+misturar texto e número dá erro, e o conserto é converter antes.</p>
+
+<p>Em relatório, o <code>coalesce</code> costuma aparecer em três papéis: dar rótulo ao que falta
+(“sem cidade”), escolher entre duas colunas de contato, e proteger conta (somar zero no lugar do nulo, para o
+total não virar nulo). Os três são o mesmo raciocínio: transformar ausência em um valor que o resto da consulta
+saiba tratar.</p>
+
+<p>Vale saber o que o <code>coalesce</code> devolve em matéria de tipo: o tipo do primeiro argumento, ou algo
+compatível com todos eles. Por isso <code>coalesce(desconto, 0)</code> continua numérico e pode entrar numa
+soma sem conversão, enquanto <code>coalesce(desconto, 'nenhum')</code> mistura número com texto e o banco
+recusa. E, como a escolha é sempre pela ordem escrita, a lista de reservas precisa ir do mais específico para o
+mais genérico: cidade, depois estado, depois “sem endereço”. Invertida, ela nunca chega ao segundo item.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Os três jeitos de juntar texto</caption>
+<thead><tr><th>Jeito</th><th>Com um nulo no meio</th><th>Quando usar</th></tr></thead>
+<tbody>
+<tr><td><code>a || b</code></td><td>o resultado inteiro vira nulo</td><td>quando nulo deve significar “desconhecido”</td></tr>
+<tr><td><code>concat(a, b)</code></td><td>ignora o nulo, mas mantém o separador que você escreveu</td><td>pedaços com formato próprio, como “R$ ”</td></tr>
+<tr><td><code>concat_ws(sep, a, b)</code></td><td>ignora o nulo e não deixa separador sobrando</td><td>listas e relatórios com separador fixo</td></tr>
+<tr><td><code>coalesce(a, 'x')</code></td><td>troca o nulo pelo valor de reserva</td><td>rótulo para o que falta, antes de concatenar</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>6. NULLIF: transformar um valor em nulo</h2>
+
+<p><code>nullif(a, b)</code> devolve nulo quando <code>a</code> é igual a <code>b</code>; caso contrário,
+devolve <code>a</code>. É o contrário do <code>coalesce</code>: em vez de preencher o vazio, ela cria o vazio
+— de propósito, para um valor específico que deveria contar como “não informado”.</p>
+
+<p>O uso clássico é limpar texto vazio. Uma planilha pode trazer <code>''</code> (string de comprimento zero)
+onde a informação não existe, e <code>''</code> não é nulo: é um valor, e a comparação
+<code>= ''</code> funciona. Só que, para efeito de relatório, vazio e nulo querem dizer a mesma coisa — “não
+tem”. O <code>nullif(cidade, '')</code> unifica os dois casos em nulo, e a partir daí um único
+<code>coalesce</code> resolve.</p>
+
+<p>O segundo uso clássico é a divisão segura: <code>total / nullif(quantidade, 0)</code> devolve nulo em vez
+de estourar erro de divisão por zero. O <code>nullif</code> transforma o zero em “não dá para dividir”, e o
+banco responde nulo em vez de abortar a consulta.</p>
+
+<p>E há o terceiro, cada vez mais comum: normalizar sentinelas. Muito sistema antigo grava <code>'N/A'</code>,
+<code>'-'</code> ou <code>'0000-00-00'</code> onde deveria gravar nulo. Um
+<code>nullif(campo, 'N/A')</code> transforma o sentinela em ausência de verdade, e o resto da consulta passa a
+ter uma regra só.</p>
+
+<h2>7. coalesce + nullif: limpando dado sujo</h2>
+
+<p>Juntando as duas, aparece o idioma mais útil desta aula:
+<code>coalesce(nullif(trim(cidade), ''), 'sem cidade')</code>. Lido de dentro para fora: apara os espaços das
+pontas; se o resultado for texto vazio, transforma em nulo; se for nulo, troca por “sem cidade”. O resultado é
+uma coluna em que nem o vazio nem o espaço nem o nulo escapam.</p>
+
+<p>Por que o <code>trim</code> antes? Porque <code>'   '</code> não é igual a <code>''</code>. Sem aparar, a
+comparação do <code>nullif</code> falha e o espaço passa como se fosse informação — e você descobre isso no
+relatório, com uma linha em branco que ninguém explica. A ordem das três funções é exatamente a ordem em que a
+sujeira aparece.</p>
+
+<div class="trypg" data-goal="texto:sem cidade;;texto:Santos">
+  <p class="try-task">Limpe a lista de cidades: texto vazio e espaço só devem virar “sem cidade”, e o resto
+  fica como está. O painel tem de mostrar “sem cidade” duas vezes e “Santos”.</p>
+<pre class="sql">select x.cidade
+from (values (''), ('   '),
+  ('Santos')) as x(cidade);</pre>
+<pre class="out">
+cidade
+------
+
+
+Santos
+(3 rows)
+</pre>
+<pre class="solucao">select x.cidade,
+  coalesce(
+    nullif(trim(x.cidade), ''),
+    'sem cidade') as limpa
+from (values (''), ('   '),
+  ('Santos')) as x(cidade);</pre>
+</div>
+
+<p>A saída mostra a coluna original e a limpa, lado a lado: duas linhas em branco à esquerda viram “sem
+cidade”, e “Santos” continua “Santos”. Se você quisesse gravar isso de vez, seria um <code>update</code> com
+a mesma expressão no <code>set</code> — e aí a coluna passaria a ter nulo de verdade, em vez de texto vazio
+disfarçado.</p>
+
+<p>Um cuidado com <code>values</code> em consulta: as linhas literais são uma tabela temporária só para o
+exemplo. No dia a dia, isso aparece quando você quer testar uma expressão antes de aplicá-la em produção —
+rode com <code>values</code>, veja o resultado, e só então troque pelo nome da tabela.</p>
+
+<h2>8. Número e data na concatenação</h2>
+
+<p>Preço é <code>numeric</code>, data é <code>timestamptz</code>, quantidade é <code>int</code>: tipos que não
+são texto. Na concatenação, o PostgreSQL converte o que não é texto para texto usando a representação padrão —
+e é aí que aparecem duas surpresas. A primeira é o separador decimal: <code>24.90</code> vira
+<code>24.90</code>, com ponto, e não com vírgula. A segunda é a data: sai no formato do banco, com fuso, que
+quase nunca é o formato que o cliente quer ler.</p>
+
+<pre class="term">loja=# select nome || ' custa R$ ' || preco as etiqueta
+loja-# from produtos where id = 1;
+etiqueta
+-------------------------
+Pão francês custa R$ 0.90
+(1 row)</pre>
+
+<p>Funciona, e o ponto decimal aparece. Para ter vírgula, é preciso formatar com <code>to_char</code>, que é
+assunto da aula de formatação. O importante agora é saber que a conversão automática existe e que ela segue o
+padrão do banco, não o gosto de quem escreve o relatório.</p>
+
+<p>Com data é parecido: concatenar <code>feito_em</code> direto produz algo como
+<code>2026-11-20 09:15:00-03</code>, com fuso e tudo. Em tela de sistema, isso costuma ser aceitável; em
+etiqueta de entrega, não. A regra é a mesma do preço: concatene o que é texto, formate o que não é.</p>
+
+<p>Concatenar dentro do <code>where</code> também é comum e tem uma pegadinha. Buscar
+<code>where nome || ' ' || cidade ilike '%campinas%'</code> funciona e é prático: você procura no texto
+montado, mesmo que a tabela tenha as duas colunas separadas. O problema é que a expressão é calculada linha por
+linha, e nenhum índice comum de <code>cidade</code> ajuda nesse caso — em tabela pequena, ninguém nota; em
+tabela de milhões de linhas, a busca fica lenta. Se a consulta for frequente, procure direto na coluna; se for
+relatório eventual, concatenar no <code>where</code> está liberado.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório com metade das linhas em branco</p>
+<p>A consulta de contatos montava “nome — telefone” com <code>||</code>. Metade dos clientes não tinha telefone
+e, por isso, metade das linhas saiu em branco — inclusive os nomes. O conserto foi
+<code>coalesce(telefone, 'sem telefone')</code> antes de concatenar. A lição: em relatório, nulo nunca deve
+chegar cru na expressão de texto.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">A vírgula sobrando no CSV</p>
+<p>Um arquivo de exportação usava <code>concat</code> com o separador como argumento e, nas linhas com campo
+vazio, saía “Ana, , São Paulo” — com dois separadores seguidos. O importador do outro lado lia uma coluna a
+mais. A troca por <code>concat_ws</code> resolveu, porque ela só põe separador entre pedaços que existem.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O texto vazio que ninguém via</p>
+<p>Uma coluna tinha <code>''</code> em vez de nulo, e o filtro <code>where cidade is null</code> não achava
+nada — embora a tela mostrasse o campo em branco. O diagnóstico foi
+<code>where coalesce(trim(cidade), '') = ''</code>; o conserto foi
+<code>update … set cidade = nullif(trim(cidade), '')</code>. Vazio e nulo são diferentes no banco e iguais na
+tela: é essa distância que produz o bug.</p>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>COALESCE ou NULLIF? O que cada um resolve</caption>
+<thead><tr><th>Situação</th><th>Função</th><th>Expressão</th></tr></thead>
+<tbody>
+<tr><td>campo nulo precisa de rótulo</td><td><code>coalesce</code></td><td><code>coalesce(cidade, 'sem cidade')</code></td></tr>
+<tr><td>escolher entre duas colunas</td><td><code>coalesce</code></td><td><code>coalesce(celular, telefone)</code></td></tr>
+<tr><td>nulo em conta vira zero</td><td><code>coalesce</code></td><td><code>coalesce(desconto, 0)</code></td></tr>
+<tr><td>texto vazio deve contar como ausente</td><td><code>nullif</code></td><td><code>nullif(trim(x), '')</code></td></tr>
+<tr><td>evitar divisão por zero</td><td><code>nullif</code></td><td><code>total / nullif(qtd, 0)</code></td></tr>
+<tr><td>sentinela “N/A” vira ausência</td><td><code>nullif</code></td><td><code>nullif(x, 'N/A')</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="1"><p class="mc-q">1. O que acontece em <code>'Ana' || null</code>?</p>
+<label><input type="radio" name="q1"> o resultado é <code>null</code></label>
+<label><input type="radio" name="q1"> o resultado é <code>'Ana'</code></label>
+<label><input type="radio" name="q1"> o banco recusa a expressão</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Qual é a vantagem de <code>concat_ws(', ', a, b)</code> sobre
+<code>concat(a, ', ', b)</code>?</p>
+<label><input type="radio" name="q2"> ela aceita números, e a outra não</label>
+<label><input type="radio" name="q2"> ela é mais rápida em tabela grande</label>
+<label><input type="radio" name="q2"> ela não deixa separador sobrando quando um dos valores é nulo</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. Para que serve <code>nullif(trim(cidade), '')</code>?</p>
+<label><input type="radio" name="q3"> para trocar texto vazio por “sem cidade”</label>
+<label><input type="radio" name="q3"> para transformar texto vazio em nulo, unificando os dois casos</label>
+<label><input type="radio" name="q3"> para remover os espaços do meio do texto</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a expressão</p>
+<div class="ex-code">select nome ||
+  ' (' || <input data-answer="coalesce">(cidade, '?') || ')'
+  as ficha
+from clientes;</div>
+<p class="ex-dica">Dica: é a função que devolve o primeiro valor não nulo — aqui, o plano B para quem não
+informou a cidade.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Concatenar é colar texto com <code>||</code>, e o operador segue a regra do nulo: um pedaço desconhecido
+torna o resultado inteiro desconhecido. <code>concat()</code> junta vários argumentos ignorando nulos, e
+<code>concat_ws()</code> faz o mesmo com um separador que só aparece entre os pedaços existentes — é a escolha
+para relatório e CSV.</p>
+
+<p><code>coalesce</code> devolve o primeiro argumento que não é nulo: o plano B que transforma ausência em
+rótulo, escolhe entre colunas e protege contas. <code>nullif</code> faz o contrário — transforma um valor
+específico em nulo — e serve para texto vazio, sentinelas como “N/A” e divisão por zero. Juntas, na forma
+<code>coalesce(nullif(trim(x), ''), 'reserva')</code>, limpam o campo em uma expressão só.</p>
+
+<p>E lembre que número e data entram na concatenação convertidos pelo padrão do banco: ponto decimal, data com
+fuso. Para o texto sair do jeito que o cliente lê, formate antes. Na próxima aula a Ana aprende a decidir
+dentro da consulta: o <code>CASE WHEN</code>, o “if” do SQL.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

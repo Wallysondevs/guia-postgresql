@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Índice parcial | Guia PostgreSQL</title>
+<meta name="description" content="Índice parcial no PostgreSQL: criar com WHERE, economizar espaço, casar o predicado da consulta, ver a definição no pg_indexes e usar unique parcial.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1><span class="hl">Índice parcial</span></h1>
+<p class="intro">A tabela de notas da padaria tem três mil linhas, e só trinta estão abertas. Um índice
+comum indexa as três mil — inclusive as duas mil novecentas e setenta que ninguém consulta por status.
+O índice parcial faz outra coisa: indexa só as linhas que interessam, com um <code>where</code> dentro
+do próprio índice. Nesta aula a Ana aprende a criar esse índice, a medir a economia de espaço, a
+descobrir por que ele às vezes é ignorado e a usá-lo para garantir que cada cliente tenha no máximo
+uma nota aberta.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>O que é um índice parcial e como o <code>where</code> entra no <code>create index</code>.</li>
+  <li>Quanta coisa se economiza em espaço e em escrita.</li>
+  <li>Por que a consulta precisa casar com o predicado do índice.</li>
+  <li>Onde ver o <code>WHERE</code> de um índice — e por que o <code>\d</code> não mostra.</li>
+  <li>Como criar um <code>unique</code> parcial: um aberto por cliente.</li>
+  <li>Quando o índice parcial é a escolha errada.</li>
+</ul>
+</div>
+
+<h2>1. A cena: trinta linhas abertas em três mil</h2>
+
+<p>A tela de atendimento abre assim: “mostre as notas em aberto”. Não importa de quem, não importa a
+data — o filtro é o status. A tabela tem três mil notas; trinta estão abertas, porque o resto é
+histórico já pago. A consulta é:</p>
+
+<pre class="file" data-file="abertas.sql">select * from notas where status = 'aberta';</pre>
+
+<p>Para acompanhar tamanho existe uma função simples: <code>pg_relation_size</code>, com o nome da
+tabela ou do índice entre aspas, devolve quantos bytes o objeto ocupa; <code>pg_size_pretty</code>
+transforma o número em kB e MB legíveis. Medir antes e depois de criar um índice é o jeito honesto de
+saber se ele custou caro — e, numa tabela pequena, a proporção vale mais que o número absoluto, porque
+ela se mantém quando a tabela cresce.</p>
+
+<p>Um índice comum em <code>status</code> resolve a consulta: a árvore tem três mil entradas, e o banco
+desce até o valor <code>'aberta'</code>. O problema é o que fica guardado à toa. As duas mil
+novecentas e setenta entradas de <code>'paga'</code> ocupam espaço, precisam ser mantidas a cada
+gravação e nunca são procuradas — porque nenhuma tela pergunta por elas. É exatamente o tipo de
+desperdício que o índice parcial corta.</p>
+
+<h2>2. O que é um índice parcial</h2>
+
+<p>A sintaxe é a mesma de sempre, com um <code>where</code> no fim:</p>
+
+<pre class="file" data-file="parcial.sql">create index notas_abertas on notas (cliente_id) where status = 'aberta';</pre>
+
+<p>Esse índice guarda apenas as linhas em que <code>status = 'aberta'</code>. As pagas não entram — não
+ocupam espaço, não são atualizadas, não existem para o índice. Para o banco, é como se a tabela
+tivesse só aquelas trinta linhas, indexadas por <code>cliente_id</code>.</p>
+
+<p>Vale notar que o custo de manutenção cai na mesma proporção: uma nota paga que muda de valor não
+mexe no índice; uma nota que passa de aberta para paga sai dele; uma que reabre entra. Em sistemas com
+muito histórico e pouco movimento no subconjunto quente, é o melhor dos mundos — o índice acompanha só
+o que muda de verdade.</p>
+
+<p>O <code>where</code> do índice é uma condição de verdade, avaliada a cada linha gravada: se a nota
+nasce aberta, entra no índice; se muda para paga, sai; se volta a abrir, entra de novo. Essa é a
+primeira coisa a entender: o índice parcial não é uma foto, é um filtro vivo, mantido junto com a
+tabela.</p>
+
+<dl class="anatomy">
+<dt>índice parcial</dt>
+<dd>Índice criado com uma condição <code>where</code>; guarda apenas as linhas que casam com ela.</dd>
+<dt>predicado</dt>
+<dd>A condição que o índice carrega. A consulta só pode usá-lo se o banco conseguir provar que ela
+respeita esse predicado.</dd>
+<dt>unique parcial</dt>
+<dd>Índice único sobre um subconjunto: permite repetir um valor nas linhas fora do filtro e proíbe
+dentro dele.</dd>
+<dt>pg_indexes</dt>
+<dd>Catálogo com uma linha por índice; a coluna <code>indexdef</code> mostra o SQL de criação,
+incluindo o <code>where</code>.</dd>
+</dl>
+
+<h2>3. Quanto espaço isso economiza</h2>
+
+<p>Com três mil notas e um índice completo em <code>status</code>, a comparação é direta. A tabela
+ocupa 160 kB; o índice completo, 40 kB; o parcial em <code>(cliente_id) where status = 'aberta'</code>,
+16 kB. Ou seja: o parcial ficou com menos da metade do completo, guardando trinta entradas em vez de
+três mil.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Índice completo × índice parcial na tabela de notas</caption>
+<thead><tr><th>Aspecto</th><th>Completo em <code>status</code></th><th>Parcial em aberto</th></tr></thead>
+<tbody>
+<tr><td>linhas indexadas</td><td>3.000</td><td>30</td></tr>
+<tr><td>tamanho medido</td><td>40 kB</td><td>16 kB</td></tr>
+<tr><td>custo a cada gravação</td><td>sempre que a linha muda de status</td><td>só quando a linha entra ou sai do filtro</td></tr>
+<tr><td>atende <code>where status = 'aberta'</code></td><td>sim</td><td>sim</td></tr>
+<tr><td>atende <code>where status = 'paga'</code></td><td>sim</td><td>não</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Repare que os números desta tabela saíram do próprio motor do guia, com
+<code>pg_relation_size</code>. Na sua máquina eles variam com o número de linhas e com o tamanho das
+colunas, mas a proporção ajuda a pensar: quanto menor a fração de linhas que interessa, maior a
+economia. Um índice parcial sobre 1% da tabela é uma estrutura quase vazia; sobre 80%, é quase um
+índice completo com trabalho extra para o planejador.</p>
+
+<h2>4. Quando o planejador usa o índice parcial</h2>
+
+<p>A regra é simples de enunciar e exigente de cumprir: o índice só é usado se a consulta, do jeito que
+está escrita, garantir o predicado. Se o índice diz “só linhas abertas”, a consulta precisa dizer
+“quero linhas abertas”. A caixa abaixo mostra isso acontecendo.</p>
+
+<div class="trypg" data-goal="existe:indice:notas_abertas;;texto:Bitmap Index Scan on notas_abertas">
+  <p class="try-task">A tela de notas em aberto varre três mil linhas. Crie o índice parcial em
+  <code>notas (cliente_id) where status = 'aberta'</code>, recalcule as estatísticas e confira o
+  plano.</p>
+<pre class="sql">create table notas (id serial primary key, cliente_id int, status text, valor numeric(10,2));
+insert into notas (cliente_id, status, valor)
+select (g % 500) + 1, case when g % 100 = 1 then 'aberta' else 'paga' end,
+       round((g % 80)::numeric + 0.50, 2)
+from generate_series(1, 3000) g;
+analyze notas;
+
+explain select * from notas where status = 'aberta';</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3000
+ANALYZE
+QUERY PLAN
+------------------------------------------------------
+Seq Scan on notas  (cost=0.00..57.50 rows=30 width=19)
+  Filter: (status = 'aberta'::text)
+(2 rows)
+</pre>
+<pre class="solucao">create table notas (id serial primary key, cliente_id int, status text, valor numeric(10,2));
+insert into notas (cliente_id, status, valor)
+select (g % 500) + 1, case when g % 100 = 1 then 'aberta' else 'paga' end,
+       round((g % 80)::numeric + 0.50, 2)
+from generate_series(1, 3000) g;
+analyze notas;
+
+create index notas_abertas on notas (cliente_id) where status = 'aberta';
+analyze notas;
+
+explain select * from notas where status = 'aberta';</pre>
+</div>
+
+<p>O plano passou a citar <code>notas_abertas</code>, o índice parcial. Como a condição da consulta é
+exatamente a do predicado, o banco sabe que todas as linhas de que precisa estão ali — e que não
+precisa olhar as pagas. O ganho é dobrado: a estrutura é menor e o caminho é curto.</p>
+
+<p>Há uma assimetria que explica muita coisa: o índice parcial pode ser usado para ordenar dentro do
+subconjunto (as notas abertas por cliente, por exemplo, já estão na ordem do índice), mas não pode
+responder por linhas que estão fora do filtro — ele nem sabe que elas existem. Por isso ele nunca é
+“um índice completo com menos linhas”: é um índice que serve a uma família de consultas, e só a ela.</p>
+
+<h2>5. O cuidado de casar a consulta</h2>
+
+<p>O índice parcial não é mágico: ele depende da forma da consulta. A mesma pergunta escrita de outro
+jeito pode não usá-lo. <code>where status = 'aberta'</code> casa; <code>where status &lt;&gt;
+'paga'</code> não casa, mesmo sendo verdade que, nos dados de hoje, dá o mesmo resultado. O planejador
+não adivinha dados, ele compara condições.</p>
+
+<p>No terminal, a diferença fica visível:</p>
+
+<pre class="term">loja=# explain select * from notas where status &lt;&gt; 'paga';
+                      QUERY PLAN
+------------------------------------------------------
+ Seq Scan on notas  (cost=0.00..57.50 rows=30 width=19)
+   Filter: (status &lt;&gt; 'paga'::text)
+(2 rows)</pre>
+
+<p>Nem sinal de <code>notas_abertas</code>. Para o banco, <code>status &lt;&gt; 'paga'</code> não
+garante <code>status = 'aberta'</code>: os dados podem ter outros status, e o planejador não aposta no
+conteúdo da tabela. Sobra a varredura, com o filtro aplicado linha por linha — e o índice parcial fica
+de fora, por mais que, nos dados de hoje, o resultado fosse o mesmo.</p>
+
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Consultas diante do índice <code>where status = 'aberta'</code></caption>
+<thead><tr><th>Consulta</th><th>Usa o parcial?</th><th>Por quê</th></tr></thead>
+<tbody>
+<tr><td><code>where status = 'aberta'</code></td><td>sim</td><td>condição idêntica ao predicado</td></tr>
+<tr><td><code>where status = 'aberta' and cliente_id = 7</code></td><td>sim</td><td>a condição do índice continua garantida</td></tr>
+<tr><td><code>where status &lt;&gt; 'paga'</code></td><td>não</td><td>o banco não prova que isso é o mesmo que <code>'aberta'</code></td></tr>
+<tr><td><code>where status = $1</code></td><td>depende</td><td>com valor genérico o planejador não sabe se é <code>'aberta'</code></td></tr>
+<tr><td><code>where cliente_id = 7</code></td><td>não</td><td>sem o status, a consulta pode querer linhas pagas</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A linha do parâmetro merece atenção porque é a mais comum em aplicação de verdade. Quando a consulta
+chega com um valor genérico, o planejador só usa o índice parcial se puder resolver o parâmetro antes
+de escolher o plano. Por isso vale escrever a condição com o literal quando a consulta é fixa — ou
+aceitar que, para parâmetros livres, o índice completo pode ser a escolha certa.</p>
+
+<h2>6. Onde ver o WHERE do índice</h2>
+
+<p>Esse é um detalhe que confunde muita gente: o <code>\d</code> lista os índices pelo nome e não
+mostra a condição. Quem mostra é o catálogo <code>pg_indexes</code>, na coluna
+<code>indexdef</code>.</p>
+
+<pre class="term">loja=# \d notas
+                    Table "public.notas"
+Column     | Type    | Nullable | Default
+-----------+---------+----------+----------------------------------
+id         | integer | NO       | nextval('notas_id_seq'::regclass)
+cliente_id | integer | YES      |
+status     | text    | YES      |
+valor      | numeric | YES      |
+(4 rows)
+Indexes:
+    "notas_abertas"
+    "notas_pkey"
+Constraints:
+    notas_pkey PRIMARY KEY (id)</pre>
+
+<p>O índice parcial aparece na lista como qualquer outro: <code>"notas_abertas"</code>, sem nenhuma
+menção ao filtro. É por isso que, quando a dúvida é “esse índice vale para quais linhas?”, a resposta
+não está no <code>\d</code> — está no <code>pg_indexes</code>, logo na caixa abaixo.</p>
+
+
+<div class="trypg" data-goal="texto:WHERE (status = 'aberta'::text)">
+  <p class="try-task">Crie o índice parcial e consulte <code>pg_indexes</code>: a definição guarda o
+  <code>where</code> com a condição exata.</p>
+<pre class="sql">create table notas (id serial primary key, cliente_id int, status text, valor numeric(10,2));
+insert into notas (cliente_id, status, valor)
+select (g % 500) + 1, case when g % 100 = 1 then 'aberta' else 'paga' end,
+       round((g % 80)::numeric + 0.50, 2)
+from generate_series(1, 3000) g;
+analyze notas;
+
+select indexname, indexdef from pg_indexes
+where tablename = 'notas' order by 1;</pre>
+<pre class="out">
+CREATE TABLE
+INSERT 0 3000
+ANALYZE
+indexname  | indexdef
+-----------+----------------------------------------------------------------
+notas_pkey | CREATE UNIQUE INDEX notas_pkey ON public.notas USING btree (id)
+(1 row)
+</pre>
+<pre class="solucao">create table notas (id serial primary key, cliente_id int, status text, valor numeric(10,2));
+insert into notas (cliente_id, status, valor)
+select (g % 500) + 1, case when g % 100 = 1 then 'aberta' else 'paga' end,
+       round((g % 80)::numeric + 0.50, 2)
+from generate_series(1, 3000) g;
+analyze notas;
+
+create index notas_abertas on notas (cliente_id) where status = 'aberta';
+
+select indexname, indexdef from pg_indexes
+where tablename = 'notas' order by 1;</pre>
+</div>
+
+<p>O catálogo tem uma linha por índice e quatro colunas que bastam no dia a dia:
+<code>schemaname</code>, <code>tablename</code>, <code>indexname</code> e <code>indexdef</code>.
+Filtrando por <code>tablename</code>, você vê todos os índices de uma tabela — inclusive os que vieram
+de brinde com a chave primária e com alguma constraint <code>unique</code>, que também são índices.</p>
+
+<p>A definição devolvida é <code>CREATE INDEX notas_abertas ON public.notas USING btree (cliente_id)
+WHERE (status = 'aberta'::text)</code>. O texto é o mesmo comando que você escreveu, com o
+<code>public.</code> e o tipo do literal acrescentados pelo banco. Quando alguém pergunta “esse índice
+tem filtro?”, é essa coluna que responde — não o <code>\d</code>.</p>
+
+<h2>7. Unique parcial: um aberto por cliente</h2>
+
+<p>Aqui o índice parcial deixa de ser só desempenho e passa a ser regra de negócio. A Ana quer impedir
+que o mesmo cliente tenha duas notas abertas ao mesmo tempo — mas ele pode ter quantas notas pagas
+quiser, e essas repetições são legítimas. Um <code>unique</code> comum em
+<code>pedidos (cliente_id)</code> proibiria tudo; um <code>unique</code> parcial proíbe só o que
+importa.</p>
+
+<div class="trypg" data-goal="erro:duplicate key value violates unique constraint;;valor:select count(*) from pedidos where status = 'aberto'=2">
+  <p class="try-task">Crie o índice único parcial que permite apenas um pedido aberto por cliente e
+  execute os dois <code>insert</code>: o segundo deve ser barrado pelo banco.</p>
+<pre class="sql">insert into pedidos (cliente_id, status, total) values (3, 'aberto', 5.00);
+insert into pedidos (cliente_id, status, total) values (1, 'aberto', 5.00);
+select id, cliente_id, status from pedidos where status = 'aberto' order by id;</pre>
+<pre class="out">
+INSERT 0 1
+INSERT 0 1
+id | cliente_id | status
+---+------------+-------
+ 4 |          3 | aberto
+ 5 |          3 | aberto
+ 6 |          1 | aberto
+(3 rows)
+</pre>
+<pre class="solucao">create unique index um_aberto_por_cliente on pedidos (cliente_id) where status = 'aberto';
+
+insert into pedidos (cliente_id, status, total) values (3, 'aberto', 5.00);
+insert into pedidos (cliente_id, status, total) values (1, 'aberto', 5.00);
+select id, cliente_id, status from pedidos where status = 'aberto' order by id;</pre>
+</div>
+
+<p>O primeiro <code>insert</code> foi barrado porque a cliente 3 já tinha um pedido aberto; o segundo
+passou, porque a cliente 1 não tinha. O banco devolveu <code>ERROR: duplicate key value violates
+unique constraint "um_aberto_por_cliente"</code> com um <code>DETAIL</code> dizendo qual chave
+repetiu. É a unicidade condicionada ao status — impossível de obter com uma constraint comum.</p>
+
+<p>Esse é o mesmo mecanismo do índice parcial de desempenho, com uma diferença de uso: aqui a condição
+faz parte da regra. Se amanhã a regra mudar para “no máximo um aberto por cliente e por dia”, a saída
+não é criar outro índice, é repensar o predicado — e o banco só vai garantir o que o índice
+descreve.</p>
+
+<h2>8. Quando o índice parcial é a escolha errada</h2>
+
+<p>Três situações pedem cautela. A primeira: a consulta varia. Se a tela mostra “abertas”, “pagas” e
+“todas”, um parcial só ajuda em uma delas; o índice completo em <code>status</code> atende as três. A
+segunda: a fração de linhas que interessa é grande. Um parcial sobre 80% da tabela não economiza
+espaço, e ainda dá ao planejador menos informação. A terceira: a condição muda com frequência. Cada
+linha que entra e sai do filtro precisa ser movida dentro do índice — se o status da nota troca o
+tempo todo, o parcial trabalha mais que o completo.</p>
+
+<p>O <code>analyze</code> pesa mais do que parece nessa decisão. As estatísticas são da tabela, não
+do índice: o planejador estima quantas linhas casam com <code>status = 'aberta'</code> olhando a
+distribuição dos valores e compara esse número com o custo de varrer tudo. Se a tabela recebeu uma
+carga grande e ninguém rodou <code>analyze</code>, a estimativa pode estar tão longe da realidade que o
+índice parcial — por mais adequado que seja — fica de fora do plano. Depois de importação grande,
+<code>analyze</code> primeiro, plano depois.</p>
+
+<p>Há ainda um cuidado de manutenção. Índices parciais são invisíveis no <code>\d</code>, e é fácil
+esquecer que existem. Quando uma consulta ficar estranha, vale abrir o <code>pg_indexes</code> e ler os
+predicados antes de criar mais um índice — muitas vezes a resposta está num filtro criado meses atrás
+por outra pessoa.</p>
+
+<p>Sobre o ambiente do guia: o motor é um PostgreSQL de verdade rodando no navegador, com tabelas de
+milhares de linhas. Os planos são reais, mas os tempos são de um banco pequeno em wasm — não são
+números de produção. O raciocínio, porém, é o mesmo que você vai usar no servidor: predicado do índice,
+predicado da consulta, e a prova de que um implica o outro.</p>
+
+<h2>9. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">A fila de notas que ficou leve</p>
+<p>A tela de atendimento consultava as notas abertas a cada alguns segundos. O índice completo em
+<code>status</code> funcionava, mas ocupava 40 kB para indexar 3.000 linhas que quase nunca mudavam.
+Trocado por um parcial em <code>(cliente_id) where status = 'aberta'</code>, o índice caiu para 16 kB e
+o plano continuou usando índice. Menos espaço, menos escrita, mesma tela.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O índice que ninguém usava</p>
+<p>Um relatório pedia as notas pagas com <code>where status = 'paga'</code>. O parcial só tem abertas:
+o plano voltou a varrer a tabela e alguém concluiu que o índice estava quebrado. Não estava — ele
+simplesmente não descrevia aquele conjunto. A solução foi criar um segundo parcial para as pagas, ou
+voltar ao índice completo, dependendo de qual consulta pesa mais.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O cliente com dois pedidos abertos</p>
+<p>Um erro de digitação no caixa criou dois pedidos abertos para a mesma cliente, e o fechamento do dia
+somou duas vezes. Depois do <code>unique</code> parcial, a segunda tentativa passou a ser recusada pelo
+banco com uma mensagem clara. A regra deixou de depender da tela e passou a viver no dado.</p>
+</div>
+
+<h2>10. Fixando o que ficou</h2>
+
+<div class="mc" data-answer="2"><p class="mc-q">1. O que um índice parcial guarda?</p>
+<label><input type="radio" name="q1"> uma cópia de todas as linhas, com menos colunas</label>
+<label><input type="radio" name="q1"> apenas as linhas que casam com a condição do <code>where</code> do índice</label>
+<label><input type="radio" name="q1"> só o resultado das consultas mais frequentes</label>
+</div>
+
+<div class="mc" data-answer="3"><p class="mc-q">2. Quando o planejador pode usar um índice parcial?</p>
+<label><input type="radio" name="q2"> sempre que a tabela tiver menos de mil linhas</label>
+<label><input type="radio" name="q2"> sempre que a consulta citar a tabela no <code>from</code></label>
+<label><input type="radio" name="q2"> quando consegue provar que a condição da consulta garante o predicado do índice</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">3. Para que serve um <code>unique</code> parcial?</p>
+<label><input type="radio" name="q3"> para proibir repetição apenas dentro de um subconjunto de linhas, como “um aberto por cliente”</label>
+<label><input type="radio" name="q3"> para proibir repetição em toda a tabela, sem exceção</label>
+<label><input type="radio" name="q3"> para deixar o índice menor e mais rápido, sem mudar regras</label>
+</div>
+
+<div class="exercise">
+<p class="ex-titulo">Complete o comando</p>
+<div class="ex-code">create index notas_abertas on notas (cliente_id) <input data-answer="where"> status = 'aberta';</div>
+<p class="ex-dica">Dica: é a palavra que introduz a condição do índice — a mesma que aparece no
+<code>select</code> quando você filtra linhas.</p>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Índice parcial é um índice com <code>where</code>: guarda só as linhas que casam com a condição,
+avaliada a cada gravação. Ele economiza espaço e escrita na proporção da fração indexada — na tabela de
+notas do guia, 16 kB contra 40 kB do índice completo em <code>status</code>, para 30 linhas contra
+3.000. Em troca, só é usado quando a consulta garante o predicado: <code>status = 'aberta'</code> casa,
+<code>status &lt;&gt; 'paga'</code> não.</p>
+
+<p>A definição do índice, com o <code>where</code>, aparece no <code>pg_indexes.indexdef</code> — o
+<code>\d</code> não mostra a condição. E o mesmo recurso vira regra de negócio com o
+<code>unique</code> parcial: um pedido aberto por cliente, sem impedir os pagos de repetirem. Use
+parcial quando o filtro é fixo e a fração é pequena; use o completo quando a consulta varia ou quando
+quase toda a tabela interessa.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

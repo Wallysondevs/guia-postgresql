@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agregações com join | Guia PostgreSQL</title>
+<meta name="description" content="Somar e contar depois do join: por que o join multiplica as linhas, como somar itens por pedido com quantidade vezes preço e quando usar count distinct.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){try{var t=localStorage.getItem("tema");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+</head>
+<body>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Tópicos"></nav>
+<main class="main">
+<div class="content">
+<div class="pager"></div>
+
+<h1>Agregações com <span class="hl">join</span></h1>
+<p class="intro">A Ana quer saber quanto a padaria faturou. O número não está em uma tabela só: o preço
+mora na tabela de itens, o pedido mora na tabela de pedidos, e o nome do produto mora na tabela de
+produtos. Juntar tudo é trabalho do <code>join</code>; somar é trabalho da agregação. O problema é que
+elas duas juntas têm um efeito colateral que pega todo mundo na primeira vez — o <code>join</code> muda a
+quantidade de linhas antes de a soma acontecer. Nesta aula a Ana fatura, confere e descobre por que dois
+números que deveriam ser iguais não são.</p>
+
+<div class="note">
+<strong>Você vai aprender</strong>
+<ul>
+  <li>Por que o <code>join</code> roda antes da agregação, e o que isso faz com os seus números.</li>
+  <li>O caso clássico: somar uma coluna do pedido depois de juntar com os itens e triplicar o
+  resultado.</li>
+  <li>Somar itens com <code>quantidade * preco_unitario</code> e agrupar por pedido.</li>
+  <li>Contar pedidos diferentes com <code>count(distinct …)</code> em vez de contar linhas.</li>
+  <li>Conferir a soma dos itens contra o total gravado no pedido — e o que fazer quando divergem.</li>
+  <li>Reconhecer o mesmo erro em <code>sum()</code>, <code>count()</code> e <code>avg()</code>.</li>
+</ul>
+</div>
+
+<h2>1. O número que mora em duas tabelas</h2>
+
+<p>O caderno da Ana tem dois níveis. No alto da página fica a ficha do pedido: quem comprou, quando, o
+status, e um campo “total” que ela preenche no fim. Abaixo, uma linha por produto comprado, com a
+quantidade e o preço daquele dia. O total da ficha é a soma das linhas — mas ele foi escrito à mão, e
+escrever à mão dá erro. Quando alguém pergunta “quanto a padaria faturou”, a resposta certa não é a soma
+das fichas nem a soma das linhas: é a soma das linhas, pedido por pedido, e só então o total.</p>
+
+<p>Essa distinção parece filosofia e é dinheiro. Existem duas quantidades diferentes com o mesmo nome:
+<em>o total do pedido</em> (uma linha por pedido) e <em>o faturamento da padaria</em> (uma linha só, a soma
+de todos). Toda agregação com <code>join</code> começa com uma pergunta de grão: em que nível eu quero a
+resposta? Se eu quero por pedido, meu grupo é o pedido. Se eu quero o mês inteiro, meu grupo é o mês. Se eu
+não penso nisso, o banco não adivinha — ele soma o que você mandar, com as linhas que o
+<code>join</code> produziu.</p>
+
+<p>E é aí que mora o perigo. Um <code>SELECT</code> com <code>join</code> não devolve uma linha por
+pedido; devolve uma linha por <em>combinação</em> entre as duas tabelas. Se um pedido tem três itens, ele
+aparece três vezes no resultado do <code>join</code>, com o mesmo total repetido nas três. Some essa
+coluna e você soma o total do pedido três vezes. Nada dá erro, nada avisa: o número só fica maior. A regra
+que resolve o assunto inteiro é esta: <strong>primeiro descubra quantas linhas o join produz, depois
+decida o que somar</strong>.</p>
+
+<h2>2. O join roda antes; a agregação vê o resultado</h2>
+
+<p>O SQL não executa na ordem em que você escreve. Você escreve <code>select … from … join … where …
+group by …</code>, mas o banco lê o <code>FROM</code> primeiro, resolve os <code>join</code>s, aplica o
+<code>WHERE</code>, e só depois agrupa e calcula as funções de agregação. Isso significa que
+<code>sum()</code> nunca vê as tabelas originais: ela vê a tabela intermediária que o
+<code>join</code> montou. Se essa intermediária tem 6 linhas onde a original tinha 4, a soma é feita sobre
+6.</p>
+
+<p>Vale conferir o tamanho dessa tabela intermediária antes de somar qualquer coisa. No banco da padaria,
+<code>pedidos</code> tem 4 linhas e <code>itens_pedido</code> tem 6; o <code>join</code> entre as duas
+devolve 6 linhas, porque cada item aponta para exatamente um pedido. O pedido 1 aparece três vezes (tem
+três itens), e os pedidos 2, 3 e 4 aparecem uma vez cada. Quem soma uma coluna de <code>pedidos</code>
+nesse resultado está somando o pedido 1 três vezes — e é exatamente o que o próximo exemplo faz.</p>
+
+<h2>3. A soma que triplica</h2>
+
+<p>O código abaixo parece razoável: somar o total dos pedidos, juntando com os itens para garantir que só
+entram pedidos que têm item. O resultado é 133,60 — e o faturamento de verdade é 83,80. A diferença, 49,80,
+é duas vezes o total do pedido 1 (24,90), que entrou três vezes em vez de uma. O <code>join</code> não
+“duplicou” o dado; ele fez o trabalho dele, que é cruzar. O erro foi pedir a soma de uma coluna do lado
+“um” de um relacionamento “um para muitos”.</p>
+
+<div class="trypg" data-goal="texto:83.80">
+  <p class="try-task">Conserte o faturamento: a soma tem de dar 83,80, o total real dos quatro pedidos.
+  Pense em quantas vezes o total de cada pedido entra na conta.</p>
+<pre class="sql syntax">select sum(p.total) as faturamento
+from pedidos p
+join itens_pedido i on i.pedido_id = p.id;</pre>
+<pre class="out">
+faturamento
+-----------
+     133.60
+(1 row)
+</pre>
+<pre class="solucao">select sum(total) as faturamento
+from pedidos;</pre>
+</div>
+
+<p>Há três consertos possíveis, e vale conhecer os três porque cada um serve a um caso. O primeiro é o mais
+simples: não junte. Se a coluna que você soma está em <code>pedidos</code> e o filtro não depende de
+<code>itens_pedido</code>, o <code>join</code> não tem por que existir — e é isso que a solução faz. O
+segundo é agregar antes de juntar: transforme os itens em uma linha por pedido com uma subconsulta, e só
+depois ligue com a tabela de pedidos. O terceiro é contar de outro jeito, e ele é o mais perigoso, como a
+próxima seção mostra.</p>
+
+<p>A tentação imediata é escrever <code>sum(distinct p.total)</code>. Aqui funciona: dá 83,80, porque os
+quatro pedidos têm totais diferentes (24,90, 12,00, 37,00 e 9,90). Parece mágica e não é: o
+<code>distinct</code> remove valores repetidos, não linhas repetidas. No dia em que dois pedidos tiverem o
+mesmo total — dois pedidos de 12,00, coisa comum em padaria —, o <code>distinct</code> vai contar 12,00 uma
+vez só e o faturamento vai ficar menor. Use <code>distinct</code> para contar coisas distintas
+(<code>count(distinct pedido_id)</code>), nunca para desfazer uma multiplicação que você mesmo criou.</p>
+
+<h2>4. Somar itens: quantidade vezes preço</h2>
+
+<p>Agora o lado certo da conta. O valor de um item de pedido não está guardado em coluna nenhuma: ele é
+<code>quantidade * preco_unitario</code>. O preço é guardado por unidade, porque o preço muda com o tempo e
+o histórico precisa lembrar de quanto era naquele dia — se a tabela guardasse só o total da linha, você não
+saberia se foram dez pães a noventa centavos ou um pão a nove reais. Essa multiplicação dentro do
+<code>sum()</code> é a operação mais comum de toda a análise de vendas, e ela funciona porque a agregação
+roda depois do <code>join</code>: cada linha de item já chegou ali com o preço do seu tempo.</p>
+
+<div class="trypg" data-goal="texto:37.40;;texto:(4 rows)">
+  <p class="try-task">Mostre o valor de cada pedido em reais, a partir dos itens. A consulta roda, mas a
+  coluna <code>total</code> está contando unidades em vez de dinheiro.</p>
+<pre class="sql syntax">select i.pedido_id,
+       sum(i.quantidade) as total
+from itens_pedido i
+group by i.pedido_id
+order by i.pedido_id;</pre>
+<pre class="out">
+pedido_id | total
+----------+------
+        1 |    12
+        2 |     2
+        3 |     2
+        4 |     1
+(4 rows)
+</pre>
+<pre class="solucao">select i.pedido_id,
+       sum(i.quantidade * i.preco_unitario) as total
+from itens_pedido i
+group by i.pedido_id
+order by i.pedido_id;</pre>
+</div>
+
+<p>A versão quebrada devolve 12, 2, 2 e 1 — que são unidades, não reais. A certa devolve 37,40, 12,00,
+37,00 e 9,90. Repare que a segunda versão não tem <code>join</code> nenhum: o preço unitário está na
+própria tabela de itens, de propósito, e juntar com <code>produtos</code> só para pegar o preço atual seria
+um erro de lógica — o preço de hoje não é o preço da venda de ontem. Só junte com <code>produtos</code> se
+você precisar do nome ou da categoria.</p>
+
+<dl class="anatomy">
+<dt>sum()</dt>
+<dd>A agregação que soma. Ela soma o que recebe, linha por linha, sem saber se aquilo é preço, unidade ou
+lixo — quem sabe é você.</dd>
+<dt>i.quantidade * i.preco_unitario</dt>
+<dd>A expressão somada. Multiplicar dentro do <code>sum()</code> é diferente de multiplicar o resultado:
+<code>sum(qtd) * sum(preco)</code> daria um número sem sentido.</dd>
+<dt>group by i.pedido_id</dt>
+<dd>O grão da resposta: uma linha por pedido. Tirando o <code>group by</code>, sobra uma linha só, com o
+faturamento total.</dd>
+<dt>join produtos pr</dt>
+<dd>A ligação opcional, só para trazer nome ou categoria. Ela não muda o valor, mas muda o número de linhas
+se o produto aparecer em vários itens.</dd>
+<dt>count(distinct …)</dt>
+<dd>Conta valores diferentes, não linhas. É o jeito certo de perguntar “quantos pedidos” depois de um
+<code>join</code> que repete o pedido.</dd>
+<dt>having</dt>
+<dd>O filtro do grupo, aplicado depois da agregação. <code>where</code> filtra linhas; <code>having</code>
+filtra o resultado do grupo.</dd>
+</dl>
+
+<h2>5. O total gravado não é a soma dos itens</h2>
+
+<p>Um detalhe do banco da padaria que vale a aula inteira: o pedido 1 tem <code>total</code> igual a 24,90,
+mas a soma dos seus itens dá 37,40. Dez pães a 0,90 (9,00), um suco a 9,90 e um bolo a 18,50 somam 37,40.
+O campo <code>total</code> ficou velho: alguém mudou o pedido depois de gravar o total, ou digitou errado.
+Nos outros três pedidos os dois números batem. Isso não é um defeito do exemplo — é a vida: colunas de
+total repetidas são cópias, e cópias divergem.</p>
+
+<pre class="term">loja=# \x on
+Expanded display is on.
+loja=# select p.id, p.total as gravado,
+loja-#        sum(i.quantidade * i.preco_unitario) as itens
+loja-# from pedidos p
+loja-# join itens_pedido i on i.pedido_id = p.id
+loja-# group by p.id, p.total
+loja-# order by p.id;
+-[ RECORD 1 ]--------
+id      | 1
+gravado | 24.90
+itens   | 37.40
+-[ RECORD 2 ]--------
+id      | 2
+gravado | 12.00
+itens   | 12.00
+-[ RECORD 3 ]--------
+id      | 3
+gravado | 37.00
+itens   | 37.00
+-[ RECORD 4 ]--------
+id      | 4
+gravado | 9.90
+itens   | 9.90</pre>
+
+<p>A lição prática: escolha uma fonte da verdade e escreva a consulta a partir dela. Se a regra da padaria
+é que o preço vem dos itens, toda soma de dinheiro sai de <code>itens_pedido</code>; a coluna
+<code>pedidos.total</code> vira conveniência de leitura, e de vez em quando alguém roda uma conferência
+como a acima para achar as divergências. O contrário também funciona: se a regra é que o total é digitado
+no fechamento e os itens são só histórico, então o faturamento sai de <code>pedidos</code> e os itens não
+entram na soma. O que não funciona é misturar as duas fontes na mesma conta — é assim que se somam peras com
+maçãs e se perde uma tarde explicando o relatório.</p>
+
+<p>Note também que <code>group by p.id, p.total</code> inclui o total no agrupamento. Isso não é enfeite:
+como <code>p.total</code> aparece no <code>SELECT</code> e não está dentro de uma agregação, ele precisa
+estar no <code>GROUP BY</code> — a regra da aula anterior. Como o <code>id</code> já é único por pedido,
+acrescentar o total não muda o número de linhas, só satisfaz o banco.</p>
+
+<h2>6. Contar sem contar duas vezes</h2>
+
+<p>Contar é ainda mais escorregadio que somar, porque <code>count(*)</code> conta linhas da tabela
+intermediária. Se o <code>join</code> repete o pedido três vezes, <code>count(*)</code> conta três. A
+pergunta “quantos pedidos cada categoria movimentou” precisa de <code>count(distinct i.pedido_id)</code>:
+conte os pedidos diferentes, não as linhas. É a diferença entre contar as fichas do caderno e contar as
+anotações dentro delas.</p>
+
+<div class="trypg" data-goal="texto:padaria   |       2">
+  <p class="try-task">Conte quantos pedidos diferentes cada categoria movimentou. O código conta linhas de
+  item: a categoria padaria aparece com 3, mas só dois pedidos diferentes levaram produto de padaria.</p>
+<pre class="sql syntax">select pr.categoria, count(*) as pedidos
+from itens_pedido i
+join produtos pr on pr.id = i.produto_id
+group by pr.categoria
+order by pr.categoria;</pre>
+<pre class="out">
+categoria | pedidos
+----------+--------
+bebidas   |       3
+padaria   |       3
+(2 rows)
+</pre>
+<pre class="solucao">select pr.categoria,
+       count(distinct i.pedido_id) as pedidos
+from itens_pedido i
+join produtos pr on pr.id = i.produto_id
+group by pr.categoria
+order by pr.categoria;</pre>
+</div>
+
+<p>O resultado certo é bebidas 3 e padaria 2. Bebidas teve café no pedido 2, suco no pedido 1 e suco no
+pedido 4 — três pedidos diferentes. Padaria teve pão e bolo no pedido 1 e bolo no pedido 3 — dois pedidos,
+apesar de três linhas de item. O <code>count(*)</code> não estava errado como conta de linhas; estava
+errado como resposta à pergunta. E aqui está o pulo do gato: <strong>quando o assunto é “quantos X”, quase
+sempre o certo é <code>count(distinct coluna_que_identifica_X)</code></strong>.</p>
+
+<p>Uma dica de operação que economiza muita digitação: consulta de relatório que você repete toda semana
+não se digita, se guarda num arquivo. No servidor real, o <code>\i</code> lê o arquivo e executa tudo de
+uma vez, e o resultado sai igual ao de sempre. O painel das caixas não tem <code>\i</code> — ele roda o
+que está no editor —, mas o hábito vale: assim a consulta fica versionada, revisada e igual para todo
+mundo.</p>
+
+<pre class="term">loja=# \i /home/ana/relatorios/faturamento.sql
+ faturamento
+-------------
+       83.80
+(1 row)</pre>
+
+<p>O mesmo raciocínio vale para <code>avg()</code>, e o efeito é menos óbvio porque a média não cresce
+junto com as linhas. A média dos totais dos pedidos é 20,95; a mesma média calculada depois do
+<code>join</code> com os itens dá 22,27. Não é o dobro de nada: é a média de uma lista em que o pedido 1
+aparece três vezes, puxando o resultado para cima. Média é a única agregação que pode subir <em>ou</em>
+descer com a multiplicação, dependendo de quais linhas se repetem — mais um motivo para conferir o tamanho
+da tabela intermediária antes de confiar no número.</p>
+
+<h2>7. Cenários do dia a dia</h2>
+
+<div class="cenario">
+<p class="cen-titulo">O relatório dobrou depois que eu acrescentei um join</p>
+<p>Clássico. Você tinha um <code>select cliente, sum(total) … group by cliente</code> que fechava; precisou
+do nome da cidade, juntou com <code>clientes</code>, e o número não mudou — porque essa ligação é de um para
+um. Depois juntou com <code>itens_pedido</code> para filtrar por produto, e o total subiu. O
+<code>join</code> com uma tabela “muitos” repete a linha do lado “um”. A saída é agregar antes de juntar, ou
+filtrar com <code>exists</code> em vez de juntar.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">Contei linhas e chamei de unidades</p>
+<p><code>count(*)</code> na tabela de itens conta anotações, não pães. Se um item diz “10 pães”, isso é uma
+linha só e dez unidades. Unidades se somam com <code>sum(quantidade)</code>; linhas se contam com
+<code>count(*)</code>. Misturar os dois é o erro de relatório mais comum de quem está começando, e ele
+sobrevive porque o número parece plausível.</p>
+</div>
+
+<div class="cenario">
+<p class="cen-titulo">O produto que nunca vendeu sumiu do relatório</p>
+<p>Agrupando a partir de <code>itens_pedido</code>, só aparecem categorias que venderam. Para listar também
+as que venderam zero, o caminho é o contrário: comece por <code>produtos</code> e use <code>left
+join</code> com os itens. Aí aparece outra pegadinha: <code>count(*)</code> conta a linha vazia como 1;
+use <code>count(i.produto_id)</code>, que não conta nulo, e <code>coalesce(sum(…), 0)</code> para o valor
+aparecer como zero em vez de espaço em branco.</p>
+</div>
+
+<h2>8. Duas tabelas para consultar com pressa</h2>
+
+<p>A primeira reúne as contas que aparecem em relatório de vendas; a segunda, os sintomas de que o
+<code>join</code> mexeu no seu número.</p>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Contas de relatório de vendas e o grão de cada uma</caption>
+<thead><tr><th>Consulta</th><th>Resposta</th><th>Cuidado</th></tr></thead>
+<tbody>
+<tr><td><code>sum(quantidade * preco_unitario)</code></td><td>Dinheiro vendido por item</td><td>Só funciona
+se os itens entrarem uma vez cada</td></tr>
+<tr><td><code>count(distinct pedido_id)</code></td><td>Pedidos diferentes</td><td>O certo depois de juntar
+com a tabela de itens</td></tr>
+<tr><td><code>sum(pedidos.total)</code></td><td>Soma dos totais gravados</td><td>Não junte com
+<code>itens_pedido</code>: o pedido repete</td></tr>
+<tr><td><code>avg(total)</code></td><td>Ticket médio</td><td>Depois do <code>join</code>, a média é
+ponderada pelas linhas repetidas</td></tr>
+<tr><td><code>min(feito_em)</code>, <code>max(feito_em)</code></td><td>Primeira e última venda</td><td>Não
+se afetam pela repetição, mas o <code>join</code> pode trazer datas de pedidos sem item</td></tr>
+<tr><td><code>sum(qtd) filter (where …)</code></td><td>Total por recorte, na mesma linha</td><td>Assunto da
+aula de <code>FILTER</code>, mais adiante</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table class="ref">
+<caption>Sintoma, causa e conserto da soma inflada</caption>
+<thead><tr><th>Sintoma</th><th>Causa provável</th><th>Conserto</th></tr></thead>
+<tbody>
+<tr><td>O total é múltiplo exato de antes</td><td>O <code>join</code> repete uma linha por item</td>
+<td>Agregue antes de juntar, ou não junte</td></tr>
+<tr><td>A contagem é maior que o número de pedidos</td><td><code>count(*)</code> em vez de
+<code>count(distinct …)</code></td><td>Conte a coluna que identifica o pedido</td></tr>
+<tr><td>A soma é menor do que deveria</td><td><code>sum(distinct …)</code> colapsando valores iguais</td>
+<td>Some sem <code>distinct</code>, no grão certo</td></tr>
+<tr><td>Algumas linhas vieram com espaço em branco</td><td><code>left join</code> sem item do outro
+lado</td><td><code>coalesce(coluna, 0)</code> e <code>count(coluna)</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>9. Um exercício de verdade</h2>
+
+<p>A pergunta da Ana é “quanto cada categoria faturou”. Traduzindo em pedaços: “quanto” é dinheiro, então
+<code>sum()</code> de <code>quantidade * preco_unitario</code>. “Cada categoria” é o grão: agrupar por
+<code>pr.categoria</code>. A categoria não está na tabela de itens — ela mora em <code>produtos</code> —,
+então o <code>join</code> com <code>produtos</code> é obrigatório. E, como cada item aponta para um produto
+só, esse <code>join</code> não multiplica nada: as 6 linhas de item continuam 6. O resultado é bebidas
+31,80 e padaria 64,50.</p>
+
+<p>Confira contra a realidade antes de publicar. Os dois valores somam 96,30, que é a soma dos itens de
+todos os pedidos. O faturamento gravado nos pedidos é 83,80 — a diferença de 12,50 é o pedido 1, o mesmo
+que já estava divergente na seção 5. Se os dois números tivessem dado igual, a Ana desconfiaria: é
+justamente a divergência conhecida que mostra que a consulta está lendo a fonte certa. Conferência de
+relatório é isso: saber de antemão onde o dado é torto.</p>
+
+<div class="exercise">
+<p class="ex-titulo">Complete a soma por categoria</p>
+<div class="ex-code">select pr.categoria,
+       sum(<input data-answer="i.quantidade * i.preco_unitario|i.preco_unitario * i.quantidade">) as total
+from itens_pedido i
+join produtos pr on pr.id = i.produto_id
+group by pr.categoria;</div>
+<p class="ex-dica">Dica: o valor de uma linha de item não está guardado em coluna nenhuma — ele é o produto
+da quantidade pelo preço unitário. Multiplique <em>dentro</em> do <code>sum()</code>, não o resultado
+dele.</p>
+</div>
+
+<h2>10. Antes de seguir: o que ficou</h2>
+
+<p>Nesta aula a Ana aprendeu a fazer a pergunta certa antes de somar: quantas linhas o <code>join</code>
+produz e qual é o grão da resposta. Viu o <code>join</code> transformar 4 pedidos em 6 linhas e a soma
+saltar de 83,80 para 133,60; consertou somando antes de juntar (ou não juntando). Aprendeu a somar dinheiro
+com <code>quantidade * preco_unitario</code>, a contar pedidos com <code>count(distinct …)</code> e a
+desconfiar de <code>sum(distinct …)</code>. E viu que o total gravado no pedido pode divergir da soma dos
+itens, o que obriga a escolher uma fonte da verdade.</p>
+
+<div class="mc" data-answer="3"><p class="mc-q">1. <code>select sum(p.total) from pedidos p join
+itens_pedido i on i.pedido_id = p.id</code> deu 133,60 em vez de 83,80. Por quê?</p>
+<label><input type="radio" name="q1"> o <code>sum()</code> somou também o preço unitário dos itens</label>
+<label><input type="radio" name="q1"> o banco perdeu a chave estrangeira e duplicou as linhas do
+pedido</label>
+<label><input type="radio" name="q1"> o pedido com três itens apareceu três vezes no resultado do
+<code>join</code>, e o total dele foi somado três vezes</label>
+</div>
+
+<div class="mc" data-answer="1"><p class="mc-q">2. Qual consulta responde “quantos pedidos diferentes cada
+categoria movimentou”?</p>
+<label><input type="radio" name="q2"> <code>count(distinct i.pedido_id)</code>, agrupando por
+categoria</label>
+<label><input type="radio" name="q2"> <code>count(*)</code>, agrupando por categoria</label>
+<label><input type="radio" name="q2"> <code>sum(i.quantidade)</code>, agrupando por categoria</label>
+</div>
+
+<div class="mc" data-answer="2"><p class="mc-q">3. O pedido 1 tem <code>total</code> 24,90 e a soma dos itens
+dá 37,40. O que fazer?</p>
+<label><input type="radio" name="q3"> somar os dois valores e dividir por dois, para tirar a média</label>
+<label><input type="radio" name="q3"> escolher uma fonte da verdade (itens ou total gravado) e usar sempre
+ela, deixando a conferência para uma consulta separada</label>
+<label><input type="radio" name="q3"> ignorar o pedido 1 em todos os relatórios</label>
+</div>
+
+<h2>Resumo</h2>
+
+<p>Com <code>join</code>, a agregação roda sobre a tabela intermediária que o cruzamento produziu — e essa
+tabela pode ter mais linhas que as originais. Por isso <code>sum(p.total)</code> depois de juntar com
+<code>itens_pedido</code> triplica o pedido que tem três itens: 133,60 em vez de 83,80. O conserto é somar
+no grão certo: agregar antes de juntar, filtrar com <code>exists</code> em vez de juntar, ou simplesmente
+não juntar quando a coluna está na tabela principal. Dinheiro de venda se soma como
+<code>sum(quantidade * preco_unitario)</code>, porque o valor da linha não está guardado — só a quantidade e
+o preço unitário. Contagem de entidades depois de um <code>join</code> pede
+<code>count(distinct coluna)</code>; <code>count(*)</code> conta linhas, não pedidos. E
+<code>sum(distinct …)</code> não é conserto de multiplicação: ele colapsa valores iguais e mente no dia em
+que dois pedidos têm o mesmo total. Na próxima aula a Ana junta textos em vez de números, com
+<code>string_agg</code> — a lista de produtos de cada pedido numa única linha.</p>
+
+<div class="pager"></div>
+</div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>
